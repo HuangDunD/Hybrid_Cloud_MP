@@ -1,4 +1,5 @@
 #include "oltp/catalog.h"
+#include "tpcc/zipf_heat.h"
 // Author: Chunyue Huang
 // Copyright (c) 2024
 
@@ -115,9 +116,20 @@ MetaManager::MetaManager(std::string bench_name, IndexCache* index_cache , PageC
 
   // prefetch index
   if (bench_name != ""){
+    std::vector<itemkey_t> customers, customer_index;
+    const bool collect_customer_keys = bench_name == "tpcc" && system_mode == 4 &&
+        JsonConfig::load_file("../../config/tpcc_config.json").get("tpcc").get("use_zipfian").get_int64(0) == 1;
     for (auto& table : table_name_map) {
-      // table.first ：table_id
-      PrefetchIndex(table.first);
+      std::vector<itemkey_t>* order = nullptr;
+      if (collect_customer_keys && table.first == int(TPCCTableType::kCustomerTable)) order = &customers;
+      if (collect_customer_keys && table.first == int(TPCCTableType::kCustomerIndexTable)) order = &customer_index;
+      PrefetchIndex(table.first, order);
+    }
+    // LoadCustomerTable emits the customer and its index row together, including
+    // shuffled loads. The page layout's legacy index key is an opaque surrogate.
+    CHECK_EQ(customers.size(), customer_index.size());
+    for (size_t i = 0; i < customers.size(); ++i) {
+      tpcc_index_customers_.emplace(customer_index[i], customers[i]);
     }
     for(auto &item : index_cache_->getRidsMap()) {
         table_id_t item_table_id = item.first;
@@ -135,10 +147,11 @@ MetaManager::MetaManager(std::string bench_name, IndexCache* index_cache , PageC
 //     ((p-1) % (node_count * partition_size)) / partition_size
 // 该划分与 GetPageNumPerNode / 各 workload 中的 page 反映射保持一致。
 // 节点上的 key 列表 = 该节点拥有的所有页面里的全部真实 key（按 page_id, slot 顺序追加）。
-void MetaManager::BuildNodeKeyLists(int node_count) {
+void MetaManager::BuildNodeKeyLists(int node_count, int mix_hot_top_n) {
   if (node_count <= 0) return;
   if (!page_cache_) return;
   node_key_lists_.clear();
+  mix_zipf_hot_keys_.clear();
   const auto& pc = page_cache_->getPageCache();
   for (const auto& [table_id, page_map] : pc) {
     int partition_size = (table_id < (int)par_size_per_table.size()) ? par_size_per_table[table_id] : 0;
@@ -161,6 +174,48 @@ void MetaManager::BuildNodeKeyLists(int node_count) {
       const auto& keys = page_map.at(p);
       auto& dst = per_node[owner];
       dst.insert(dst.end(), keys.begin(), keys.end());
+    }
+  }
+
+  const auto& name = GetStorageWorkload();
+  const bool logical_id_order = oltp::Enabled(name);
+  if (name != "tpcc" && (mix_hot_top_n <= 0 || (name != "ycsb" && name != "smallbank" && !logical_id_order))) return;
+  const auto cfg = JsonConfig::load_file("../../config/" + name + "_config.json").get(name);
+  if (cfg.get("use_zipfian").get_int64(0) != 1 ||
+      (name == "tatp" && cfg.get("key_distribution").get_str("system") != "system")) return;
+
+  if (name == "tpcc") {
+    tpcc_warehouses_.Reset(node_key_lists_.at(int(TPCCTableType::kWarehouseTable)));
+    if (mix_hot_top_n <= 0) return;
+    const auto field = cfg.get("zipf_theta");
+    const double theta = field.is_int64() ? static_cast<double>(field.get_int64()) : field.get_double();
+    const tpcc::RowHeat heat(tpcc_warehouses_, tpcc_partition::Dimensions::Read(),
+                             theta, LOCAL_TRASACTION_RATE, WR_TXN_RATE);
+    for (const auto& [id, owners] : node_key_lists_) {
+      if (id < 0 || id > int(TPCCTableType::kOrderIndexTable)) continue;
+      const auto table = TPCCTableType(id);
+      auto logical_key = [&](itemkey_t key) {
+        return table == TPCCTableType::kCustomerIndexTable ? tpcc_index_customers_.at(key) : key;
+      };
+      for (const auto& keys : owners)
+        tpcc::AddHottestRows(heat, table, keys, mix_hot_top_n, logical_key, mix_zipf_hot_keys_[id]);
+    }
+    return;
+  }
+  for (const auto& [table, owners] : node_key_lists_) {
+    if (name == "sysbench" && table != 0) continue;  // Index leaves have no Zipf rank.
+    auto& hot = mix_zipf_hot_keys_[table];
+    for (const auto& keys : owners) {
+      const size_t k = std::min<size_t>(mix_hot_top_n, keys.size());
+      if (logical_id_order) {
+        // TATP and Sysbench rank point IDs in ascending order within each owner.
+        std::vector<itemkey_t> head(k);
+        std::partial_sort_copy(keys.begin(), keys.end(), head.begin(), head.end());
+        hot.insert(head.begin(), head.end());
+      } else {
+        // YCSB and SmallBank draw an index directly into GetNodeKeys(table, owner).
+        hot.insert(keys.begin(), keys.begin() + k);
+      }
     }
   }
 }
@@ -250,7 +305,7 @@ node_id_t MetaManager::GetRemoteStorageMeta(std::string& remote_ip, int remote_p
 }
 
 // ljTag
-void MetaManager::PrefetchIndex(const int &table_id) {
+void MetaManager::PrefetchIndex(const int &table_id, std::vector<itemkey_t>* load_order) {
   brpc::Channel index_channel;
   // Init Brpc channel
   brpc::ChannelOptions options;
@@ -285,6 +340,7 @@ void MetaManager::PrefetchIndex(const int &table_id) {
     for (int i = 0; i < response.itemkey_size(); i++) {
       // std::cout << table_id << " " << table_id << " key : " << i << " page_no = " << response.pageid(i) << "\n";
       index_cache_->Insert(table_id, response.itemkey(i), Rid{response.pageid(i), response.slotid(i)});
+      if (load_order) load_order->push_back(response.itemkey(i));
     }
     if (index_size < BATCH_INDEX_PREFETCH_SIZE) {
       break;

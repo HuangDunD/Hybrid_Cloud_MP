@@ -69,7 +69,8 @@ static bool data_files_already_built(RmManager* rm_manager,
 void LoadData(node_id_t machine_id,
                       node_id_t machine_num,  // number of memory nodes
                       std::string& workload,
-                      RmManager* rm_manager, const JsonConfig& compute_config, bool recovering) {
+                      RmManager* rm_manager, const JsonConfig& compute_config, bool recovering,
+                      std::unordered_map<table_id_t, std::string>& replay_tables) {
   std::cout << "Begin Init Data...\n";
   // 读取存储节点配置中的 random_generate 选项
   bool random_generate = false;
@@ -107,6 +108,7 @@ void LoadData(node_id_t machine_id,
     tables = oltp::Tables(workload);
     signature += std::to_string(config.get(workload == "tatp" ? "subscribers" : "table_size").get_int64());
   }
+  for (size_t i = 0; i < tables.size(); ++i) replay_tables.emplace(i, "../storage_server/" + tables[i]);
   signature += " " + std::to_string(random_generate);
   if (by_key) {
     layout.nodes = compute_config.get("remote_compute_nodes").get("remote_compute_node_ips").size();
@@ -473,11 +475,12 @@ int main(int argc, char* argv[]) {
     if (recovering) {
       std::cout << "[storage] Recovering existing node WAL; preserve data files.\n";
     }
+    std::unordered_map<table_id_t, std::string> replay_tables;
     if (mode != "sql") {
-      LoadData(machine_id, machine_num, mode, rm_manager.get(), compute_config, recovering);
+      LoadData(machine_id, machine_num, mode, rm_manager.get(), compute_config, recovering, replay_tables);
     }
 
-    auto log_replay = std::make_shared<LogReplay>(disk_manager.get() , sm_manager , mode); 
+    auto log_replay = std::make_shared<LogReplay>(disk_manager.get(), sm_manager, mode, std::move(replay_tables));
     const auto wal_preallocate_size = local_node.get("wal_preallocate_size");
     const double wal_preallocate_bytes = wal_preallocate_size.get_size_bytes();
     CHECK_LT(wal_preallocate_bytes, std::ldexp(1.0, 64));

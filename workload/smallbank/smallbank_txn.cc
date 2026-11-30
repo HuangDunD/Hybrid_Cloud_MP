@@ -69,7 +69,6 @@ bool SmallBankDTX::TxAmalgamate(SmallBank* smallbank_client, uint64_t* seed, tx_
   });
   
   // 执行事务
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
   
   smallbank_savings_val_t* sav_val_0 = (smallbank_savings_val_t*)sav_obj_0->value;
@@ -133,7 +132,6 @@ bool SmallBankDTX::TxBalance(SmallBank* smallbank_client, uint64_t* seed, tx_id_
   auto chk_obj = std::make_shared<DataItem>((table_id_t)SmallBankTableType::kCheckingTable);
   dtx->AddToReadOnlySet(chk_obj, chk_key.item_key);
 
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
 
   smallbank_savings_val_t* sav_val = (smallbank_savings_val_t*)sav_obj->value;
@@ -186,7 +184,6 @@ bool SmallBankDTX::TxDepositChecking(SmallBank* smallbank_client, uint64_t* seed
     value->bal += amount;
   });
 
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
 
   /* If we are here, execution succeeded and we have a lock*/
@@ -256,7 +253,6 @@ bool SmallBankDTX::TxSendPayment(SmallBank* smallbank_client, uint64_t* seed, tx
     if (transfer) value->bal += amount;
   });
 
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
 
   /* if we are here, execution succeeded and we have locks */
@@ -315,7 +311,6 @@ bool SmallBankDTX::TxTransactSaving(SmallBank* smallbank_client, uint64_t* seed,
   });
 
 
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
 
   /* If we are here, execution succeeded and we have a lock */
@@ -374,7 +369,6 @@ bool SmallBankDTX::TxWriteCheck(SmallBank* smallbank_client, uint64_t* seed, tx_
     chk->bal -= sav->bal + chk->bal < amount ? amount + 1 : amount;
   });
 
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
 
   smallbank_savings_val_t* sav_val = (smallbank_savings_val_t*)sav_obj->value;
@@ -447,7 +441,6 @@ bool SmallBankDTX::LongTxAmalgamate(SmallBank* smallbank_client, uint64_t* seed,
       value->bal += amount[i];
     });
   }
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
   
   /* If we are here, execution succeeded and we have locks */
@@ -502,7 +495,6 @@ bool SmallBankDTX::LongTxBalance(SmallBank* smallbank_client, uint64_t* seed, tx
     dtx->AddToReadOnlySet(chk_obj[i], chk_key[i].item_key);
   }
 
-    dtx->DecideCommitMode();
     if (!dtx->TxExe()) return false;
 
   for (int i = 0; i < LongTxnSize; i++) {
@@ -547,7 +539,6 @@ bool SmallBankDTX::LongTxDepositChecking(SmallBank* smallbank_client, uint64_t* 
     });
   }
 
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
 
   /* If we are here, execution succeeded and we have a lock*/
@@ -596,7 +587,6 @@ bool SmallBankDTX::LongTxSendPayment(SmallBank* smallbank_client, uint64_t* seed
     dtx->AddToReadWriteSet(chk_obj_1[i], chk_key_1[i].item_key, [](DataItem&) {});
   }
 
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
 
   for(int i=0; i<LongTxnSize; i++){
@@ -662,7 +652,6 @@ bool SmallBankDTX::LongTxTransactSaving(SmallBank* smallbank_client, uint64_t* s
     });
   }
 
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
 
   /* If we are here, execution succeeded and we have a lock */
@@ -710,7 +699,6 @@ bool SmallBankDTX::LongTxWriteCheck(SmallBank* smallbank_client, uint64_t* seed,
       chk->bal -= sav->bal + chk->bal < amount ? amount + 1 : amount;
     });
   }
-  dtx->DecideCommitMode();
   if (!dtx->TxExe()) return false;
 
   for(int i=0; i<LongTxnSize; i++){

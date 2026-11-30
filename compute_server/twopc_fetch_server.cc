@@ -230,16 +230,23 @@ bool ComputeServer::Prepare_2pc(const prepared_2pc::Requests& requests,
                 << "Invalid or oversized Prepare payload";
         }
     }
+    const bool local_vote = SYSTEM_MODE == 4 && requests.count(getNodeID()) &&
+        requests.at(getNodeID()).has_mvcc();
     if (prepared_2pc::StorageNotifies(requests.begin()->second.protocol_version())) {
         // Storage's durable all-writer notification starts Commit. Outstanding
         // Prepare responses have independent ownership and are drained at exit.
         if (prepare_lsn != nullptr) prepare_lsn->clear();
-        return prepare_notifications_.Prepare(requests, nodes_channel);
+        prepared_2pc::PrepareNotifications::LocalPrepare local;
+        if (local_vote) local = [this](const auto& request, auto& response) {
+            PrepareInstalledMix(request, response);
+        };
+        return prepare_notifications_.Prepare(requests, nodes_channel, local);
     }
     using Call = PreparedCall<twopc_service::PrepareRequest, twopc_service::PrepareResponse>;
     std::vector<std::unique_ptr<Call>> calls;
     const auto prepare_start = benchmark_stats::NowNs();
     for (const auto& entry : requests) {
+        if (local_vote && entry.first == getNodeID()) continue;
         auto call = std::make_unique<Call>();
         call->request = entry.second;
         call->peer = entry.first;
@@ -253,7 +260,13 @@ bool ComputeServer::Prepare_2pc(const prepared_2pc::Requests& requests,
                      brpc::NewCallback(PrepareRPCDone, online, call.get()));
         calls.push_back(std::move(call));
     }
-    bool all_yes = true;
+    twopc_service::PrepareResponse local_response;
+    uint64_t local_finished = 0;
+    if (local_vote) {
+        PrepareInstalledMix(requests.at(getNodeID()), local_response);
+        local_finished = benchmark_stats::NowNs();
+    }
+    bool all_yes = !local_vote || local_response.ok();
     for (const auto& call : calls) {
         brpc::Join(call->id);
         if (call->controller.Failed() || !call->response.ok()) {
@@ -262,13 +275,14 @@ bool ComputeServer::Prepare_2pc(const prepared_2pc::Requests& requests,
         }
     }
     if (all_yes && prepare_lsn != nullptr) {
+        if (local_vote) prepare_lsn->emplace(getNodeID(), local_response.durable_lsn());
         for (const auto& call : calls) {
             CHECK(call->response.durable_lsn() > 0) << "participant YES lacks its durable prefix";
             CHECK(prepare_lsn->emplace(call->peer, call->response.durable_lsn()).second);
         }
     }
     if (sample && all_yes) {
-        uint64_t first = calls.front()->finished_ns, last = first;
+        uint64_t first = local_vote ? local_finished : calls.front()->finished_ns, last = first;
         for (const auto& call : calls) {
             first = std::min(first, call->finished_ns); last = std::max(last, call->finished_ns);
         }
@@ -394,9 +408,11 @@ void ComputeServer::ReleaseMvcc_2pc(
         request.set_transaction_id(context.id.local);
         request.set_start_ts(start_ts);
         mvcc_2pc::EncodeContext(context, request.mutable_mvcc());
-        request.set_deferred_unlock(deferred_unlock);
-        if (deferred_unlock || writers.count(node)) request.set_commit_ts(commit_ts);
-        if (writers.count(node)) {
+        const bool home_lazy = deferred_unlock && node == context.id.home;
+        request.set_deferred_unlock(home_lazy);
+        if (home_lazy || writers.count(node)) request.set_commit_ts(commit_ts);
+        // A single local lazy writer certifies MVCC_COMMIT without a remote single registry.
+        if (writers.count(node) && !(home_lazy && !prepared)) {
             if (prepared) {
                 const auto& entry = prepared->at(node);
                 CHECK(entry.has_identity());

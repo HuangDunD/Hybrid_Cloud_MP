@@ -12,40 +12,21 @@ bool MvccChanged(const DataSetItem& item) {
 }
 }  // namespace
 
-// The mix branch decision must use the same cost inputs the eager fetch path
-// used, but before any page is touched so the Lazy leg can run unchanged.
-void DTX::DecideMixWithCostModel() {
-    CHECK(SYSTEM_MODE == 4);
-    if (!compute_server->CostModelActive() || cost_mode_decided_) return;
-    const auto cost_start = page_cost::PageCostModel::NowNs();
-    auto& model = compute_server->page_cost_model_;
-    cost_mode_decided_ = true;
-    std::vector<page_cost::Access> accesses;
-    auto collect = [&](const auto& set, bool write) {
-        for (const auto& entry : set) {
-            const auto table = entry.second.item_ptr->table_id;
-            const auto rid = RidForUnlock(table, entry.first);
-            if (rid.page_no_ == INVALID_PAGE_ID) continue;
-            accesses.push_back({table, rid.page_no_, write,
-                                compute_server->get_node_id_by_page_id(table, rid.page_no_)});
-        }
-    };
-    if ((WORKLOAD_MODE == 0 || WORKLOAD_MODE == 2 || oltp::Enabled(WORKLOAD_MODE)) && insert_set.empty() && delete_set.empty()) {
-        collect(read_only_set, false);
-        collect(read_write_set, true);
+bool DTX::ShouldFetchVia2PC(table_id_t table, itemkey_t key, const Rid& rid, bool write) const {
+    if (mix_fetch_policy_) return mix_fetch_policy_(table, key, rid, write);
+    return global_meta_man->IsMixZipfHot(table, key);
+}
+
+node_id_t DTX::MixExecutor(table_id_t table, itemkey_t key, const Rid& rid, bool write) {
+    const auto home = compute_server->getNodeID();
+    auto [entry, first] = mix_access_.try_emplace({table, key}, MixAccess{home});
+    if (first && ShouldFetchVia2PC(table, key, rid, write))
+        entry->second.executor = compute_server->get_node_id_by_page_id(table, rid.page_no_);
+    if (first) {
+        if (entry->second.executor == home) ++stats_totals.mix_lazy_keys;
+        else ++stats_totals.mix_remote_keys;
     }
-    const auto decision = model.Decide(accesses, compute_server->getNodeID(),
-        [&](const page_cost::Access& a) {
-            return compute_server->get_node()->getLazyPageLockTable(a.table)->GetLock(a.page)
-                ->SnapshotForCost(a.write);
-        }, cost_start);
-    if (!decision.eligible) {
-        model.RecordFallback();
-        return;
-    }
-    is_distribute_txn = decision.twopc;
-    model.RecordDecision(decision.twopc, decision.lazy_ms, decision.twopc_ms,
-                         (page_cost::PageCostModel::NowNs() - cost_start) / 1e6, decision.commit_delta_ms);
+    return entry->second.executor;
 }
 
 // Worker tasks only fetch bytes. The DTX thread owns registration, the lock
@@ -133,10 +114,11 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
         const auto table = item.item_ptr->table_id;
         auto own = write ? std::nullopt : PrivateMvcc(table, key);
         const bool by_key = compute_server->UsesKeyRouting();
-        const auto node = by_key ? compute_server->KeyOwner(table, key)
+        const auto node = SYSTEM_MODE == 4 ? mix_access_.at({table, key}).executor
+                        : by_key ? compute_server->KeyOwner(table, key)
                                  : compute_server->get_node_id_by_page_id(table, rid.page_no_);
         item.node_id = node;
-        if (by_key && node != home && !own) stats_attempt.remote_row_fetch = true;
+        if ((by_key || SYSTEM_MODE == 4) && node != home && !own) stats_attempt.remote_row_fetch = true;
         auto context = mvcc_snapshot_->context();
         if (write) {
             if (!by_key) participants.insert(node);
@@ -230,6 +212,31 @@ mvcc::Context DTX::ExportMvccParticipant(node_id_t node) {
 
 std::vector<DTX::MvccWrite> DTX::MvccWriteSet(bool changed_only) {
     CHECK(mvcc_snapshot_);
+    if (SYSTEM_MODE == 4) {
+        std::vector<MvccWrite> writes;
+        for (const auto& [id, rid] : locked_locks_) {
+            const auto& route = mix_access_.at(id);
+            // SI checks can fail after a lock grant, before the alias is registered.
+            if (!changed_only) {
+                writes.push_back({0, rid, id.key, id.table_id});
+                continue;
+            }
+            auto found = mvcc_write_aliases_.find(id);
+            if (found == mvcc_write_aliases_.end()) continue;
+            size_t index = found->second.back();
+            if (route.executor != compute_server->getNodeID()) {
+                // A caller may edit any fetched alias after TxExe.
+                auto final = PrivateMvcc(id.table_id, id.key);
+                if (!final) continue;
+                mvcc::CopyToItem(*read_write_set[index].second.item_ptr, *final);
+            } else if (route.installed.empty()) continue;
+            writes.push_back({index, rid, id.key, id.table_id});
+        }
+        std::sort(writes.begin(), writes.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.table, a.key) < std::tie(b.table, b.key);
+        });
+        return writes;
+    }
     if (compute_server->UsesKeyRouting()) {
         std::vector<MvccWrite> writes;
         // Release/abort enumerate the participant ledger. Only prepare/commit
@@ -278,7 +285,8 @@ std::set<node_id_t> DTX::MvccReleaseNodes(const std::vector<MvccWrite>& writes) 
         return nodes;
     }
     for (const auto& write : writes)
-        nodes.insert(read_write_set[write.index].second.node_id);
+        nodes.insert(SYSTEM_MODE == 4 ? mix_access_.at({write.table, write.key}).executor
+                                      : read_write_set[write.index].second.node_id);
     return nodes;
 }
 
@@ -286,7 +294,8 @@ std::map<node_id_t, std::vector<twopc_service::ItemID>> DTX::MvccItemMap(
         const std::vector<MvccWrite>& writes) const {
     std::map<node_id_t, std::vector<twopc_service::ItemID>> result;
     for (const auto& write : writes) {
-        const auto node = read_write_set[write.index].second.node_id;
+        const auto node = SYSTEM_MODE == 4 ? mix_access_.at({write.table, write.key}).executor
+                                           : read_write_set[write.index].second.node_id;
         twopc_service::ItemID id;
         id.set_table_id(write.table);
         id.set_page_no(write.rid.page_no_);
@@ -358,8 +367,22 @@ bool DTX::Commit2PCMvcc() {
         TxAbortWorkLoad();
         return false;
     }
+    if (SYSTEM_MODE == 4 && mvcc_exports_.empty()) {
+        // Remote snapshot reads export no writer context. All actual locks are lazy.
+        const bool ok = CommitLazy();
+        if (ok && mvcc_writes_) mvcc_changed_writers_.insert(compute_server->getNodeID());
+        return ok;
+    }
     const auto context = mvcc_snapshot_->context();
     CHECK(context.id.home == compute_server->getNodeID());
+    if (SYSTEM_MODE == 4) {
+        if (!FlushLazyWrites()) {
+            tx_status = TXStatus::TX_ABORTING;
+            TxAbortWorkLoad();
+            return false;
+        }
+        if (mvcc_undo_requested_) compute_server->Mvcc().Undo().Finish(context.id);
+    }
     auto locked = MvccWriteSet(false);
     auto changed = MvccWriteSet(true);
     const auto nodes = MvccReleaseNodes(locked);
@@ -384,8 +407,10 @@ bool DTX::Commit2PCMvcc() {
     prepared_2pc::Requests requests;
     if (writers.size() == 1) {
         const auto writer = *writers.begin();
-        auto request = SingleWriteRequest(changed, context);
-        if (writer == context.id.home) {
+        if (SYSTEM_MODE == 4 && writer == context.id.home) {
+            CommitMvccWriter(context);
+        } else if (writer == context.id.home) {
+            auto request = SingleWriteRequest(changed, context);
             const auto install_begin = benchmark_stats::NowNs();
             std::shared_ptr<prepared_2pc::Single> pending;
             const auto install = compute_server->InstallSingleMvccWrites(request, context, pending);
@@ -401,6 +426,7 @@ bool DTX::Commit2PCMvcc() {
         } else {
             commit_ts = compute_server->Mvcc().AllocateCommitTs(context);
             compute_server->RunMvccGate(context.id, context.id.home, "tso_reserved");
+            auto request = SingleWriteRequest(changed, context);
             request.set_kind(twopc_service::CommitRequest::REMOTE_SINGLE);
             request.set_commit_ts(commit_ts);
             const auto install_begin = benchmark_stats::NowNs();
@@ -410,10 +436,15 @@ bool DTX::Commit2PCMvcc() {
         }
     } else {
         const bool storage_notification = compute_server->IsCornusPrepareCommitEnabled();
-        commit_ts = compute_server->Mvcc().AllocateCommitTs(context);
-        compute_server->RunMvccGate(context.id, context.id.home, "tso_reserved");
         const auto prepare_begin = benchmark_stats::NowNs();
-        CHECK(TxPrepare(requests, storage_notification, changed));
+        if (!TxPrepare(requests, storage_notification, changed)) {
+            tx_status = TXStatus::TX_ABORTING;
+            TxAbortWorkLoad();
+            return false;
+        }
+        commit_ts = compute_server->Mvcc().AllocateCommitTs(context);
+        for (auto& entry : requests) entry.second.set_commit_ts(commit_ts);
+        compute_server->RunMvccGate(context.id, context.id.home, "tso_reserved");
         CHECK(requests.size() == writers.size());
         for (auto writer : writers) CHECK(requests.count(writer));
         mvcc_prepare_started_ = true;
@@ -459,13 +490,11 @@ void DTX::Abort2PCMvcc() {
     auto locked = MvccWriteSet(false);
     const auto nodes = MvccReleaseNodes(locked);
     auto locked_items = MvccItemMap(locked);
-    // 2PC never installs a business value before the irreversible commit
-    // decision, so an abortable transaction only holds row locks and private
-    // copies. Unlock and seal their undo subsegments; installed versions do not
-    // exist to restore.
+    // Remote writes are still private. Undo installed lazy rows before any lock is released.
+    if (SYSTEM_MODE == 4) RollbackLazyWrites();
     compute_server->ReleaseMvcc_2pc(context, start_ts, 0, locked_items, nodes, {}, false,
                                    TakeMvccReleaseCompletion(mvcc::State::Aborted));
     Abort();
     stats_attempt.Add(benchmark_stats::Abort, began);
-    stats_attempt.Finish(stats_totals, SYSTEM_MODE, is_distribute_txn, false);
+    stats_attempt.Finish(stats_totals, SYSTEM_MODE, stats_attempt.remote_row_fetch, false);
 }

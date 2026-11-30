@@ -118,14 +118,12 @@ private:
             };
             if (!local) {
                 const auto id = sample(size);
-                dtx.NoteKeyAccess(id < hot);
                 return id;
             }
             rank = sample(keys.size());
         } else if (zipf) rank = generator.next() % keys.size();
         else if (hot == keys.size() || Next()%100 < unsigned(hot_percent)) rank = Next()%hot;
         else rank = hot + Next()%(keys.size()-hot);
-        dtx.NoteKeyAccess(rank < hot);
         return keys[rank];
     }
     static DataItemPtr AccessRow(DTX& dtx, int table, itemkey_t key, bool write) {
@@ -194,7 +192,6 @@ private:
         }
         out.local = Owner(id) == home;
         out.writers = write ? 1 : 0;
-        dtx.DecideCommitMode();
         if (!dtx.TxExe(true, DTX::FetchOrder::IndependentRows)) return;
         if (items[0]) {
             char number[16];
@@ -249,7 +246,6 @@ private:
             leaves.emplace(index_keys[writes[2]], nullptr);
             for (auto& [page,item] : leaves) item = AccessRow(dtx,1,page,true);
         }
-        dtx.DecideCommitMode();
         const bool executed = dtx.TxExe();
         if (by_key) out.local = !dtx.stats_attempt.remote_row_fetch;
         if (!executed) return;

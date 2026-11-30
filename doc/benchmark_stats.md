@@ -116,7 +116,7 @@ YCSB 100,000 条记录共 33,334 个数据页，三个节点分别归属 11,200�
 
 ### 事务预热与正式测量
 
-存储端的 `local_storage_node.wal_preallocate_size` 是每条写节点 WAL 流的启动预分配容量。仓库配置为 `6GB`，三个写节点合计 18 GiB。压测在启动时初始化流，SQL 在打开对应数据库并定位其 WAL 后初始化。
+存储端的 `local_storage_node.wal_preallocate_size` 是每条写节点 WAL 流的启动预分配容量。仓库配置为 `8GB`，三个写节点合计 24 GiB。压测在启动时初始化流，SQL 在打开对应数据库并定位其 WAL 后初始化。
 
 脚本前部 `prewarm_seconds = 10`、`run_seconds = 60` 分别控制预热和正式测量；
 写入节点配置的 `benchmark_prewarm_seconds`、`benchmark_run_seconds`。`prewarm_seconds = 0` 关闭预热。
@@ -155,11 +155,11 @@ Pending 立即释放和获准的缓冲池淘汰，都通过现有释放请求捎
   `acquire_ns` 是本段第一次成功 Fetch 的获取耗时，复用现有计时；原地升级耗时不另外累计。
 - `read_count` / `write_count` 是本段 FetchS/X 次数，沿用现有排除 Commit 的口径；
   X 权限下也可能读，不能把权限模式当作业务读写类型。
-- `txn_count` 在当前 Lazy DTX 和 SQL 扫描／写入入口计数，同一事务尝试对同一页面在
+- `txn_count` 在当前 Lazy DTX、MIX 复用的本地写入和 SQL 扫描／写入入口计数，同一事务尝试对同一页面在
   同一 GPLM epoch 只算一次，重试是新尝试。同一 S epoch 中释放再加入，不再次计算
   已经计过的事务；这是接受的统计简化，不追求每段持有的严格独立去重。
   DTX 仅保留自己见过的页面 epoch，结束清理；页锁不保存事务 ID
-  集合。无 DTX 上下文的维护访问及旧 MIX 的远端参与者入口不计入该列；0 不表示没有物理访问。
+  集合。无 DTX 上下文的维护访问、MIX 的 Read2pcVisibleRow 读路径及远端参与者入口不计入该列；0 不表示没有物理访问。
   跨 epoch 相加不是全局去重事务数，也不表示已提交事务数。
 - `evicted` 区分淘汰与权限交接；`released_ns` 是 manager 本机单调时钟，只用于本机排序／窗口。
 - GPLM 按节点保留累计值，并仅保留每页最近 32 条明细；TSV 导出这 32 条，不能当作全量轨迹。
@@ -512,8 +512,8 @@ count_smoke_20261022。以上为功能短测，不代表正式性能结论；本
 
 ### 2026-11-04 阿里云首次部署与短测
 
-Ali-hybrid（172.16.219.124）运行控制脚本、storage_pool 和 remote_node；
-172.16.219.121/122/123 为三个计算节点。开发目录为 /data/workspace/Hybrid_Cloud_MP，
+Ali-hybrid运行控制脚本、storage_pool 和 remote_node；
+另外三台主机为计算节点。开发目录为 /data/workspace/Hybrid_Cloud_MP，
 部署目录为 /usr/local/exper/Hybrid_Cloud_MP。
 
 首次部署失败的原因是 scp 仅指定父目录，父目录不存在时源码落在 /usr/local/exper 本身，
@@ -706,7 +706,7 @@ PostgreSQL 对照：
 
 协议区别没有消除：Lazy 等待自己的结束记录；基础 2PC 保留 Prepare/Backup；Cornus 跳过 Backup；通知版仍走存储持久投票通知。Prepared Commit 的参与者结束日志仍沿用原有不等待方式，没有人为追加一个持久化阶段。共享的服务承诺是“等待的目标已真实持久化”，并不要求四种模式每事务产生同样条数、同样字节数或同样轮数的日志。
 
-真实服务器验证：Ali-hybrid (`172.16.219.124`) 为 storage_pool + remote_node，`.121/.122/.123` 为计算节点；沿用 AutoPL、Debug 构建、日志开启、NO_WAIT 和每节点单协程配置。
+真实服务器验证：Ali-hybrid 为 storage_pool + remote_node，另外三台主机为计算节点；沿用 AutoPL、Debug 构建、日志开启、NO_WAIT 和每节点单协程配置。
 
 - 四节点真实环境编译通过。常规矩阵 24/24 次运行完成：YCSB/SmallBank，2 线程 θ=0.6，以及 10 线程 θ=0.6/0.95，各自四模式、每节点 20 秒。三节点统计覆盖率均为 100%。
 - 每次运行后扫描存储端实际 LOG_FILE，跳过 16 字节文件头，校验记录边界、节点编号和每节点严格递增的 LSN。24 次合计 38,662,725 条日志全部通过；这是实际并发运行的检查，不等于对所有线程交错的形式证明。
@@ -839,12 +839,7 @@ PostgreSQL 对照：
 
 本轮只替换 bRPC 传输，保留事务协议、页面所有权和日志刷盘语义。运行入口仍是 `test_multi_node.py`，顶部 `use_rdma` 控制所有进程；脚本写入各节点 `compute_node_config.json` 的顶层 `use_rdma`。原 storage JSON 的独立开关已删除，避免计算端与存储端选用不同传输。结果 `config.json`、每模式 `metadata.json` 和 `stats.log` 保存传输选择。
 
-| 角色 | 管理 IP（eth0） | 实验 IP（eth1 / ERI） |
-| --- | --- | --- |
-| storage_pool + remote_node / 开发机 | 172.16.219.124 | 172.16.219.129 |
-| compute 0 | 172.16.219.125 | 172.16.219.131 |
-| compute 1 | 172.16.219.126 | 172.16.219.130 |
-| compute 2 | 172.16.219.127 | 172.16.219.128 |
+开发机运行 storage_pool 和 remote_node，另外三台主机分别运行 compute 0、1、2。四台主机均使用 eth0 管理、eth1（ERI）运行实验。
 
 四台均为 Ubuntu 22.04、ecs.g9i.2xlarge。新增 ERI 后，在 `/etc/netplan/60-hcmp-erdma.yaml` 为 eth1 启用 DHCP，并为另外三个实验 IP 配置走 eth1 的 /32 路由。辅助网卡不接管默认路由和 DNS。TCP 与 RDMA 对照均使用相同实验 IP；SSH 也可经这些私网地址访问，原 Ali-hybrid 管理入口继续可用。
 
@@ -920,7 +915,7 @@ Cornus-opt 以存储通知推进，报告 `storage_first_to_last_yes`：存储�
 
 对照本地 PG 的 `src/backend/access/transam/xlog.c:3090`：默认 wal_init_zero=true，段初始化使用 pg_pwrite_zeros，随后 pg_fsync；正常 WAL 使用偏移写。elog 的 `logicalfast.c:27885` 同样先 FileZero、同步，再按段内偏移写，注释明确指出仅 fallocate 的 unwritten extent 转换仍可能使小同步写支付元数据成本。初始化同步与常规 writer_sync 计时分开。
 
-存储节点 172.16.208.1，项目所在 nvme0n1/ext4，同一轮无数据库实验并行。临时新文件位于 build/storage_server 下，与 WAL 同盘；每次写 12 KiB 随机字节，随后 fdatasync。分别用 1/3 个独立文件并发，每个文件 2000 次写入，总长度 23.4375 MiB；两轮反向排列 append/fallocate/zero 顺序。三种方案分别是 O_APPEND 持续增长、posix_fallocate+fsync 后 pwrite、实际写零+fsync 后 pwrite。初始化费用单列，没有计入以下常规 fdatasync 均值。
+存储节点的项目盘为 nvme0n1/ext4，同一轮无数据库实验并行。临时新文件位于 build/storage_server 下，与 WAL 同盘；每次写 12 KiB 随机字节，随后 fdatasync。分别用 1/3 个独立文件并发，每个文件 2000 次写入，总长度 23.4375 MiB；两轮反向排列 append/fallocate/zero 顺序。三种方案分别是 O_APPEND 持续增长、posix_fallocate+fsync 后 pwrite、实际写零+fsync 后 pwrite。初始化费用单列，没有计入以下常规 fdatasync 均值。
 
 | 文件方式 | 单流 fdatasync ms | 三流 fdatasync ms |
 |---|---:|---:|
@@ -950,7 +945,7 @@ PG 的 `PreallocXlogFiles`（本地 PG 源码 `xlog.c:3516`）在当前段使用
 
 统计口径：`storage_wal_durable_bytes` / `storage_replay_read_bytes` 继续表示原始日志内容字节，不计零填充和 32 字节批次头；回放记录数不计物理头。`storage_log_stats` 增加 `initialized_segments`、`init_total_s`，统计启动及运行中全部新段初始化的次数/累计耗时，包含初始化同步与目录同步；它不是事务平均延迟，不能加到主阶段时间上。正常 write/fdatasync 计时仍只统计实际日志写入/同步；前台切段等待初始化、CRC/复制等处理落在 storage 的 other 差额内。后台初始化消耗的设备 I/O 仍在磁盘采样中，初始化成本只是前移，没有消失。
 
-实跑对照：同一组 172.16.208.1–4 / RDMA，YCSB 100,000 行、每节点 2 worker、20 秒、θ=0.6、local_ratio=0.5、80% 写、ID 复用概率 0、NO_WAIT。旧版基线为 357b619；最终新版为本节描述的分段实现，源码指纹见验证归档。除存储 WAL 文件实现外，业务与协议配置相同。下表提交/执行时间来自 txn_time_breakdown，分母为完成的事务尝试（含回滚）；fdatasync 为存储实际同步调用均值，TPS 为三个节点窗口 Commit TPS 之和。
+实跑对照：同一组 RDMA 主机，YCSB 100,000 行、每节点 2 worker、20 秒、θ=0.6、local_ratio=0.5、80% 写、ID 复用概率 0、NO_WAIT。旧版基线为 357b619；最终新版为本节描述的分段实现，源码指纹见验证归档。除存储 WAL 文件实现外，业务与协议配置相同。下表提交/执行时间来自 txn_time_breakdown，分母为完成的事务尝试（含回滚）；fdatasync 为存储实际同步调用均值，TPS 为三个节点窗口 Commit TPS 之和。
 
 | 模式 | 文件方案 | 执行 ms/attempt | 提交 ms/attempt | fdatasync ms/call | Commit TPS |
 |---|---|---:|---:|---:|---:|

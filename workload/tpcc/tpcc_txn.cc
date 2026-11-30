@@ -42,8 +42,8 @@ bool TxNewOrder(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, 
     int district_id_start = 1;
     int district_id_end_ = tpcc_client->num_district_per_warehouse;
 
-    const uint32_t warehouse_id = tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], warehouse_id_start_, warehouse_id_end_, dtx, is_partitioned || dtx->compute_server->UsesKeyRouting());
-    const uint32_t district_id = tpcc_client->RandomNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
+    const uint32_t warehouse_id = tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], warehouse_id_start_, warehouse_id_end_, dtx, is_partitioned || tpcc_client->UseWarehouseOwners(dtx->compute_server));
+    const uint32_t district_id = tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
     const uint32_t customer_id = tpcc_client->GetCustomerId(random_generator[dtx->coro_id]);
     int64_t c_key = tpcc_client->MakeCustomerKey(warehouse_id, district_id, customer_id);
 
@@ -79,9 +79,9 @@ bool TxNewOrder(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, 
             int64_t s_key;
             uint32_t supplier_warehouse_id;
             do {
-                supplier_warehouse_id = dtx->compute_server->UsesKeyRouting() && ComputeNodeCount > 1
+                supplier_warehouse_id = tpcc_client->UseWarehouseOwners(dtx->compute_server) && ComputeNodeCount > 1
                         ? tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse, dtx, false)
-                        : tpcc_client->RandomNumber(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse);
+                        : tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse);
             } while (supplier_warehouse_id == warehouse_id);
 
             all_local = 0;
@@ -348,8 +348,8 @@ bool TxPayment(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, D
     int district_id_start = 1;
     int district_id_end_ = tpcc_client->num_district_per_warehouse;
 
-    const uint32_t warehouse_id = tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], warehouse_id_start_, warehouse_id_end_, dtx, is_partitioned || dtx->compute_server->UsesKeyRouting());
-    const uint32_t district_id = tpcc_client->RandomNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
+    const uint32_t warehouse_id = tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], warehouse_id_start_, warehouse_id_end_, dtx, is_partitioned || tpcc_client->UseWarehouseOwners(dtx->compute_server));
+    const uint32_t district_id = tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
 
     int32_t c_w_id;
     int32_t c_d_id;
@@ -362,11 +362,11 @@ bool TxPayment(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, D
         // 15%: paying through another warehouse:
         // select in range [1, num_warehouses] excluding w_id
         do {
-            c_w_id = dtx->compute_server->UsesKeyRouting() && ComputeNodeCount > 1
+            c_w_id = tpcc_client->UseWarehouseOwners(dtx->compute_server) && ComputeNodeCount > 1
                 ? tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse, dtx, false)
-                : tpcc_client->RandomNumber(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse);
+                : tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse);
         } while (c_w_id == warehouse_id);
-        c_d_id = tpcc_client->RandomNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
+        c_d_id = tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
     }
     uint32_t customer_id = 0;
     // The payment amount (H_AMOUNT) is randomly selected within [1.00 .. 5,000.00].
@@ -499,7 +499,7 @@ bool TxDelivery(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, 
         // FIXME: select the lowest NO_O_ID with matching NO_W_ID (equals W_ID) and NO_D_ID (equals D_ID) in the NEW-ORDER table
         int min_o_id = tpcc_client->num_customer_per_district * tpcc_new_order_val_t::SCALE_CONSTANT_BETWEEN_NEWORDER_ORDER + 1;
         int max_o_id = tpcc_client->num_customer_per_district;
-        int o_id = tpcc_client->RandomNumber(random_generator[dtx->coro_id], min_o_id, max_o_id);
+        int o_id = tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], min_o_id, max_o_id);
         
         int64_t no_key = tpcc_client->MakeNewOrderKey(warehouse_id, d_id, o_id);
         tpcc_new_order_key_t norder_key;
@@ -622,7 +622,7 @@ bool TxOrderStatus(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_i
     int district_id_end_ = tpcc_client->num_district_per_warehouse;
 
     const uint32_t warehouse_id = tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], warehouse_id_start_, warehouse_id_end_, dtx, local_warehouse);
-    const uint32_t district_id = tpcc_client->RandomNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
+    const uint32_t district_id = tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
     uint32_t customer_id = 0;
 
     if (y <= 60) {
@@ -639,7 +639,7 @@ bool TxOrderStatus(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_i
 
     // FIXME: Currently, we use a random order_id to maintain the distributed transaction payload,
     // but need to search the largest o_id by o_w_id, o_d_id and o_c_id from the order table
-    int32_t order_id = tpcc_client->RandomNumber(random_generator[dtx->coro_id], 1, tpcc_client->num_customer_per_district);
+    int32_t order_id = tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], 1, tpcc_client->num_customer_per_district);
     uint64_t o_key = tpcc_client->MakeOrderKey(warehouse_id, district_id, order_id);
     tpcc_order_key_t order_key;
     order_key.o_id = o_key;
@@ -691,7 +691,7 @@ bool TxStockLevel(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id
     int district_id_end_ = tpcc_client->num_district_per_warehouse;
 
     const uint32_t warehouse_id = tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], warehouse_id_start_, warehouse_id_end_, dtx, local_warehouse);
-    const uint32_t district_id = tpcc_client->RandomNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
+    const uint32_t district_id = tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], district_id_start, district_id_end_);
 
     uint64_t d_key = tpcc_client->MakeDistrictKey(warehouse_id, district_id);
     tpcc_district_key_t dist_key;

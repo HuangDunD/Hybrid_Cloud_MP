@@ -1,3 +1,6 @@
+#include "storage/row_unlock_log.h"
+#include "storage/row_update_log.h"
+#include "mvcc/row.h"
 #include <algorithm>
 #include <assert.h>
 #include <ctime>
@@ -297,6 +300,18 @@ int LogReplay::ResolveTableFd(table_id_t table_id, const char* table_name_ptr, s
     return fd;
 }
 
+RmFileHdr LogReplay::RowFileHeader(int fd) {
+    const auto found = row_file_headers_.find(fd);
+    if (found != row_file_headers_.end()) return found->second;
+    RmFileHdr file{};
+    char buf[OFFSET_FILE_HDR + sizeof(file)];
+    disk_manager_->read_page(fd, PAGE_NO_RM_FILE_HDR, buf, sizeof(buf));
+    memcpy(&file, buf + OFFSET_FILE_HDR, sizeof(file));
+    file.CheckFormat();
+    if (mode != "sql") row_file_headers_.emplace(fd, file);
+    return file;
+}
+
 void LogReplay::apply_single_log(LogRecord* log) {
     switch(log->log_type_) {
         case LogType::INSERT: {
@@ -402,6 +417,36 @@ void LogReplay::apply_single_log(LogRecord* log) {
             PublishPageApplied(table_name, delete_log->page_no_, log_llsn);
 
         } break;
+        case LogType::ROW_UPDATE: {
+            const auto& update = static_cast<const RowUpdateLogRecord&>(*log);
+            const auto& id = update.target.id;
+            const auto table = ResolveTableName(id.table, update.table.data(), update.table.size());
+            const int fd = disk_manager_->open_file(table);
+            CHECK(fd >= 0);
+            const auto file = RowFileHeader(fd);
+            std::array<char, PAGE_SIZE> page;
+            disk_manager_->read_page(fd, id.page, page.data(), PAGE_SIZE);
+            auto* header = reinterpret_cast<RmPageHdr*>(page.data());
+            CHECK(header->LLSN_ == log->prev_lsn_ && header->LLSN_ < log->lsn_);
+            auto* item = mvcc::RowAt(page.data(), file, id);
+            const auto* value = reinterpret_cast<const char*>(item) + sizeof(DataItem);
+            const auto row = update.Reconstruct({value, size_t(item->value_size)});
+            if (!update.rollback) {
+                benchmark_stats::ScopedTimer timer(benchmark_stats::storage_undo_validate);
+                CHECK(undo_store_.Ready(row.previous, id, row.version.creator, row.value))
+                    << "main-row redo preceded its undo";
+            }
+            mvcc::InstallRow(*item, row);
+            // The row version and its value precede the page LSN. Any intervening
+            // lock fields are copied from this physical page, never from the WAL.
+            char* begin = reinterpret_cast<char*>(item) + offsetof(DataItem, valid);
+            const char* end = value + update.offset + update.target.value.size();
+            disk_manager_->update_value(fd, id.page, begin - page.data(), begin, end - begin);
+            header->pre_LLSN_ = header->LLSN_;
+            header->LLSN_ = log->lsn_;
+            disk_manager_->update_value(fd, id.page, OFFSET_PAGE_HDR, page.data(), sizeof(*header));
+            PublishPageApplied(table, id.page, log->lsn_);
+        } break;
         case LogType::UPDATE: {
             UpdateLogRecord* update_log = dynamic_cast<UpdateLogRecord*>(log);
             std::string table_name(update_log->table_name_, update_log->table_name_ + update_log->table_name_size_);
@@ -411,18 +456,7 @@ void LogReplay::apply_single_log(LogRecord* log) {
                 break;
             }
 
-            static thread_local std::unordered_map<int, RmFileHdr> file_hdr_cache;
-            RmFileHdr file_hdr{};
-            auto hdr_it = file_hdr_cache.find(fd);
-            if (mode != "sql" && hdr_it != file_hdr_cache.end()) {
-                file_hdr = hdr_it->second;
-            } else {
-                char page0_buf[sizeof(RmPageHdr) + sizeof(RmFileHdr)];
-                disk_manager_->read_page(fd, PAGE_NO_RM_FILE_HDR, page0_buf, sizeof(page0_buf));
-                file_hdr = *reinterpret_cast<RmFileHdr*>(page0_buf + OFFSET_FILE_HDR);
-                file_hdr.CheckFormat();
-                file_hdr_cache.emplace(fd, file_hdr);
-            }
+            const auto file_hdr = RowFileHeader(fd);
             if (update_log->rid_.slot_no_ < 0 || update_log->rid_.slot_no_ >= file_hdr.num_records_per_page_) {
                 assert(false);
             }
@@ -539,81 +573,60 @@ void LogReplay::apply_single_log(LogRecord* log) {
         case LogType::TWO_PHASE_DECISION:
         case LogType::BATCHEND:
             break;
+        case LogType::ROW_UNLOCK:
         case LogType::LOCK: {
-            LockLogRecord* lock_log = dynamic_cast<LockLogRecord*>(log);
+            const auto* unlock = dynamic_cast<const RowUnlockLogRecord*>(log);
+            const auto* lock = dynamic_cast<const LockLogRecord*>(log);
+            const auto& rid = unlock ? unlock->rid : lock->rid_;
+            PageKey target;
+            CHECK(PageForLog(*log, target));
+            const int fd = disk_manager_->open_file(target.first);
+            const auto& table_name = target.first;
+            CHECK(fd >= 0);
 
-            std::string table_name(lock_log->table_name_, lock_log->table_name_ + lock_log->table_name_size_);
-            int fd = disk_manager_->open_file(table_name);
-            if (fd < 0){
-                break;
-            }
+            const auto file_hdr = RowFileHeader(fd);
 
-            static thread_local std::unordered_map<int, RmFileHdr> file_hdr_cache;
-            RmFileHdr file_hdr{};
-            auto hdr_it = file_hdr_cache.find(fd);
-            if (mode != "sql" && hdr_it != file_hdr_cache.end()) {
-                file_hdr = hdr_it->second;
-            } else {
-                char page0_buf[sizeof(RmPageHdr) + sizeof(RmFileHdr)];
-                disk_manager_->read_page(fd, PAGE_NO_RM_FILE_HDR, page0_buf, sizeof(page0_buf));
-                file_hdr = *reinterpret_cast<RmFileHdr*>(page0_buf + OFFSET_FILE_HDR);
-                file_hdr.CheckFormat();
-                file_hdr_cache.emplace(fd, file_hdr);
-            }
-
-            if (lock_log->rid_.slot_no_ < 0 || lock_log->rid_.slot_no_ >= file_hdr.num_records_per_page_) {
-                assert(false);
-            }
-
+            CHECK(rid.slot_no_ >= 0 && rid.slot_no_ < file_hdr.num_records_per_page_);
             RmPageHdr page_hdr{};
-            disk_manager_->read_page(fd, lock_log->rid_.page_no_, reinterpret_cast<char*>(&page_hdr), sizeof(RmPageHdr));
-
-            const LLSN log_llsn = static_cast<LLSN>(lock_log->lsn_);
-            const int slot_no = lock_log->rid_.slot_no_;
-
-            if (page_hdr.LLSN_ >= log_llsn || log->prev_lsn_ != page_hdr.LLSN_) {
-                assert(false);
+            disk_manager_->read_page(fd, rid.page_no_, reinterpret_cast<char*>(&page_hdr), sizeof(page_hdr));
+            CHECK(log->prev_lsn_ == page_hdr.LLSN_ && log->lsn_ > page_hdr.LLSN_);
+            const int offset = sizeof(RmPageHdr) + OFFSET_PAGE_HDR + file_hdr.bitmap_size_ +
+                               rid.slot_no_ * (file_hdr.record_size_ + sizeof(itemkey_t));
+            // The row on disk contains an inert process pointer. Copy scalar fields only.
+            char tuple[sizeof(itemkey_t) + offsetof(DataItem, mvcc)];
+            CHECK(pread(fd, tuple, sizeof(tuple), off_t(rid.page_no_) * PAGE_SIZE + offset) == sizeof(tuple));
+            char* row = tuple + sizeof(itemkey_t);
+            auto set = [row](size_t at, auto value) { memcpy(row + at, &value, sizeof(value)); };
+            if (unlock) {
+                itemkey_t key;
+                tx_id_t holder;
+                memcpy(&key, tuple, sizeof(key));
+                memcpy(&holder, row + offsetof(DataItem, timeStamp), sizeof(holder));
+                CHECK(key == unlock->key);
+                // If the row reached disk before its page LSN, repeating the same
+                // transition must also accept the already-installed successor.
+                CHECK(holder == unlock->old_holder || (unlock->next_holder && holder == unlock->next_holder));
+                set(offsetof(DataItem, lock), unlock->next_holder ? EXCLUSIVE_LOCKED : UNLOCKED);
+                if (unlock->next_holder) {
+                    set(offsetof(DataItem, timeStamp), unlock->next_holder);
+                    set(offsetof(DataItem, txn_home_node), unlock->next_home);
+                    set(offsetof(DataItem, lock_wait_record_node), unlock->next_queue);
+                }
+                if (unlock->commit_ts) set(offsetof(DataItem, commitTimeStamp), unlock->commit_ts);
+                if (unlock->stamp_version) set(offsetof(DataItem, version), unlock->commit_ts);
+            } else {
+                set(offsetof(DataItem, lock), lock->lock_type_);
+                set(offsetof(DataItem, timeStamp), lock->timeStamp_);
+                set(offsetof(DataItem, txn_home_node), lock->txn_home_node_);
+                set(offsetof(DataItem, lock_wait_record_node), lock->lock_wait_record_node_);
             }
-
+            constexpr auto begin = offsetof(DataItem, lock);
+            disk_manager_->update_value(fd, rid.page_no_, offset + sizeof(itemkey_t) + begin,
+                                        row + begin, offsetof(DataItem, mvcc) - begin);
             page_hdr.pre_LLSN_ = page_hdr.LLSN_;
-            page_hdr.LLSN_ = log_llsn;
-
-            int bitmap_offset = sizeof(RmPageHdr) + OFFSET_PAGE_HDR;
-            int tuple_offset = bitmap_offset + file_hdr.bitmap_size_ + slot_no * (file_hdr.record_size_ + sizeof(itemkey_t));
-            int item_offset = tuple_offset + sizeof(itemkey_t);
-            lock_t lock_type = lock_log->lock_type_;
-            tx_id_t time_stamp = lock_log->timeStamp_;
-            uint8_t txn_home_node = lock_log->txn_home_node_;
-            uint8_t lock_wait_record_node = lock_log->lock_wait_record_node_;
-
-            // 一次读出整个 DataItem，改完 lock + timeStamp 后整体写回，避免两次 update_value。
-            // 注意：DataItem 含有指针成员，且其析构会 delete[] value，因此这里用裸字节缓冲，
-            //      避免栈上 DataItem 析构时对从磁盘读出的“伪指针” value 调用 delete[] 而崩溃。
-            char item_raw[sizeof(DataItem)];
-            ssize_t br = pread(fd, item_raw, sizeof(DataItem), (off_t)lock_log->rid_.page_no_ * PAGE_SIZE + item_offset);
-            if (br != sizeof(DataItem)) {
-                LOG(ERROR) << "pread DataItem failed in LOCK replay";
-                assert(false);
-            }
-            // 直接按字节偏移修改锁相关字段。txn_home_node / lock_wait_record_node 必须一起落盘：
-            // 等待者按 lock_wait_record_node 找解锁节点，丢了这两个字段会把队列挂到错误节点。
-            std::memcpy(item_raw + offsetof(DataItem, lock), &lock_type, sizeof(lock_t));
-            std::memcpy(item_raw + offsetof(DataItem, timeStamp), &time_stamp, sizeof(tx_id_t));
-            std::memcpy(item_raw + offsetof(DataItem, txn_home_node), &txn_home_node, sizeof(uint8_t));
-            std::memcpy(item_raw + offsetof(DataItem, lock_wait_record_node), &lock_wait_record_node, sizeof(uint8_t));
-
-            disk_manager_->update_value(fd, lock_log->rid_.page_no_, item_offset, item_raw, sizeof(DataItem));
-            disk_manager_->update_value(fd, lock_log->rid_.page_no_, OFFSET_PAGE_HDR, reinterpret_cast<char*>(&page_hdr), sizeof(RmPageHdr));
-            PublishPageApplied(table_name, lock_log->rid_.page_no_, log_llsn);
-
-            // LOG(INFO) << "Apply Lock Log , table_name = " << table_name
-            //           << " page_id = " << lock_log->rid_.page_no_
-            //           << " slot_no = " << lock_log->rid_.slot_no_
-            //           << " log lsn = " << log_llsn
-            //           << " log prev_lsn = " << log->prev_lsn_
-            //           << " lock = " << (int)lock_type
-            //           << " ts = " << time_stamp;
-
+            page_hdr.LLSN_ = log->lsn_;
+            disk_manager_->update_value(fd, rid.page_no_, OFFSET_PAGE_HDR, reinterpret_cast<char*>(&page_hdr), sizeof(page_hdr));
+            PublishPageApplied(table_name, rid.page_no_, log->lsn_);
         } break;
         default:
         break;
@@ -700,6 +713,16 @@ std::shared_ptr<LogRecord> DecodeRecord(const char* data, uint32_t size) {
         case LogType::UNDO_PAGE: record.reset(new undo::Redo); break;
         case LogType::BATCHEND: record.reset(new BatchEndLogRecord); break;
         case LogType::LOCK: record.reset(new LockLogRecord); break;
+        case LogType::ROW_UPDATE: {
+            auto update = std::make_shared<RowUpdateLogRecord>();
+            update->Decode(data, size);
+            return update;
+        }
+        case LogType::ROW_UNLOCK: {
+            auto unlock = std::make_shared<RowUnlockLogRecord>();
+            unlock->Decode(data, size);
+            return unlock;
+        }
         default: ReplayError("unknown record type");
     }
     if (type == LogType::UNDO_PAGE) {
@@ -998,9 +1021,19 @@ bool LogReplay::PageForLog(const LogRecord& log, PageKey& key) const {
             const auto& r = static_cast<const UpdateLogRecord&>(log);
             key = {std::string(r.table_name_, r.table_name_size_), r.rid_.page_no_}; return true;
         }
+        case LogType::ROW_UPDATE: {
+            const auto& r = static_cast<const RowUpdateLogRecord&>(log);
+            key = {ResolveTableName(r.target.id.table, r.table.data(), r.table.size()), page_id_t(r.target.id.page)};
+            return true;
+        }
+        case LogType::ROW_UNLOCK: {
+            const auto& r = static_cast<const RowUnlockLogRecord&>(log);
+            key = {ResolveTableName(r.table_id, r.table.data(), r.table.size()), r.rid.page_no_}; return true;
+        }
         case LogType::LOCK: {
             const auto& r = static_cast<const LockLogRecord&>(log);
-            key = {std::string(r.table_name_, r.table_name_size_), r.rid_.page_no_}; return true;
+            const auto table = r.table_name_.empty() ? ResolveTableName(r.table_id_, nullptr, 0) : r.table_name_;
+            key = {table, r.rid_.page_no_}; return true;
         }
         case LogType::INSERT: {
             const auto& r = static_cast<const InsertLogRecord&>(log);
@@ -1156,7 +1189,8 @@ bool LogReplay::ReadStream(Stream& stream, bool recovering_sql, bool collect_sql
         if (benchmark_image_only) {
             sql_recovery_.ObserveBenchmark(*log);
             PageKey page;
-            if ((log->log_type_ == LogType::LOCK || log->log_type_ == LogType::UPDATE) &&
+            if ((log->log_type_ == LogType::LOCK || log->log_type_ == LogType::UPDATE ||
+                 log->log_type_ == LogType::ROW_UPDATE || log->log_type_ == LogType::ROW_UNLOCK) &&
                 PageForLog(*log, page)) benchmark_pages_.insert(page);
         } else {
             if (collect_sql_outcomes) sql_recovery_.Observe(*log);

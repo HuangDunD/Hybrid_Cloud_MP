@@ -1,3 +1,5 @@
+#include "storage/row_unlock_log.h"
+#include "storage/row_update_log.h"
 #include "common/fatal_checks.h"
 #include <algorithm>
 #include <atomic>
@@ -63,7 +65,25 @@ void CheckDeltaChain() {
     std::string legacy(8 + undo::kRefBytes, '\0');
     legacy[0] = 1;
     legacy += undo::EncodeRow(original);
-    CHECK(undo::EncodeRecord(full) == legacy && !undo::DecodeRecord(legacy).delta);
+    const auto compact = undo::EncodeRecord(full);
+    CHECK(compact.size() + 111 == legacy.size());
+    CHECK(undo::EncodeRecord(undo::DecodeRecord(legacy)) == legacy);
+    CHECK(undo::EncodeRecord(undo::DecodeRecord(compact)) == compact);
+    const undo::Ref nonempty{key, 0, 1, 2};
+    for (const bool txn_ref : {false, true}) {
+        for (const bool row_ref : {false, true}) {
+            auto r = full;
+            if (txn_ref) { r.sequence = 2; r.previous_txn = nonempty; }
+            if (row_ref) r.old.previous = nonempty;
+            const auto bytes = undo::EncodeRecord(r);
+            const auto decoded = undo::DecodeRecord(bytes);
+            CHECK(decoded.previous_txn == r.previous_txn && decoded.old.previous == r.old.previous);
+            r.fixed_refs_on_disk = true;
+            CHECK(undo::EncodeRecord(r).size() - bytes.size() ==
+                  (txn_ref && row_ref ? 0 : (!txn_ref + !row_ref) * undo::kRefBytes - 1));
+        }
+    }
+    Death([&] { auto bad = compact; bad[8] = char(0x83); undo::DecodeRecord(bad); });
     auto page = undo::Initialize(key, txn, 1);
     auto next = original;
     for (uint32_t i = 0; i < 3; ++i) {
@@ -103,7 +123,7 @@ void CheckDeltaChain() {
     }
     CHECK(undo::EncodeRow(next) == undo::EncodeRow(original));
     full.CompactFor("short");
-    CHECK(undo::EncodeRecord(full) == legacy);
+    CHECK(undo::EncodeRecord(full) == compact);
 }
 void CheckFormats() {
     static_assert(sizeof(DataItem) == 72 + sizeof(mvcc::RowFields));
@@ -353,6 +373,7 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
     current.previous = ref;
     current.version = {txn, false, false};
     current.value.replace(4, 4, "new!");
+    record.fixed_refs_on_disk = legacy;
     if (!legacy) {
         record.CompactFor(current.value);
         CHECK(record.delta);
@@ -363,8 +384,10 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
     auto next = page1;
     mvcc::InstallRow(*mvcc::RowAt(next.data(), file, rid), current);
     RmRecord rm(rid.key, file.record_size_, next.data() + offset + sizeof(rid.key));
-    UpdateLogRecord update(0, 0, txn.local, rm, Rid{1, 0}, table);
-    update.history = UpdateHistory::Install;
+    UpdateLogRecord full_update(0, 0, txn.local, rm, Rid{1, 0}, table);
+    full_update.history = UpdateHistory::Install;
+    RowUpdateLogRecord patch(0, txn.local, table, false, initial, current);
+    LogRecord& update = legacy ? static_cast<LogRecord&>(full_update) : static_cast<LogRecord&>(patch);
     update.lsn_ = 3;
     update.prev_lsn_ = 0;
     if (main_first || wrong_successor) {
@@ -426,12 +449,11 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
         replay.Drain();
         disk.read_page(fd, 1, applied.data(), PAGE_SIZE);
         CHECK(undo::EncodeRow(mvcc::CopyRow(applied.data(), file, rid)) == undo::EncodeRow(current));
-        auto orphan = append;
-        orphan.slot = 1;
-        orphan.prev_lsn_ = 2;
+        auto next_record = record;
+        next_record.sequence = 2;
+        next_record.previous_txn = ref;
+        undo::Redo orphan(undo::Operation::Append, key, txn, 2, 1, next_record);
         orphan.lsn_ = 4;
-        orphan.record.sequence = 2;
-        orphan.record.previous_txn = ref;
         const auto encoded = Encode(orphan);
         durable.write_batch_log_to_disk(encoded);
         replay.PublishDurable(0, main_end + header_bytes + encoded.size(), encoded.size());
@@ -451,6 +473,48 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
         disk.read_page(fd, 1, applied.data(), PAGE_SIZE);
         CHECK(reinterpret_cast<const RmPageHdr*>(applied.data())->LLSN_ == retained.lsn_);
         CHECK(undo::EncodeRow(mvcc::CopyRow(applied.data(), file, rid)) == undo::EncodeRow(current));
+
+        // Handoff A -> B also stamps A's version. A replayed old handoff
+        // must leave B's subsequent unlock and the installed value intact.
+        const auto a = tx_id_t(256), b = tx_id_t(513);
+        LockLogRecord acquired(0, 1, 1, 0, table, Rid{1, 0}, EXCLUSIVE_LOCKED, a, 0, 1);
+        acquired.prev_lsn_ = 5; acquired.lsn_ = 6;
+        RowUnlockLogRecord handoff(1, 1, 0, table, Rid{1, 0}, rid.key, a, b, 1, 1, 500, true);
+        handoff.prev_lsn_ = 6; handoff.lsn_ = 7;
+        RowUnlockLogRecord release(1, 2, 0, table, Rid{1, 0}, rid.key, b, 0, 0, 0, 0, false);
+        release.prev_lsn_ = 7; release.lsn_ = 8;
+        reads.write_batch_log_to_disk(Encode(acquired) + Encode(handoff));
+        replay.Drain();
+        disk.read_page(fd, 1, applied.data(), PAGE_SIZE);
+        auto* row = mvcc::RowAt(applied.data(), file, rid);
+        CHECK(row->lock == EXCLUSIVE_LOCKED && row->timeStamp == b && row->txn_home_node == 1 &&
+              row->lock_wait_record_node == 1 && row->version == 500 && row->commitTimeStamp == 500);
+        reads.write_batch_log_to_disk(Encode(release) + Encode(handoff));
+        replay.Drain();
+        disk.read_page(fd, 1, applied.data(), PAGE_SIZE);
+        row = mvcc::RowAt(applied.data(), file, rid);
+        CHECK(row->lock == UNLOCKED && row->version == 500 && row->commitTimeStamp == 500);
+        CHECK(undo::EncodeRow(mvcc::CopyRow(applied.data(), file, rid)) == undo::EncodeRow(current));
+
+        if (!legacy) {
+            RowUpdateLogRecord rollback(1, 2, table, true, current, initial);
+            CHECK(rollback.span && rollback.offset == 4 && rollback.target.value.size() == 4);
+            rollback.prev_lsn_ = 8; rollback.lsn_ = 9;
+            // Crash window: the new version header and half the restored bytes
+            // already reached storage, but the page still shows its predecessor.
+            auto partial = applied;
+            auto* partial_item = mvcc::RowAt(partial.data(), file, rid);
+            mvcc::InstallRow(*partial_item, initial);
+            auto* value = reinterpret_cast<char*>(partial_item) + sizeof(DataItem);
+            memcpy(value + 6, current.value.data() + 6, 2);
+            disk.write_page(fd, 1, partial.data(), PAGE_SIZE);
+            reads.write_batch_log_to_disk(Encode(rollback) + Encode(rollback));
+            replay.Drain();
+            disk.read_page(fd, 1, applied.data(), PAGE_SIZE);
+            CHECK(undo::EncodeRow(mvcc::CopyRow(applied.data(), file, rid)) == undo::EncodeRow(initial));
+            row = mvcc::RowAt(applied.data(), file, rid);
+            CHECK(row->lock == UNLOCKED && row->version == 500 && row->commitTimeStamp == 500);
+        }
     }
     disk.write_page(fd, 1, page1.data(), PAGE_SIZE);
     std::filesystem::remove(undo::SpaceFile(key));
@@ -527,6 +591,93 @@ void CheckLastUndoPage() {
     CHECK(manager.ReadRollback(ref, other, 1).old.value == old.value);
 }
 
+void CheckRowUpdateFormat() {
+    const auto before = Old(1004);
+    auto after = before;
+    after.previous = {key, 0, 1, 7};
+    after.version = {txn, false, false};
+    after.value.replace(4, 100, 100, 'b');
+    RowUpdateLogRecord patch(0, txn.local, "t", false, before, after);
+    patch.lsn_ = 9;
+    const auto bytes = Encode(patch);
+    RowUpdateLogRecord read;
+    read.Decode(bytes.data(), bytes.size());
+    CHECK(read.span && !read.rollback && read.offset == 4 && read.target.value.size() == 100);
+    CHECK(undo::EncodeRow(read.Reconstruct(before.value)) == undo::EncodeRow(after));
+    CHECK(read.Reconstruct(after.value).value == after.value);
+    Death([&] { auto bad = before.value; bad.back() ^= 1; read.Reconstruct(bad); });
+    Death([&] { read.Decode(bytes.data(), bytes.size() - 1); });
+
+    auto wide = before;
+    wide.value.assign(wide.value.size(), 'c');
+    RowUpdateLogRecord full(1, 2, "t", true, after, wide);
+    full.lsn_ = 10;
+    auto full_bytes = Encode(full);
+    read.Decode(full_bytes.data(), full_bytes.size());
+    CHECK(!read.span && read.rollback && read.Reconstruct(before.value).value == wide.value);
+    RowUpdateLogRecord no_value(1, 2, "t", true, after, after);
+    CHECK(no_value.span && no_value.target.value.empty() && no_value.offset == 0);
+    std::cout << "PASS row-update full/span, exact post-image, corrupt base and repeated apply\n";
+}
+void CheckCompactWal() {
+    for (const auto& name : {std::string{}, std::string{"checking"}}) {
+        for (const auto state : {UNLOCKED, EXCLUSIVE_LOCKED}) {
+            LockLogRecord lock(0, 2, 17, 3, name, Rid{42, 3}, state, 812, 1, 2);
+            const auto bytes = Encode(lock);
+            LockLogRecord decoded;
+            decoded.deserialize(bytes.data());
+            CHECK(decoded.table_name_ == name && decoded.table_id_ == 3 && decoded.rid_.page_no_ == 42 &&
+                  decoded.rid_.slot_no_ == 3 && decoded.lock_type_ == state && decoded.timeStamp_ == 812 &&
+                  decoded.txn_home_node_ == 1 && decoded.lock_wait_record_node_ == 2 && Encode(decoded) == bytes);
+            if (name.empty()) {
+                CHECK(bytes.size() == 67);
+                Death([&] { auto bad = bytes; bad[LOG_HEADER_SIZE + sizeof(table_id_t) + sizeof(Rid)] = 2;
+                            decoded.deserialize(bad.data()); });
+            }
+        }
+    }
+
+    const mvcc::TxnId remote{epoch, 1, 37};
+    undo::Record first_record{1, {}, Old(undo::kMaxValueBytes)};
+    undo::Redo first(undo::Operation::FirstAppend, key, remote, 0, 0, first_record);
+    first.lsn_ = 10;
+    const auto bytes = Encode(first);
+    CHECK(bytes.size() == 108 + undo::EncodeRecord(first_record).size());
+    undo::Redo decoded;
+    decoded.Decode(bytes.data(), bytes.size());
+    CHECK(decoded.page == key && decoded.segment == remote && Encode(decoded) == bytes);
+    undo::PageBytes page{};
+    decoded.Apply(page, false);
+    undo::Redo seal(undo::Operation::Seal, key, remote, 10);
+    seal.lsn_ = 20;
+    seal.Apply(page, true);
+    // Historical redo stored the full page and segment identities. Re-encoding
+    // a queued duplicate must reproduce its original bytes, including the checksum.
+    auto legacy = Encode(seal).substr(0, LOG_HEADER_SIZE);
+    auto put = [&](uint64_t value, size_t width) {
+        for (size_t i = 0; i < width; ++i) legacy.push_back(char(value >> (8 * i)));
+    };
+    put(1, 4);
+    put(uint32_t(undo::Operation::Seal), 4);
+    legacy += undo::EncodeKey(key) + undo::EncodeTxn(remote);
+    put(0, 4);
+    put(0, 4);
+    const uint32_t length = legacy.size() + 8;
+    memcpy(legacy.data() + OFFSET_LOG_TOT_LEN, &length, sizeof(length));
+    put(undo::Checksum(legacy), 8);
+    undo::Redo old_seal;
+    old_seal.Decode(legacy.data(), legacy.size());
+    CHECK(old_seal.page == key && old_seal.segment == remote && Encode(old_seal) == legacy &&
+          old_seal.log_tot_len_ == seal.log_tot_len_ + 28);
+    old_seal.Apply(page, true);
+    const auto sealed = page;
+    decoded.Apply(page, true);
+    CHECK(page == sealed && undo::Read(page, {key, 0, 1, 10}, rid).old.value == first_record.old.value);
+    Death([&] { auto other = decoded; other.record.old.value[0] ^= 1; other.Apply(page, true); });
+    Death([&] { undo::Redo collision(undo::Operation::Initialize, key, remote, 0);
+                collision.lsn_ = 10; collision.Apply(page, true); });
+    std::cout << "PASS compact LOCK and first undo append: remote identity, maximum row and duplicate replay\n";
+}
 void CheckOutOfOrderReplay() {
     Scratch scratch;
     DiskManager disk;
@@ -553,6 +704,8 @@ int main() {
     EnableFatalChecks();
     std::cout << std::unitbuf;
     CheckFormats();
+    CheckCompactWal();
+    CheckRowUpdateFormat();
     CheckDeltaChain();
     Death([] { CheckReferenceReplay(false, false, true); });
     CheckMainLayout();

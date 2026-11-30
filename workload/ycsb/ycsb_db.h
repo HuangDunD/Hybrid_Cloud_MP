@@ -123,9 +123,6 @@ public:
         std::vector<itemkey_t> keys(10);
         generate_ten_keys(keys , seed , is_partitioned , dtx, zip_fans, id_window);
 
-        // SYSTEM_MODE == 4：根据本事务的热点偏斜度，决定走 2PC 还是 Lazy 提交
-        dtx->DecideCommitMode();
-
         for (int i = 0 ; i < 10 ; i++){
             if (rw_flags[i]){
                 auto rw_user_id = std::make_shared<DataItem>(0);
@@ -221,17 +218,6 @@ public:
                     } while (write_owner_count &&
                              std::find(keys.begin(), keys.begin() + i, keys[i]) != keys.begin() + i);
                 }
-                // 接下来，需要去判断下这个选择的 key 是否是热点 key
-                // 把 zipfian 访问索引落在前 HOT_KEY_TOP_N 个的视为热点 key（来自 compute_node_config.json）
-                {
-                    uint64_t total_keys = node_keys.size();
-                    uint64_t num_hot_keys = (uint64_t)HOT_KEY_TOP_N;
-                    if (num_hot_keys > total_keys) num_hot_keys = total_keys;
-                    bool hot = reused
-                        ? std::find(node_keys.begin(), node_keys.begin() + num_hot_keys, keys[i]) != node_keys.begin() + num_hot_keys
-                        : idx < num_hot_keys;
-                    dtx->NoteKeyAccess(hot);
-                }
                 continue;
             }
             // 不用 zipfian，但是页面的 key 是随机分布的
@@ -251,26 +237,20 @@ public:
                 if (num_hot_keys == 0) num_hot_keys = 1;          // 防御：避免 % 0
                 if (num_hot_keys > total_keys) num_hot_keys = total_keys;
                 uint64_t idx;
-                bool is_hot;
                 if (FastRand(seed) % 100 < (uint64_t)tx_hot_rate){
                     idx = FastRand(seed) % num_hot_keys;
-                    is_hot = true;
                 } else {
                     uint64_t cold_cnt = total_keys - num_hot_keys;
                     if (cold_cnt == 0){
                         idx = FastRand(seed) % num_hot_keys;
-                        is_hot = true;
                     } else {
                         idx = num_hot_keys + (FastRand(seed) % cold_cnt);
-                        is_hot = false;
                     }
                 }
                 keys[i] = node_keys[idx];
-                dtx->NoteKeyAccess(is_hot);
                 continue;
             }
             assert(access_pattern == 0);
-            bool seq_is_hot = false;
             // 页面的 key 是顺序排列的，且不用 zipfian
             {
                 // 根据 is_partition 和 TX_HOT 以及热点事务的比例来生成一个 page_id
@@ -281,15 +261,12 @@ public:
                 if (FastRand(seed) % 100 < tx_hot_rate){
                     // 热点事务，需要访问热点页面
                     page_id = FastRand(seed) % num_hot_this_node;
-                    seq_is_hot = true;
                 }else {
                     int cold_pages = node_page_num - num_hot_this_node;
                     if (cold_pages <= 0){
                         page_id = FastRand(seed) % num_hot_this_node;
-                        seq_is_hot = true;
                     } else {
                         page_id = (FastRand(seed) % cold_pages) + num_hot_this_node;
-                        seq_is_hot = false;
                     }
                 }
             }
@@ -310,7 +287,6 @@ public:
             // 顺序生成模式下 key = (page_id-1)*account_cnt_per_page + slot_in_page
             int slot = (slot_in_page >= 0) ? slot_in_page : (int)(FastRand(seed) % account_cnt_per_page);
             keys[i] = (page_id - 1) * account_cnt_per_page + slot;
-            dtx->NoteKeyAccess(seq_is_hot);
         }
         // Generated targets, including reads and aborted attempts, drive locality.
         // Neither cache residency nor transaction outcome affects the next workload.

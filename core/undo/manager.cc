@@ -144,22 +144,26 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
         const auto key = *segment->page;
         Page* frame = access_.FetchUndoPage(key, true, create);
         PageBytes bytes{};
-        if (create)
-            Apply(Redo(Operation::Initialize, key, txn, 0), bytes, frame, false);
-        else
+        uint64_t previous = 0;
+        uint32_t slot = 0;
+        if (!create) {
             memcpy(bytes.data(), frame->get_data(), PAGE_SIZE);
-        auto h = Inspect(bytes);
-        CHECK(h.key == key && h.segment == txn && !h.seal_lsn);
-        if (!Fits(bytes, record)) {
-            Apply(Redo(Operation::Seal, key, txn, h.lsn), bytes, frame, true);
-            access_.ReleaseUndoPage(key, true);
-            segment->page.reset();
-            continue;
+            const auto h = Inspect(bytes);
+            CHECK(h.key == key && h.segment == txn && !h.seal_lsn);
+            if (!Fits(bytes, record)) {
+                Apply(Redo(Operation::Seal, key, txn, h.lsn), bytes, frame, true);
+                access_.ReleaseUndoPage(key, true);
+                segment->page.reset();
+                continue;
+            }
+            previous = h.lsn;
+            slot = h.count;
         }
-        const auto lsn = Apply(Redo(Operation::Append, key, txn, h.lsn, h.count, record), bytes, frame, true);
+        const auto op = create ? Operation::FirstAppend : Operation::Append;
+        const auto lsn = Apply(Redo(op, key, txn, previous, slot, record), bytes, frame, !create);
         access_.ReleaseUndoPage(key, true);
         segment->sequence = record.sequence;
-        segment->tail = {key, h.count, 1, lsn};
+        segment->tail = {key, slot, 1, lsn};
         return segment->tail;
     }
 }

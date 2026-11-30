@@ -11,6 +11,9 @@ constexpr uint64_t kFnvPrime = 1099511628211ULL;
 constexpr uint32_t kPageMagic = 0x554e4431;
 constexpr uint32_t kDeltaFormat = 2;
 constexpr size_t kDeltaHeaderBytes = 4 * sizeof(uint32_t);
+// A legacy previous_txn begins with page kind 0 (null) or 1 (undo).
+constexpr uint8_t kCompactRefs = 0x80, kTxnRefPresent = 1, kRowRefPresent = 2;
+constexpr size_t kMinRecordBytes = kRecordFixedBytes - 2 * kRefBytes + 1;
 void ValidateDelta(const Record& r) {
     const auto& d = *r.delta;
     CHECK(d.length <= kMaxValueBytes && d.offset <= d.length &&
@@ -151,8 +154,10 @@ Entry EntryAt(const PageBytes& bytes, const Header& h, uint32_t slot) {
         CHECK(d.U(4) == 1) << "unsupported record generation";
         CHECK(d.U(4) == i);
         const auto lsn = d.U(8), previous = d.U(8);
-        CHECK(length >= kRecordFixedBytes && length <= h.used - pos - kEntryBytes);
-        CHECK(lsn > previous && previous == last_lsn && lsn <= h.lsn);
+        CHECK(length >= kMinRecordBytes && length <= h.used - pos - kEntryBytes);
+        // A merged creation and first append share one LSN and have no predecessor.
+        const bool first_append = i == 0 && previous == 0 && lsn == h.init_lsn;
+        CHECK(lsn > previous && (first_append || previous == last_lsn) && lsn <= h.lsn);
         last_lsn = lsn;
         if (i == slot) result = {lsn, previous, {bytes.data() + pos + kEntryBytes, size_t(length)}};
         pos += kEntryBytes + length;
@@ -187,7 +192,7 @@ void Validate(const Ref& r) {
         return;
     }
     Validate(r.page);
-    CHECK(r.generation == 1 && r.slot < (PAGE_SIZE - kPageHeaderBytes) / (kEntryBytes + kRecordFixedBytes));
+    CHECK(r.generation == 1 && r.slot < (PAGE_SIZE - kPageHeaderBytes) / (kEntryBytes + kMinRecordBytes));
 }
 bool ValidRefBytes(std::string_view bytes) {
     if (bytes.size() != kRefBytes) return false;
@@ -211,7 +216,7 @@ bool ValidRefBytes(std::string_view bytes) {
            writer < MAX_REMOTE_NODE_NUM && number > 0 &&
            number < uint32_t(std::numeric_limits<int32_t>::max()) && generation == 1 &&
            reserved == 0 && ref_generation == 1 && lsn > 0 &&
-           slot < (PAGE_SIZE - kPageHeaderBytes) / (kEntryBytes + kRecordFixedBytes);
+           slot < (PAGE_SIZE - kPageHeaderBytes) / (kEntryBytes + kMinRecordBytes);
 }
 std::string EncodeRef(const Ref& ref) { Encoder e; PutRef(e,ref); return e.bytes; }
 Ref DecodeRef(std::string_view bytes) { CHECK(bytes.size()==kRefBytes); Decoder d(bytes); auto ref=GetRef(d); d.End(); return ref; }
@@ -262,11 +267,9 @@ mvcc::TxnId DecodeTxn(std::string_view bytes) {
     Validate(id);
     return id;
 }
-std::string EncodeRow(const RowImage& r) {
+static void PutRow(Encoder& e, const RowImage& r, bool include_ref) {
     CHECK(r.id.table < 10000 && r.id.page > 0 && r.id.page < uint32_t(std::numeric_limits<int32_t>::max()) &&
           r.id.slot < PAGE_SIZE && r.value.size() <= kMaxValueBytes);
-    Encoder e;
-    e.bytes.reserve(kRowFixedBytes + r.value.size());
     e.U(kFormat, 4);
     e.U(r.id.table, 4);
     e.U(r.id.page, 4);
@@ -279,14 +282,18 @@ std::string EncodeRow(const RowImage& r) {
         e.Raw(ZeroBytes<28>());
     } else
         e.Raw(EncodeTxn(r.version.creator));
-    PutRef(e, r.previous);
+    if (include_ref) PutRef(e, r.previous);
+    else Validate(r.previous);
     e.U(r.value.size(), 4);
     e.Raw(r.value);
-    CHECK(e.bytes.size() == kRowFixedBytes + r.value.size());
+}
+std::string EncodeRow(const RowImage& r) {
+    Encoder e;
+    e.bytes.reserve(kRowFixedBytes + r.value.size());
+    PutRow(e, r, true);
     return e.bytes;
 }
-RowImage DecodeRow(std::string_view bytes) {
-    CHECK(bytes.size() >= kRowFixedBytes);
+static RowImage ReadRow(std::string_view bytes, bool include_ref) {
     Decoder d(bytes);
     RowImage r;
     CHECK(d.U(4) == kFormat);
@@ -303,27 +310,32 @@ RowImage DecodeRow(std::string_view bytes) {
         CHECK(creator == ZeroBytes<28>());
     else
         r.version.creator = DecodeTxn(creator);
-    r.previous = GetRef(d);
+    if (include_ref) r.previous = GetRef(d);
     auto size = d.U(4);
     CHECK(size <= kMaxValueBytes);
     r.value = std::string(d.Raw(size));
     d.End();
-    const auto encoded = EncodeRow(r);
-    CHECK(encoded == bytes);
+    CHECK(r.id.table < 10000 && r.id.page > 0 && r.id.page < uint32_t(INT32_MAX) && r.id.slot < PAGE_SIZE);
     return r;
+}
+RowImage DecodeRow(std::string_view bytes) { return ReadRow(bytes, true); }
+std::pair<size_t, size_t> ChangedSpan(std::string_view before, std::string_view after) {
+    CHECK(before.size() == after.size());
+    size_t first = 0, end = before.size();
+    while (first < end && before[first] == after[first]) ++first;
+    while (end > first && before[end - 1] == after[end - 1]) --end;
+    return {first, end - first};
 }
 void Record::CompactFor(std::string_view successor) {
     CHECK(!delta);
     const auto length = old.value.size();
     if (length != successor.size() || length <= kDeltaHeaderBytes) return;
     CHECK(length <= kMaxValueBytes);
-    size_t first = 0, end = length;
-    while (first < end && old.value[first] == successor[first]) ++first;
-    while (end > first && old.value[end - 1] == successor[end - 1]) --end;
-    if (end - first + kDeltaHeaderBytes >= length) return;
+    const auto [first, count] = ChangedSpan(old.value, successor);
+    if (count + kDeltaHeaderBytes >= length) return;
     delta = ValueDelta{uint32_t(length), uint32_t(first),
                        butil::crc32c::Value(successor.data(), length)};
-    old.value = old.value.substr(first, end - first);
+    old.value = old.value.substr(first, count);
 }
 void Record::CheckSuccessor(std::string_view successor) const {
     if (delta) {
@@ -347,7 +359,11 @@ std::string EncodeRecord(const Record& r) {
     CHECK(r.old.value.size() <= kMaxValueBytes);
     e.bytes.reserve(kRecordFixedBytes + r.old.value.size() + (r.delta ? kDeltaHeaderBytes : 0));
     e.U(r.sequence, 8);
-    PutRef(e, r.previous_txn);
+    const bool txn_ref = !r.previous_txn.empty(), row_ref = !r.old.previous.empty();
+    const bool compact = !r.fixed_refs_on_disk && (!txn_ref || !row_ref);
+    if (compact) e.U(kCompactRefs | (txn_ref ? kTxnRefPresent : 0) | (row_ref ? kRowRefPresent : 0), 1);
+    if (!compact || txn_ref) PutRef(e, r.previous_txn);
+    else Validate(r.previous_txn);
     if (r.delta) {
         ValidateDelta(r);
         e.U(kDeltaFormat, 4);
@@ -355,22 +371,35 @@ std::string EncodeRecord(const Record& r) {
         e.U(r.delta->offset, 4);
         e.U(r.delta->successor_crc, 4);
     }
-    e.Raw(EncodeRow(r.old));
+    PutRow(e, r.old, !compact || row_ref);
     return e.bytes;
 }
 Record DecodeRecord(std::string_view bytes) {
-    CHECK(bytes.size() >= kRecordFixedBytes);
+    CHECK(bytes.size() >= kMinRecordBytes);
     Decoder d(bytes);
     Record r;
     r.sequence = d.U(8);
-    r.previous_txn = GetRef(d);
-    auto payload = d.Raw(bytes.size() - 8 - kRefBytes);
+    const auto tag = uint8_t(bytes[8]);
+    const bool compact = (tag & kCompactRefs) != 0;
+    size_t prefix = 8;
+    if (compact) {
+        CHECK(d.U(1) == tag && tag <= kCompactRefs + kRowRefPresent);
+        ++prefix;
+    }
+    r.fixed_refs_on_disk = !compact;
+    if (!compact || (tag & kTxnRefPresent)) {
+        r.previous_txn = GetRef(d);
+        CHECK(!compact || !r.previous_txn.empty());
+        prefix += kRefBytes;
+    }
+    auto payload = d.Raw(bytes.size() - prefix);
     Decoder header(payload);
     if (header.U(4) == kDeltaFormat) {
         r.delta = ValueDelta{uint32_t(header.U(4)), uint32_t(header.U(4)), uint32_t(header.U(4))};
         payload.remove_prefix(kDeltaHeaderBytes);
     }
-    r.old = DecodeRow(payload);
+    r.old = ReadRow(payload, !compact || (tag & kRowRefPresent));
+    CHECK(!compact || !(tag & kRowRefPresent) || !r.old.previous.empty());
     if (r.delta) ValidateDelta(r);
     d.End();
     CHECK(r.sequence > 0 && ((r.sequence == 1) == r.previous_txn.empty()));
@@ -420,7 +449,7 @@ Header Inspect(const PageBytes& bytes) {
     h.count = d.U(4);
     CHECK(h.init_lsn > 0 && h.lsn >= h.init_lsn && h.used >= kPageHeaderBytes &&
           h.used <= PAGE_SIZE - kChecksumBytes);
-    CHECK(h.count <= (PAGE_SIZE - kPageHeaderBytes) / (kEntryBytes + kRecordFixedBytes));
+    CHECK(h.count <= (PAGE_SIZE - kPageHeaderBytes) / (kEntryBytes + kMinRecordBytes));
     CHECK(h.seal_lsn ? (h.seal_lsn == h.lsn && h.seal_previous >= h.init_lsn && h.seal_previous < h.seal_lsn)
                      : h.seal_previous == 0);
     if (h.count)
@@ -447,7 +476,8 @@ bool Fits(const PageBytes& bytes, const Record& record) {
 void Append(PageBytes& bytes, uint32_t slot, const Record& record, uint64_t previous, uint64_t lsn) {
     auto h = Inspect(bytes);
     auto encoded = EncodeRecord(record);
-    CHECK(!h.seal_lsn && slot == h.count && h.lsn == previous && lsn > previous);
+    const bool first_append = !h.count && previous == 0 && h.init_lsn == lsn && h.lsn == lsn;
+    CHECK(!h.seal_lsn && slot == h.count && (first_append || h.lsn == previous) && lsn > previous);
     CHECK(encoded.size() + kEntryBytes <= PAGE_SIZE - kChecksumBytes - h.used);
     CHECK(record.old.version.initial || record.old.version.creator.epoch == h.key.epoch);
     CHECK(record.old.previous.empty() || record.old.previous.page.epoch == h.key.epoch);
@@ -495,6 +525,10 @@ Record Read(const PageBytes& bytes, const Ref& ref, const RowId& expected) {
     auto record = ReadRecord(bytes, ref);
     CHECK(record.old.id == expected) << "undo RID/key mismatch";
     return record;
+}
+void CheckInitializeReplay(const PageBytes& bytes, uint64_t lsn) {
+    const auto h = Inspect(bytes);
+    CHECK(h.init_lsn == lsn && (!h.count || EntryAt(bytes, h, 0).previous == lsn));
 }
 void CheckAppendReplay(const PageBytes& bytes, uint32_t slot, const Record& r, uint64_t previous,
                        uint64_t lsn) {

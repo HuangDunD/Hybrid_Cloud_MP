@@ -180,18 +180,6 @@ void DTX::Abort() {
   tx_status = TXStatus::TX_ABORT;
 }
 
-// SYSTEM_MODE == 4：enabled=0 显式选择“至少一个热点 key -> 2PC”基线。
-// enabled=1 先保留已有热点比例判断，再由首轮 TxExe 中适用的成本模型覆盖。
-// 未配置总开关的旧配置仍使用 HYBRID_SKEW_THRESHOLD。
-// 调用时机：workload 层在生成完所有 key 之后、TxExe 之前调用一次。
-void DTX::DecideCommitMode() {
-  if (SYSTEM_MODE != 4) return;
-  // Cost selection occurs after key->Rid lookup, and is frozen for this attempt.
-  if (compute_server->CostModelActive() && cost_mode_decided_) return;
-  is_distribute_txn = compute_server->page_cost_model_.config().HotKeyDecision(
-      hot_key_cnt, total_key_cnt, HYBRID_SKEW_THRESHOLD);
-}
-
 std::vector<size_t> DTX::UniqueRWIndices() {
   std::vector<size_t> indices;
   std::set<std::tuple<table_id_t, page_id_t, int>> seen;

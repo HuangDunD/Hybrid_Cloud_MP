@@ -29,19 +29,19 @@ from tools.benchmark.report import atomic_text, atomic_json, result_complete, re
 # ==================== 实验配置：日常修改这里，然后直接运行 ====================
 # 运行方式：count 按每线程事务尝试数停止；time 按运行秒数停止。
 run_mode = 'time'
-run_seconds = 30               # time 模式下正式测量秒数（不含预热）
+run_seconds = 20               # time 模式下正式测量秒数（不含预热）
 prewarm_seconds = 10           # 事务预热秒数；0 关闭预热
 # TPS 固定每 2 秒输出一次。
 
 # 按 bench_names 的顺序跑负载，每组参数按 modes 顺序跑完。
-modes = ['lazy', '2pc', 'mix', '2pc-cornus-opt', '2pc-cornus']
-bench_names = ['smallbank', 'tatp', 'tpcc', 'ycsb', 'sysbench']
+modes = ['mix', '2pc-cornus', 'lazy']
+bench_names = ['ycsb', 'smallbank', 'tatp', 'tpcc']
 thread_num = 12
 # YCSB 按每笔事务的操作数分配读写，SmallBank 按事务类型分配读写。
-write_txn_ratios = [0.9 , 0.6 , 0.3 , 0]
+write_txn_ratios = [0.8, 0.5, 0.2, 0.0]
 local_ratios = [0.8 , 0.5 , 0.2]
 use_zipfian = True
-zipfian_theta = [0.95 , 0.90 , 0.80]
+zipfian_theta = [0.60 , 0.95 , 0.85]
 tx_hot_list = [90 , 50 , 10]  #热点访问比例
 hybrid_skew_thresholds = [0.2]   # mix 模式下判断是否走 2PC 的偏斜阈值
 hot_key_top_ns = [100]           # 热点 key 统计 Top-N
@@ -60,15 +60,15 @@ attempt_num_by_bench = {
 # 为了避免存储端一次性元信息发送的监听被并发连接挤爆，分节点顺序错峰启动
 handshake_stagger_sec = 1
 
-# 集群地址：按列表顺序分配计算节点编号 0、1、2。
-# storage_pool 和 remote_node 同机部署；运行时自动将这些地址写入节点 JSON。
-# AliYun1 的三个计算节点使用 VPC 地址，通过 TCP 通信。
-compute_server_hostnames = ['172.16.0.118', '172.16.0.119', '172.16.0.120']
-remote_server_host = '172.16.0.114'
+# 集群地址默认取自 compute_node_config.json。机器专用的地址和 SSH 凭据可以放在仓库外。
+workspace = str(Path(__file__).resolve().parent)
+site_ssh_path = Path.home() / '.config/hybrid-cloud-mp/aliyun-ssh.json'
+site_ssh = json.loads(site_ssh_path.read_text()) if site_ssh_path.is_file() else {}
+cluster_config = json.loads((Path(workspace) / 'config/compute_node_config.json').read_text())
+compute_server_hostnames = site_ssh.get('COMPUTE_HOSTS', cluster_config['remote_compute_nodes']['remote_compute_node_ips'])
+remote_server_host = site_ssh.get('REMOTE_HOST', cluster_config['remote_server_nodes']['remote_server_node_ips'][0])
 use_rdma = False
 
-# 路径与 SSH 连接配置。
-workspace = str(Path(__file__).resolve().parent)
 remote_workspace = '/usr/local/exper/Hybrid_Cloud_MP'
 remote_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build'
 # 结果根目录名，可用 RESULT_ROOT 切换（单节点实验用 result_single_node，避免与多节点同名 combo 混淆）
@@ -77,18 +77,12 @@ result_root_name = os.environ.get('RESULT_ROOT', 'result_1124')
 compute_server_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build/compute_server'
 compute_default_ssh_port = int(os.environ.get('COMPUTE_SSH_PORT', 22))
 compute_default_ssh_user = os.environ.get('COMPUTE_SSH_USER', 'root')
-compute_default_ssh_passwd = os.environ.get('COMPUTE_SSH_PASS', 'wljwlj123Wlj.')
+compute_default_ssh_passwd = os.environ.get('COMPUTE_SSH_PASS', site_ssh.get('COMPUTE_SSH_PASS'))
 
 remote_server_port = int(os.environ.get('REMOTE_PORT', 22))
 remote_server_user = os.environ.get('REMOTE_USER', 'root')
-remote_server_passwd = os.environ.get('REMOTE_PASS', 'wljwlj123Wlj.')
+remote_server_passwd = os.environ.get('REMOTE_PASS', site_ssh.get('REMOTE_PASS'))
 remote_key_path = os.environ.get('REMOTE_KEY', None)
-
-site_ssh_path = Path.home() / '.config/hybrid-cloud-mp/aliyun-ssh.json'
-if site_ssh_path.is_file():
-    site_ssh = json.loads(site_ssh_path.read_text())
-    compute_default_ssh_passwd = os.environ.get('COMPUTE_SSH_PASS', site_ssh['COMPUTE_SSH_PASS'])
-    remote_server_passwd = os.environ.get('REMOTE_PASS', site_ssh['REMOTE_PASS'])
 
 # ==================== 以下为实现代码，无需修改 ====================
 
@@ -371,6 +365,16 @@ def sftp_get(client, remote_path, local_path):
     sftp.close()
 
 
+def set_commit_variant(config, mode):
+    if mode not in ('2pc', '2pc-cornus', '2pc-cornus-opt', 'mix'):
+        return
+    variant = '2pc-cornus' if mode == 'mix' else mode
+    if mode == 'mix' and (config.get('hybrid_cost_model') or {}).get('enabled', 0) == 1:
+        variant = '2pc'  # The online cost model is calibrated for baseline 2PC.
+    config['local_compute_node']['two_pc_variant'] = variant
+    config['local_compute_node']['cornus_prepare_commit'] = int(variant == '2pc-cornus-opt')
+
+
 def distribute_config_to_node(client, mode):
     configs = ['smallbank_config.json', 'tpcc_config.json', 'ycsb_config.json', 'tatp_config.json', 'sysbench_config.json', 'compute_node_config.json' , 'storage_node_config.json' , 'remote_server_config.json']
     remote_cfg_dir = os.path.join(remote_workspace, 'config')
@@ -385,6 +389,7 @@ def distribute_config_to_node(client, mode):
                     config['local_compute_node']['txn_system'] = {
                         'eager': 0, 'lazy': 1, '2pc': 2, '2pc-cornus': 2, '2pc-cornus-opt': 2,
                         'single': 3, 'mix': 4}[mode]
+                    set_commit_variant(config, mode)
                     out.write(json.dumps(config, indent=2) + '\n')
                 continue
             local_cfg = os.path.join(workspace, 'config', cfg)
@@ -505,7 +510,8 @@ def launch_remote_background(cmd, name):
         c.close()
 
 # 启动 remote_sver 和 storage_server
-def start_remote_services_checked(client, primary_build_dir, workload_name, fallback_build_dir=None):
+def start_remote_services_checked(client, primary_build_dir, workload_name, fallback_build_dir=None,
+                                  wal_batch_trace=None):
     if not isolated_runtime:
         ssh_exec(client, ["pkill -f remote_node"], verbose=True)
         ssh_exec(client, ["pkill -f storage_pool"], verbose=True)
@@ -518,11 +524,13 @@ def start_remote_services_checked(client, primary_build_dir, workload_name, fall
     # A missing snapshot must never be mistaken for the previous trial's stats.
     ssh_exec(client, [f"rm -f {shlex.quote(primary_build_dir + '/storage_server/storage_timing_stats.txt')}"], verbose=False)
 
-    cmd_storage = (
-        f"bash -lc 'cd {shlex.quote(primary_build_dir)}/storage_server && "
-        f"rm -f LOG_FILE LOG_FILE_[0-9]* && nohup ./storage_pool {shlex.quote(workload_name)} "
-        f"> {shlex.quote(storage_log)} 2>&1 < /dev/null &'"
-    )
+    storage_program = ['./storage_pool', workload_name]
+    if wal_batch_trace is not None:
+        storage_program = ['env', f'HYBRID_WAL_BATCH_TRACE={wal_batch_trace}', *storage_program]
+    storage_start = (f"cd {shlex.quote(primary_build_dir + '/storage_server')} && "
+                     f"rm -f LOG_FILE LOG_FILE_[0-9]* && nohup {shlex.join(storage_program)} "
+                     f"> {shlex.quote(storage_log)} 2>&1 < /dev/null &")
+    cmd_storage = shlex.join(['bash', '-lc', storage_start])
     cmd_remote = (
         f"bash -lc 'cd {shlex.quote(primary_build_dir)}/remote_server && "
         f"nohup ./remote_node {shlex.quote(workload_name)} "
@@ -883,7 +891,7 @@ def update_access_pattern(client, bench_name, use_zipfian_mode, pattern_value):
         cfg_name = "ycsb_config.json"
         section = "ycsb"
         hot_key = "TX_HOT"
-    elif bench_name in ("tatp", "sysbench"):
+    elif bench_name in ("tatp", "sysbench", "tpcc"):
         cfg_name = f"{bench_name}_config.json"
         section = bench_name
         hot_key = "hot_percent"
@@ -908,7 +916,7 @@ def update_access_pattern(client, bench_name, use_zipfian_mode, pattern_value):
             data[section]["key_distribution"] = "system"
         if use_zipfian_mode:
             data[section]["zipf_theta"] = float(pattern_value)
-        else:
+        elif bench_name != "tpcc":
             data[section][hot_key] = int(pattern_value)
 
     tmp_remote = os.path.join(remote_workspace, 'config', f'.{cfg_name}.tmp')
@@ -968,15 +976,7 @@ def update_remote_compute_config(client, machine_id, hybrid_skew_threshold=None,
     if 'local_compute_node' not in data:
         data['local_compute_node'] = {}
     data['local_compute_node']['machine_id'] = int(machine_id)
-    if mode in ('2pc', '2pc-cornus', '2pc-cornus-opt', 'mix'):
-        # MIX 的分布式分支默认用存储通知版 Cornus；显式写入可避免继承上一
-        # 个模式遗留的 two_pc_variant。成本模型只按 baseline 2PC 标定，开启
-        # 时 MIX 仍跑 2pc，否则 compute_server 启动校验会失败。
-        variant = '2pc-cornus-opt' if mode == 'mix' else mode
-        if mode == 'mix' and (data.get('hybrid_cost_model') or {}).get('enabled', 0) == 1:
-            variant = '2pc'
-        data['local_compute_node']['two_pc_variant'] = variant
-        data['local_compute_node']['cornus_prepare_commit'] = int(variant == '2pc-cornus-opt')
+    set_commit_variant(data, mode)
     if run_case:
         for key in ('run_mode', 'run_seconds', 'prewarm_seconds'):
             data['local_compute_node']['benchmark_' + key] = run_case[key]
@@ -1208,7 +1208,7 @@ def write_header_to_path(file_path, header):
             fw.write(f"{k}={v}\n")
         fw.write(content)
 
-def run_case_mode(result_dir, case, mode, settings, run_fingerprint):
+def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_trace=None):
     bench_name = case['workload']
     current_attempt_num = case['attempts']
     thread_num = case['threads']
@@ -1244,7 +1244,8 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint):
         logging.error("SSH connect failed when starting remote services; aborting this run.")
         raise
     # 启动 remote_server 和 storage_server
-    ok = start_remote_services_checked(rs_client, remote_build_dir, bench_name, fallback_build_dir=os.path.join("/usr/local/exper/Hybrid_Cloud_MP", "build"))
+    ok = start_remote_services_checked(rs_client, remote_build_dir, bench_name,
+                                       wal_batch_trace=wal_batch_trace)
     logging.info("Start Remote Over")
     rs_client.close()
     if not ok:
@@ -1652,6 +1653,7 @@ def parse_options(argv=None):
                         help='workloads for a new plan (defaults to bench_names)')
     parser.add_argument('--plan-only', action='store_true', help='save case_plan.tsv/md without deployment or SSH')
     parser.add_argument('--dry-run', action='store_true', help='print the plan without running or writing files')
+    parser.add_argument('--trace-wal', action='store_true', help='save storage WAL batch timings on AliYun1')
     parser.add_argument('--result-dir', type=Path, help='directory for a NEW plan; must not already exist')
     parser.add_argument('--resume-result-dir', type=Path, default=os.environ.get('RESUME_FROM'),
                         help='reuse an existing case_plan.tsv and skip verified completed modes')
@@ -1699,6 +1701,10 @@ def prepare_plan(args, current):
 def main(argv=None):
     args = parse_options(argv)
     current = run_settings()
+    if args.trace_wal:
+        if args.resume_result_dir:
+            raise ValueError('Resume uses the WAL tracing setting in the saved plan')
+        current['trace_wal_batches'] = True
     if args.workloads:
         if args.resume_result_dir:
             raise ValueError('Resume uses the workloads in the saved plan')

@@ -262,6 +262,10 @@ struct LogDetailRow {
         write_ns.fetch_add(write, std::memory_order_relaxed);
         sync_ns.fetch_add(sync, std::memory_order_relaxed);
     }
+    void Reset() {
+        count = 0; queue_ns = 0; rpc_ns = 0; resume_ns = 0;
+        storage_ns = 0; write_ns = 0; sync_ns = 0;
+    }
     void Dump(std::ostream& out, const std::string& prefix) const {
         out << prefix << "count=" << count.load() << '\n'
             << prefix << "queue_to_rpc_ns=" << queue_ns.load() << '\n'
@@ -273,6 +277,25 @@ struct LogDetailRow {
     }
 };
 inline std::array<LogDetailRow, LogWaitCount> log_details;
+// Weight each batch by the local single-writer commits that actually waited for it.
+struct HomeCommitBatchStats {
+    LogDetailRow wait;
+    std::atomic<uint64_t> previous_rpc_overlap_ns{0}, before_dequeue_ns{0};
+    std::atomic<uint64_t> bytes{0}, records{0};
+    void Reset() {
+        wait.Reset();
+        previous_rpc_overlap_ns = 0; before_dequeue_ns = 0; bytes = 0; records = 0;
+    }
+    void Dump(std::ostream& out, const std::string& prefix) const {
+        wait.Dump(out, prefix);
+        out << prefix << "previous_rpc_overlap_ns=" << previous_rpc_overlap_ns.load() << '\n'
+            << prefix << "before_dequeue_ns=" << before_dequeue_ns.load() << '\n'
+            << prefix << "batch_bytes=" << bytes.load() << '\n'
+            << prefix << "batch_records=" << records.load() << '\n';
+    }
+};
+inline constexpr std::array<uint64_t, 5> home_wal_byte_limits{4096, 8192, 12288, 16384, 32768};
+inline std::array<HomeCommitBatchStats, home_wal_byte_limits.size() + 1> home_wal_batches;
 inline std::array<LogWaitRow, 2> remote_fetch; // successful reply, conflict reply
 // No active transactions or statistics-producing RPCs at this boundary.
 // Worker readiness/configuration are synchronization state, not measurements.
@@ -288,10 +311,8 @@ inline void ResetBenchmarkStats() {
     for (const auto& timing : mvcc_timings) timing.row.Reset();
     for (auto& row : log_waits) row.Reset();
     for (auto& row : remote_fetch) row.Reset();
-    for (auto& row : log_details) {
-        row.count = 0; row.queue_ns = 0; row.rpc_ns = 0; row.resume_ns = 0;
-        row.storage_ns = 0; row.write_ns = 0; row.sync_ns = 0;
-    }
+    for (auto& row : log_details) row.Reset();
+    for (auto& row : home_wal_batches) row.Reset();
 }
 inline void DumpRemoteFetch(std::ostream& out) {
     for (size_t i = 0; i < remote_fetch.size(); ++i) {
@@ -302,6 +323,10 @@ inline void DumpRemoteFetch(std::ostream& out) {
 }
 
 inline void DumpLogWaits(std::ostream& out) {
+    for (size_t i = 0; i < home_wal_batches.size(); ++i) {
+        const auto bucket = i < home_wal_byte_limits.size() ? "le" + std::to_string(home_wal_byte_limits[i]) : "larger";
+        home_wal_batches[i].Dump(out, "stats_home_commit_wal_" + bucket + "_");
+    }
     for (size_t i = 0; i < log_waits.size(); ++i) {
         out << "stats_log_wait_" << log_wait_names[i] << "_count=" << log_waits[i].count.load() << '\n'
             << "stats_log_wait_" << log_wait_names[i] << "_ns=" << log_waits[i].total_ns.load() << '\n';
@@ -311,16 +336,21 @@ inline void DumpLogWaits(std::ostream& out) {
 }
 
 struct Totals {
+    uint64_t mix_lazy_keys = 0, mix_remote_keys = 0;
     std::array<Row, 6> rows{};
     std::array<CommitRow, CommitPathCount> commits{};
     std::map<unsigned, CommitRow> writers;
     void Merge(const Totals& other) {
+        mix_lazy_keys += other.mix_lazy_keys;
+        mix_remote_keys += other.mix_remote_keys;
         for (size_t i = 0; i < rows.size(); ++i) rows[i].Merge(other.rows[i]);
         for (size_t i = 0; i < commits.size(); ++i) commits[i].Merge(other.commits[i]);
         for (const auto& entry : other.writers) writers[entry.first].Merge(entry.second);
     }
     void Dump(std::ostream& out) const {
-        out << "stats_schema_version=1\n";
+        out << "stats_schema_version=1\n"
+            << "stats_mix_lazy_keys=" << mix_lazy_keys << '\n'
+            << "stats_mix_remote_keys=" << mix_remote_keys << '\n';
         Row all;
         for (size_t i = 0; i < rows.size(); ++i) {
             all.Merge(rows[i]);

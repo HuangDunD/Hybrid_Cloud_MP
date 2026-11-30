@@ -1,3 +1,5 @@
+#include "storage/row_unlock_log.h"
+#include "storage/row_update_log.h"
 #include "storage/sql_recovery.h"
 #include "mvcc/row.h"
 #include "storage/prepared_log_record.h"
@@ -31,10 +33,13 @@ void SqlRecovery::Observe(const LogRecord& log) {
         CHECK(redo.segment == (mvcc::TxnId{epoch_, home, tid}) && !ended_.count(id));
         writer.max_page = std::max(writer.max_page, redo.page.number);
         auto& changes = changes_[id];
-        if (redo.operation == undo::Operation::Initialize)
+        if (redo.operation == undo::Operation::Initialize || redo.operation == undo::Operation::FirstAppend)
             CHECK(changes.pages.insert(redo.page.number).second);
         else if (redo.operation == undo::Operation::Seal)
             CHECK(changes.sealed.insert(redo.page.number).second);
+    } else if (log.log_type_ == LogType::ROW_UNLOCK) {
+        const auto& unlock = static_cast<const RowUnlockLogRecord&>(log);
+        if (unlock.next_holder) ObserveLock(unlock.next_holder, unlock.next_home);
     } else if (log.log_type_ == LogType::LOCK) {
         const auto& lock = static_cast<const LockLogRecord&>(log);
         if (lock.lock_type_ == EXCLUSIVE_LOCKED) ObserveLock(lock.timeStamp_, lock.txn_home_node_);
@@ -43,19 +48,26 @@ void SqlRecovery::Observe(const LogRecord& log) {
         CHECK(insert.insert_value_.value_size_ >= sizeof(DataItem));
         const auto& item = *reinterpret_cast<const DataItem*>(insert.insert_value_.value_);
         if (item.lock == EXCLUSIVE_LOCKED) ObserveLock(item.timeStamp, item.txn_home_node);
-    } else if (log.log_type_ == LogType::UPDATE) {
-        // Only logical version installs/rollbacks before this writer's end
-        // participate. Later deferred physical lock cleanup is not a decision.
+    } else if (log.log_type_ == LogType::UPDATE || log.log_type_ == LogType::ROW_UPDATE) {
+        // A rollback to an earlier write by the same transaction still owns the row.
         const auto it = changes_.find(id);
         if (it == changes_.end() || ended_.count(id)) return;
-        const auto& update = static_cast<const UpdateLogRecord&>(log);
-        CHECK(update.new_value_.value_size_ >= sizeof(DataItem));
-        const auto& item = *reinterpret_cast<const DataItem*>(update.new_value_.value_);
-        const Slot slot{item.table_id, update.rid_.page_no_, update.rid_.slot_no_};
-        const bool owns = !item.mvcc.initial && item.mvcc.creator_local == tid &&
-                          item.mvcc.creator_home == home;
-        if (owns) {
-            CHECK(std::string(item.mvcc.creator_epoch.data(), 16) == epoch_);
+        Slot slot;
+        mvcc::TxnId creator;
+        if (log.log_type_ == LogType::ROW_UPDATE) {
+            const auto& row = static_cast<const RowUpdateLogRecord&>(log).target;
+            slot = {row.id.table, row.id.page, row.id.slot};
+            creator = row.version.creator;
+        } else {
+            const auto& update = static_cast<const UpdateLogRecord&>(log);
+            CHECK(update.new_value_.value_size_ >= sizeof(DataItem));
+            const auto& item = *reinterpret_cast<const DataItem*>(update.new_value_.value_);
+            slot = {item.table_id, update.rid_.page_no_, update.rid_.slot_no_};
+            if (!item.mvcc.initial) creator = {std::string(item.mvcc.creator_epoch.data(), 16),
+                                               item.mvcc.creator_home, item.mvcc.creator_local};
+        }
+        if (creator.local == tid && creator.home == home) {
+            CHECK(creator.epoch == epoch_);
             it->second.rows[slot] = true;
         } else if (it->second.rows.count(slot)) it->second.rows[slot] = false;
     } else if (log.log_type_ == LogType::MVCC_COMMIT || log.log_type_ == LogType::COMMIT || log.log_type_ == LogType::ABORT ||
@@ -98,21 +110,31 @@ void SqlRecovery::ObserveBenchmark(const LogRecord& log) {
         auto& home = writers_[redo.segment.home];
         home.max_id = std::max(home.max_id, tid);
         benchmark_installs_.try_emplace({redo.segment.home, tid, producer}, 0);
+    } else if (log.log_type_ == LogType::ROW_UNLOCK) {
+        const auto& unlock = static_cast<const RowUnlockLogRecord&>(log);
+        if (unlock.next_holder) ObserveLock(unlock.next_holder, unlock.next_home);
     } else if (log.log_type_ == LogType::LOCK) {
         const auto& lock = static_cast<const LockLogRecord&>(log);
         if (lock.lock_type_ == EXCLUSIVE_LOCKED) ObserveLock(lock.timeStamp_, lock.txn_home_node_);
-    } else if (log.log_type_ == LogType::UPDATE) {
-        const auto& update = static_cast<const UpdateLogRecord&>(log);
-        CHECK(update.new_value_.value_size_ >= sizeof(DataItem));
-        const auto& item = *reinterpret_cast<const DataItem*>(update.new_value_.value_);
-        if (item.lock == EXCLUSIVE_LOCKED) ObserveLock(item.timeStamp, item.txn_home_node);
-        if (update.history == UpdateHistory::Install) {
-            CHECK(!item.mvcc.initial && item.mvcc.creator_local == tid &&
-                  std::string(item.mvcc.creator_epoch.data(), item.mvcc.creator_epoch.size()) == epoch_);
-            auto& last = benchmark_installs_.at({item.mvcc.creator_home, tid, producer});
-            CHECK(log.lsn_ > last);
-            last = log.lsn_;
+    } else if (log.log_type_ == LogType::ROW_UPDATE || log.log_type_ == LogType::UPDATE) {
+        mvcc::TxnId creator;
+        if (log.log_type_ == LogType::ROW_UPDATE) {
+            const auto& update = static_cast<const RowUpdateLogRecord&>(log);
+            if (update.rollback) return;
+            creator = update.target.version.creator;
+        } else {
+            const auto& update = static_cast<const UpdateLogRecord&>(log);
+            CHECK(update.new_value_.value_size_ >= sizeof(DataItem));
+            const auto& item = *reinterpret_cast<const DataItem*>(update.new_value_.value_);
+            if (item.lock == EXCLUSIVE_LOCKED) ObserveLock(item.timeStamp, item.txn_home_node);
+            if (update.history != UpdateHistory::Install) return;
+            CHECK(!item.mvcc.initial);
+            creator = {std::string(item.mvcc.creator_epoch.data(), 16), item.mvcc.creator_home, item.mvcc.creator_local};
         }
+        CHECK(creator.local == tid && creator.epoch == epoch_);
+        auto& last = benchmark_installs_.at({creator.home, tid, producer});
+        CHECK(log.lsn_ > last);
+        last = log.lsn_;
     } else if (log.log_type_ == LogType::REMOTE_SINGLE_COMMIT) {
         const auto& decision = static_cast<const RemoteSingleCommitLogRecord&>(log);
         CHECK(benchmark_installs_.at({decision.home, tid, producer}) == decision.install_lsn)

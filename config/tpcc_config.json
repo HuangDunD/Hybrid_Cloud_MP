@@ -1,5 +1,7 @@
 {
   "tpcc": {
-    "attempted_num": 10000
+    "attempted_num": 10000,
+    "use_zipfian": 0,
+    "zipf_theta": 0.95
   }
 }
