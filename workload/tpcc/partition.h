@@ -17,6 +17,19 @@ enum class TPCCTableType : uint64_t {
 };
 
 namespace tpcc_partition {
+constexpr double delivered_order_fraction = 0.7;
+
+// Counts out of the benchmark's 100 transaction-type slots.
+struct OrderReadMix {
+    int stock_level, order_status, delivery;
+    explicit OrderReadMix(int write_slots) {
+        const int reads = 100 - write_slots;
+        stock_level = reads / 2;
+        order_status = reads - stock_level;
+        delivery = write_slots * 4 / 92;
+    }
+};
+
 struct Dimensions {
     uint64_t districts, customers, stocks;
 

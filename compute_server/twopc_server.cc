@@ -704,6 +704,34 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
     return bytes;
 }
 
+// Called directly with the coordinator's frozen lazy install ledger. These
+// physical rows can belong to any page partition. Their redo is already in our WAL.
+void ComputeServer::PrepareInstalledMix(const twopc_service::PrepareRequest& request,
+                                       twopc_service::PrepareResponse& response) {
+    CHECK(SYSTEM_MODE == 4 && request.has_mvcc() && request.participant_node() == getNodeID() &&
+          request.identity().coordinator_node() == getNodeID() && prepared_2pc::ValidRequest(request));
+    bool inserted;
+    auto entry = prepared_txns_.Begin(request, &inserted);
+    if (!entry) return;
+    if (inserted) {
+        CHECK(mvcc_releases_.ExpectWriter(request.mvcc(), true));
+        const auto context = mvcc_2pc::DecodeContext(request.mvcc());
+        RunMvccGate(context.id, getNodeID(), "commit");
+        auto lsn = AppendLogAndWait(new PreparedLogRecord(request), benchmark_stats::PrepareLog,
+                                    static_cast<int>(page_cost::LogPhase::Prepare));
+        for (const auto& write : request.writes()) {
+            const auto ref = undo::DecodeRef(write.undo());
+            CHECK(!ref.empty() && ref.page.writer == getNodeID() && ref.lsn < lsn);
+        }
+        ++global_prepare_log_count;
+        prepared_txns_.MarkPrepared(entry, lsn);
+        RunMvccGate(context.id, getNodeID(), "prepare");
+    }
+    const auto lsn = prepared_txns_.PreparePrefix(entry);
+    response.set_ok(lsn > 0);
+    response.set_durable_lsn(lsn);
+}
+
 LLSN ComputeServer::Install2pcMvccWrite(const twopc_service::PreparedWrite& write,
                                         const mvcc::Context& context, tx_id_t start_ts,
                                         node_id_t coordinator, node_id_t participant,
@@ -733,9 +761,8 @@ LLSN ComputeServer::Install2pcMvccWrite(const twopc_service::PreparedWrite& writ
         << "participant pre-image changed while holding the row lock";
     mvcc::InstallRow(*disk, after);
     page->set_dirty(true);
-    const auto lsn = AddUpdateLog(context.id.local, disk, &key, rid,
-                 reinterpret_cast<char*>(disk) + sizeof(DataItem),
-                 reinterpret_cast<RmPageHdr*>(page->get_data()), 0, UpdateHistory::Install, timing);
+    const auto lsn = AddMvccUpdateLog(context.id.local, before, after,
+        reinterpret_cast<RmPageHdr*>(page->get_data()), false, timing);
     CHECK(lsn > undo.lsn);
     twopc_service::RecordPageLsn(*this, table_id, rid.page_no_, lsn);
     twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
@@ -956,15 +983,18 @@ void ComputeServer::HandleMvccRelease(const twopc_service::ReleaseRequest* reque
             item->txn_home_node == context.id.home &&
             item->lock_wait_record_node == participant;
         CHECK(still_ours) << "explicit Release lost its tuple before handoff";
+        const bool installed = !item->mvcc.initial && item->mvcc.creator_home == context.id.home &&
+                               item->mvcc.creator_local == context.id.local;
+        const auto row_commit_ts = installed && !finish_only ? request->commit_ts() : 0;
+        if (SYSTEM_MODE == 4 && row_commit_ts) item->version = item->commitTimeStamp = row_commit_ts;
         bool handed = UnlockTupleWithHandoff2PC(table_id, rid, item, request->start_ts(), &handoff);
         if (!handed) item->lock = UNLOCKED;
         auto key_bytes = twopc_service::KeyAt(page->get_data(), *hdr, rid.slot_no_);
         item->value = reinterpret_cast<uint8_t*>(item) + sizeof(DataItem);
         page->set_dirty(true);
-        const auto lsn = AddUpdateLog(request->transaction_id(), item, &key_bytes, rid,
-                     reinterpret_cast<char*>(item) + sizeof(DataItem),
-                     reinterpret_cast<RmPageHdr*>(page->get_data()),
-                     finish_only ? 0 : request->commit_ts());
+        const auto lsn = AddUnlockLog(request->transaction_id(), *item, key_bytes, rid,
+            reinterpret_cast<RmPageHdr*>(page->get_data()), request->start_ts(), row_commit_ts,
+            SYSTEM_MODE == 4 && row_commit_ts != 0);
         twopc_service::RecordPageLsn(*this, table_id, rid.page_no_, lsn);
         twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
         if (handed) DeliverHandoff2PC(handoff);

@@ -53,7 +53,7 @@ void PrepareNotifications::RPCDone(Call* call) {
     transport->Done();
 }
 
-bool PrepareNotifications::Prepare(const Requests& requests, brpc::Channel* channels) {
+bool PrepareNotifications::Prepare(const Requests& requests, brpc::Channel* channels, const LocalPrepare& local) {
     CHECK(requests.size() > 1);
     const auto& first = requests.begin()->second;
     const auto expected = Metadata(first).SerializeAsString();
@@ -72,6 +72,7 @@ bool PrepareNotifications::Prepare(const Requests& requests, brpc::Channel* chan
         // Register before sending: a fast notification must never be lost.
         CHECK(waiters_.emplace(key, waiter).second);
     }
+    Call* local_call = nullptr;
     for (const auto& entry : requests) {
         auto* call = new Call;
         call->request = entry.second;
@@ -79,9 +80,17 @@ bool PrepareNotifications::Prepare(const Requests& requests, brpc::Channel* chan
         call->waiter = waiter;
         call->controller.set_max_retry(0);
         transport_->Add();
+        if (local && entry.first == first.identity().coordinator_node()) {
+            local_call = call;
+            continue;
+        }
         twopc_service::TwoPCService_Stub stub(&channels[entry.first]);
         stub.Prepare(&call->controller, &call->request, &call->response,
                      brpc::NewCallback(RPCDone, call));
+    }
+    if (local_call) {
+        local(local_call->request, local_call->response);
+        RPCDone(local_call);
     }
     {
         std::unique_lock<bthread::Mutex> guard(waiter->mutex);

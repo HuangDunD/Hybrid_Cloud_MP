@@ -620,9 +620,13 @@ public:
                                    RmPageHdr* pagehdr,
                                     tx_id_t commit_ts = 0, UpdateHistory history = UpdateHistory::Retain,
                                     const std::shared_ptr<LogFlushTiming>& timing = nullptr);
+    LLSN AddMvccUpdateLog(tx_id_t tid, const undo::RowImage& before, const undo::RowImage& after,
+                          RmPageHdr* page, bool rollback, const std::shared_ptr<LogFlushTiming>& timing = nullptr);
     LLSN AddLockLog(uint64_t tx_id, table_id_t table_id,
                     const Rid& rid, lock_t lock_type, RmPageHdr* pagehdr,
                     tx_id_t time_stamp, node_id_t txn_home_node, node_id_t lock_wait_record_node);
+    LLSN AddUnlockLog(tx_id_t tid, const DataItem& row, itemkey_t key, const Rid& rid,
+                      RmPageHdr* page, tx_id_t old_holder, tx_id_t stamp = 0, bool stamp_version = false);
     LLSN AddInsertLog(uint64_t tx_id , DataItem* item,
                      itemkey_t* key,
                      const void* value,
@@ -1538,6 +1542,8 @@ public:
     void SetMvccGate(std::function<void(const mvcc::TxnId&, mvcc::NodeId, const char*)>);
     void RunMvccGate(const mvcc::TxnId&, mvcc::NodeId, const char*);
 
+    void PrepareInstalledMix(const twopc_service::PrepareRequest& request,
+                             twopc_service::PrepareResponse& response);
     bool Prepare_2pc(const prepared_2pc::Requests& requests,
                      std::map<node_id_t, LLSN>* prepare_lsn = nullptr,
                      benchmark_stats::PrepareSample* sample = nullptr);
@@ -1905,6 +1911,7 @@ public:
         auto start = std::chrono::high_resolution_clock::now();
         // 批量取出所有日志（在锁作用域内）
         std::vector<LogRecord*> batch_logs;
+        LogFlushTiming batch_timing;
         uint64_t first_enqueued = 0;
         {
             std::lock_guard<bthread::Mutex> lk(log_mtx);
@@ -1916,6 +1923,7 @@ public:
             
             // 使用 swap 快速转移所有权，减少锁持有时间
             batch_logs.swap(log_records);
+            batch_timing.dequeued_ns = benchmark_stats::NowNs();
             first_enqueued = first_batch_enqueue_ns_;
         }  // 锁在这里自动释放
         auto lock_done = std::chrono::high_resolution_clock::now();
@@ -1962,7 +1970,10 @@ public:
         
         global_log_bytes += serialized_logs.size();
 
-        LogFlushTiming batch_timing;
+        batch_timing.batch_bytes = total_size;
+        batch_timing.batch_records = batch_logs.size();
+        batch_timing.previous_rpc_start_ns = previous_log_rpc_start_ns_;
+        batch_timing.previous_rpc_end_ns = previous_log_rpc_end_ns_;
         if (!serialized_logs.empty()) {
             storage_service::StorageService_Stub storage_stub(get_storage_channel());
             brpc::Controller cntl;
@@ -1975,6 +1986,8 @@ public:
             batch_timing.rpc_start_ns = benchmark_stats::NowNs();
             storage_stub.LogWrite(&cntl, &request, &response, NULL);
             batch_timing.rpc_end_ns = benchmark_stats::NowNs();
+            previous_log_rpc_start_ns_ = batch_timing.rpc_start_ns;
+            previous_log_rpc_end_ns_ = batch_timing.rpc_end_ns;
             batch_timing.storage_ns = response.storage_ns();
             batch_timing.write_ns = response.write_ns();
             batch_timing.sync_ns = response.sync_ns();
@@ -2109,6 +2122,19 @@ public:
             // Readers may trust COMMITTED in the writer's TIT immediately.
             // This wait covers the stamped commit record and its earlier row/undo records.
             Mvcc().CertifyRemoteCommit(*committing_writer, commit_ts);
+            const auto& t = *timing;
+            const auto& limits = benchmark_stats::home_wal_byte_limits;
+            auto& stats = benchmark_stats::home_wal_batches[std::lower_bound(limits.begin(), limits.end(),
+                                                                            t.batch_bytes) - limits.begin()];
+            const auto overlap_start = std::max(t.enqueued_ns, t.previous_rpc_start_ns);
+            const auto overlap_end = std::min(t.dequeued_ns, t.previous_rpc_end_ns);
+            if (overlap_end > overlap_start)
+                stats.previous_rpc_overlap_ns.fetch_add(overlap_end - overlap_start, std::memory_order_relaxed);
+            stats.before_dequeue_ns.fetch_add(t.dequeued_ns - t.enqueued_ns, std::memory_order_relaxed);
+            stats.bytes.fetch_add(t.batch_bytes, std::memory_order_relaxed);
+            stats.records.fetch_add(t.batch_records, std::memory_order_relaxed);
+            stats.wait.Add(t.rpc_start_ns - t.enqueued_ns, t.rpc_end_ns - t.rpc_start_ns,
+                           elapsed_ns - (t.rpc_end_ns - t.enqueued_ns), t.storage_ns, t.write_ns, t.sync_ns);
         }
         return lsn;
     }
@@ -2322,6 +2348,8 @@ private:
     uint64_t first_batch_enqueue_ns_ = 0; // protected by log_mtx
     std::vector<LogRecord*> log_records;           // 共享日志队列
     bthread::Mutex log_flush_mtx_;
+    // Diagnostic timestamps of the preceding nonempty batch, under log_flush_mtx_.
+    uint64_t previous_log_rpc_start_ns_ = 0, previous_log_rpc_end_ns_ = 0;
     mutable bthread::Mutex log_mtx;                 // 保护 log_records 的互斥锁
     
     // 持久化 LSN 管理

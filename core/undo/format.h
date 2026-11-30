@@ -58,6 +58,8 @@ struct Record {
     Ref previous_txn;
     RowImage old;  // With a delta, value contains the original bytes of the changed span.
     std::optional<ValueDelta> delta;
+    // Replaying an old append must reproduce its exact page bytes and checksum.
+    bool fixed_refs_on_disk = false;
     void CompactFor(std::string_view successor);
     void CheckSuccessor(std::string_view successor) const;
     RowImage RestorePrevious(const RowImage& successor, const Ref& ref) const;
@@ -84,6 +86,8 @@ std::string EncodeKey(const PageKey& key);
 PageKey DecodeKey(std::string_view bytes);
 std::string EncodeTxn(const mvcc::TxnId& id);
 mvcc::TxnId DecodeTxn(std::string_view bytes);
+// Offset and length of the smallest single span covering all differences.
+std::pair<size_t, size_t> ChangedSpan(std::string_view before, std::string_view after);
 std::string EncodeRow(const RowImage& row);
 RowImage DecodeRow(std::string_view bytes);
 std::string EncodeRecord(const Record& record);
@@ -112,6 +116,7 @@ void Append(PageBytes& page, uint32_t slot, const Record& record, uint64_t previ
 void Seal(PageBytes& page, uint64_t previous, uint64_t lsn);
 Record ReadRecord(const PageBytes& bytes, const Ref& ref);
 Record Read(const PageBytes& bytes, const Ref& ref, const RowId& expected);
+void CheckInitializeReplay(const PageBytes& page, uint64_t lsn);
 void CheckAppendReplay(const PageBytes& page, uint32_t slot, const Record& record, uint64_t previous,
                        uint64_t lsn);
 }  // namespace undo

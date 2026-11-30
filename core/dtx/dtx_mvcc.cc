@@ -50,7 +50,7 @@ std::optional<undo::RowImage> DTX::PrivateMvcc(table_id_t table, itemkey_t key) 
 // fail_abort=false 时只标记失败并返回，由调用方稍后回滚；这个事务仍然不能提交。
 // 找不到行或读到可见墓碑时，用 TX_VAL_NOTFOUND 报告，不当作事务冲突。
 bool DTX::ExecuteLazy(bool fail_abort) {
-    CHECK(mvcc_snapshot_ && (SYSTEM_MODE == 1 || (SYSTEM_MODE == 4 && !is_distribute_txn)));
+    CHECK(mvcc_snapshot_ && (SYSTEM_MODE == 1 || SYSTEM_MODE == 4));
     if (tx_status == TXStatus::TX_ABORTING) {
         if (fail_abort) TxAbortWorkLoad();
         return false; // 上一次执行已经失败，不能靠再次 TxExe(false) 把事务变回可提交状态。
@@ -60,7 +60,8 @@ bool DTX::ExecuteLazy(bool fail_abort) {
     const auto began = benchmark_stats::NowNs();
     compute_server->OnTxnExecuted();
     tx_status = TXStatus::TX_EXE;
-    for (auto& entry : read_only_set) {
+    for (size_t index = 0; index < read_only_set.size(); ++index) {
+        auto& entry = read_only_set[index];
         auto& item = entry.second;
         if (item.is_fetched) continue;
         const auto table = item.item_ptr->table_id;
@@ -70,6 +71,10 @@ bool DTX::ExecuteLazy(bool fail_abort) {
             item.item_ptr->valid = 0;
             item.is_fetched = true;
             tx_status = TXStatus::TX_VAL_NOTFOUND;
+            continue;
+        }
+        if (SYSTEM_MODE == 4 && MixExecutor(table, key, rid, false) != compute_server->getNodeID()) {
+            Fetch2pcMvccBatch({{index, rid}}, false, false);
             continue;
         }
         auto private_row = PrivateMvcc(table, key);
@@ -101,6 +106,14 @@ bool DTX::ExecuteLazy(bool fail_abort) {
             item.is_fetched = true;
             tx_status = TXStatus::TX_VAL_NOTFOUND;
             continue;
+        }
+        if (SYSTEM_MODE == 4) {
+            item.node_id = MixExecutor(item.item_ptr->table_id, entry.first, rid, true);
+            if (item.node_id != compute_server->getNodeID()) {
+                Fetch2pcMvccBatch({{index, rid}}, true, false);
+                if (tx_status == TXStatus::TX_ABORTING) break;
+                continue;
+            }
         }
         if (!FetchMvccWrite(index, entry.first, rid)) {
             tx_status = TXStatus::TX_ABORTING;
@@ -245,14 +258,19 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, const undo::RowIm
     after.version.initial = false;
     mvcc::InstallRow(disk, after);
     page.set_dirty(true);
-    const auto lsn = compute_server->AddUpdateLog(tx_id, &disk, &key, rid,
-        reinterpret_cast<char*>(&disk) + sizeof(DataItem),
-        reinterpret_cast<RmPageHdr*>(page.get_data()), 0, UpdateHistory::Install);
+    const auto lsn = compute_server->AddMvccUpdateLog(tx_id, before, after,
+        reinterpret_cast<RmPageHdr*>(page.get_data()), false);
     CHECK(ref.page.writer == uint32_t(compute_server->getNodeID()) && lsn > ref.lsn)
         << "same-writer WAL order: undo redo must precede the main-row redo";
     // 只登记已经安装到主行的覆盖，Abort 从这里沿事务链逐条退回。
     mvcc_tail_ = ref;
     ++mvcc_writes_;
+    if (SYSTEM_MODE == 4) {
+        auto& route = mix_access_.at({table, key});
+        CHECK(route.executor == compute_server->getNodeID());
+        route.installed = ref;
+        route.install_lsn = lsn;
+    }
     synchronize(after);
     return true;
 }
@@ -267,6 +285,18 @@ LLSN DTX::CommitMvccWriter(const mvcc::Context& context) {
     return durable_lsn;
 }
 
+bool DTX::FlushLazyWrites() {
+    for (auto& entry : read_write_set) {
+        auto& item = entry.second;
+        if (SYSTEM_MODE == 4 && item.node_id != compute_server->getNodeID()) continue;
+        if (item.is_fetched && item.mvcc_original && Changed(item) &&
+            !InstallMvcc(item, entry.first, RidForUnlock(item.item_ptr->table_id, entry.first))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // 提交前先补写尚未安装的私有修改，再封口 undo，等待本事务所需的 WAL 持久化。
 // 有实际覆盖才申请提交时间戳；只读或只加锁的事务走无业务写入的结束路径。
 // 提交发布完成后，才通知等待者并尝试清理行锁；没能立即清掉的物理锁仍按 Lazy 方式处理。
@@ -276,14 +306,10 @@ bool DTX::CommitLazy() {
         AbortLazy();
         return false;
     }
-    for (auto& entry : read_write_set) {
-        auto& item = entry.second;
-        if (item.is_fetched && item.mvcc_original && Changed(item) &&
-            !InstallMvcc(item, entry.first, RidForUnlock(item.item_ptr->table_id, entry.first))) {
-            tx_status = TXStatus::TX_ABORTING;
-            AbortLazy();
-            return false;
-        }
+    if (!FlushLazyWrites()) {
+        tx_status = TXStatus::TX_ABORTING;
+        AbortLazy();
+        return false;
     }
     auto& runtime = compute_server->Mvcc();
     if (mvcc_undo_requested_) runtime.Undo().Finish(mvcc_snapshot_->context().id);
@@ -296,22 +322,16 @@ bool DTX::CommitLazy() {
     mvcc_snapshot_.reset();
     // 事务已经完成发布，后续写者此后才能接手这些行。
     compute_server->lock_wait_mgr()->FinishDeferredTxn(
-        start_ts, commit_ts, compute_server->getNodeID(), compute_server->get_compute_channel());
+        start_ts, commit_ts, compute_server->getNodeID(), compute_server->get_compute_channel(), SYSTEM_MODE == 4);
     for (const auto& entry : locked_locks_)
         compute_server->TryCleanCommittedRecord(entry.first.table_id, entry.second, entry.first.key, tx_id,
-                                                start_ts, commit_ts);
+                                                start_ts, commit_ts, SYSTEM_MODE == 4
+                                                    ? std::optional<node_id_t>(compute_server->getNodeID()) : std::nullopt);
     tx_status = TXStatus::TX_COMMIT;
     return true;
 }
 
-// 按实际覆盖的逆序回滚：每次从 undo 取旧行，重新取得主页面，恢复业务值和版本信息。
-// 同一行改过多次也要逐次退回；页面即使已被淘汰，也通过正常取页路径恢复，不依赖旧内存副本。
-// 只改了私有副本、尚未安装的内容不在这条链上，无需对主行做回滚。
-// 回滚日志落盘并公布 ABORTED 后，才释放或交接行锁，最后清理锁等待关系和事务统计。
-void DTX::AbortLazy() {
-    if (tx_status == TXStatus::TX_ABORT) return;
-    CHECK(mvcc_snapshot_);
-    const auto began = benchmark_stats::NowNs();
+void DTX::RollbackLazyWrites() {
     auto& runtime = compute_server->Mvcc();
     auto ref = mvcc_tail_;
     for (uint64_t sequence = mvcc_writes_; sequence > 0; --sequence) {
@@ -320,7 +340,6 @@ void DTX::AbortLazy() {
         const auto record = runtime.Undo().ReadRollback(ref, mvcc_snapshot_->context().id, sequence);
         const auto& id = record.old.id;
         const Rid rid{int(id.page), int(id.slot)};
-        auto key = id.key;
         const auto hdr = compute_server->get_file_hdr_cached(id.table);
         Page* page = compute_server->FetchXPage(id.table, rid.page_no_, -1, benchmark_stats::Abort);
         auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
@@ -332,8 +351,7 @@ void DTX::AbortLazy() {
         const auto old = record.RestorePrevious(current, ref);
         mvcc::InstallRow(*disk, old);
         page->set_dirty(true);
-        compute_server->AddUpdateLog(tx_id, disk, &key, rid, reinterpret_cast<char*>(disk) + sizeof(DataItem),
-                                     reinterpret_cast<RmPageHdr*>(page->get_data()));
+        compute_server->AddMvccUpdateLog(tx_id, current, old, reinterpret_cast<RmPageHdr*>(page->get_data()), true);
         ReleaseXPage(old.id.table, rid.page_no_);
         // previous_txn 串起本事务的修改顺序；old.previous 是同一行的历史，不能拿来遍历事务。
         ref = record.previous_txn;
@@ -346,6 +364,18 @@ void DTX::AbortLazy() {
             : new BatchEndLogRecord(0, compute_server->getNodeID(), tx_id);
         compute_server->AppendLogAndWait(end, benchmark_stats::AbortLog);
     }
+}
+
+// 按实际覆盖的逆序回滚：每次从 undo 取旧行，重新取得主页面，恢复业务值和版本信息。
+// 同一行改过多次也要逐次退回；页面即使已被淘汰，也通过正常取页路径恢复，不依赖旧内存副本。
+// 只改了私有副本、尚未安装的内容不在这条链上，无需对主行做回滚。
+// 回滚日志落盘并公布 ABORTED 后，才释放或交接行锁，最后清理锁等待关系和事务统计。
+void DTX::AbortLazy() {
+    if (tx_status == TXStatus::TX_ABORT) return;
+    CHECK(mvcc_snapshot_);
+    const auto began = benchmark_stats::NowNs();
+    RollbackLazyWrites();
+    auto& runtime = compute_server->Mvcc();
     runtime.End(*mvcc_snapshot_, mvcc::State::Aborted);
     mvcc_snapshot_.reset();
     for (const auto& entry : locked_locks_) {
@@ -370,7 +400,7 @@ void DTX::AbortLazy() {
     compute_server->lock_wait_mgr()->FinishTx(start_ts, TxnStatus{compute_node_service::TXN_ABORTED, 0});
     Abort();
     stats_attempt.Add(benchmark_stats::Abort, began);
-    stats_attempt.Finish(stats_totals, SYSTEM_MODE, false, false);
+    stats_attempt.Finish(stats_totals, SYSTEM_MODE, stats_attempt.remote_row_fetch, false);
 }
 
 DataItemPtr DTX::SqlVisibleRow(undo::RowImage row) {

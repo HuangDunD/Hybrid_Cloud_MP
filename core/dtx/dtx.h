@@ -49,7 +49,7 @@ struct DataSetItem {
   DataItemPtr item_ptr;
   bool is_fetched;
   bool is_logged;
-  node_id_t node_id;
+  node_id_t node_id = INVALID_NODE_ID;
   std::function<void(DataItem&)> update;
   bool update_done = false;
   bool value_installed = false;
@@ -200,7 +200,10 @@ class DTX {
     itemkey_t key;
     table_id_t table;
   };
-  void DecideMixWithCostModel();
+  bool ShouldFetchVia2PC(table_id_t table, itemkey_t key, const Rid& rid, bool write) const;
+  node_id_t MixExecutor(table_id_t table, itemkey_t key, const Rid& rid, bool write);
+  bool FlushLazyWrites();
+  void RollbackLazyWrites();
   bool CheckMvccWriteCandidate(DataSetItem&, const Rid&, itemkey_t key, bool check_status);
   std::vector<MvccWrite> MvccWriteSet(bool changed_only);
   bool MvccWriteChanged(size_t index) const;
@@ -267,6 +270,14 @@ class DTX {
   };
 
   std::unordered_map<LockLedgerKey, std::vector<size_t>, LockLedgerKeyHash> mvcc_write_aliases_;
+
+  struct MixAccess {
+    node_id_t executor;
+    undo::Ref installed;
+    LLSN install_lsn = 0;
+  };
+  std::unordered_map<LockLedgerKey, MixAccess, LockLedgerKeyHash> mix_access_;
+  std::function<bool(table_id_t, itemkey_t, const Rid&, bool)> mix_fetch_policy_;
 
   // 【修复】加锁时登记 (table_id, 真实 Rid)：提交/回滚的解锁集合以这张台账为准，
   // 避免"台账里持有、但解锁枚举没覆盖到"造成的漏解锁（元组永久锁死 + 等待队列排不空）。
@@ -445,21 +456,9 @@ class DTX {
 
   //-------------------
 
-  // SYSTEM_MODE == 4，表示是否是一个分布式事务
-  bool is_distribute_txn = true;
-  bool cost_mode_decided_ = false;
-
-  // SYSTEM_MODE == 4 混合提交：本事务访问 key 的偏斜统计
-  // 由 workload 层在生成 key 时调用 NoteKeyAccess(is_hot) 累计，
-  // 显式 enabled=0：命中任一热点走 2PC；模型模式的初始/回退选择仍用热点占比阈值。
-  int hot_key_cnt = 0;
-  int total_key_cnt = 0;
-  void NoteKeyAccess(bool is_hot){
-    total_key_cnt++;
-    if (is_hot) hot_key_cnt++;
-  }
-  void DecideCommitMode();
-
+  // Optional policy injection for the cluster harness. Production uses lazy for every key.
+  using MixFetchPolicy = std::function<bool(table_id_t, itemkey_t, const Rid&, bool)>;
+  void SetMixFetchPolicy(MixFetchPolicy policy) { mix_fetch_policy_ = std::move(policy); }
 
   IndexCache* index_cache;
   PageCache* page_cache;
@@ -547,12 +546,6 @@ void DTX::TxBegin(tx_id_t txid) {
     clock_gettime(CLOCK_REALTIME, &end_time);
     tx_begin_time += (end_time.tv_sec - start_time.tv_sec) + (double)(end_time.tv_nsec - start_time.tv_nsec) / 1000000000;
 
-    // debug
-    is_distribute_txn = true;
-    cost_mode_decided_ = false;
-    // 重置混合提交模式的偏斜度统计
-    hot_key_cnt = 0;
-    total_key_cnt = 0;
     stats_attempt.Add(benchmark_stats::Begin, stats_begin);
 }
 
@@ -600,6 +593,8 @@ void DTX::Clean() {
   mvcc_undo_requested_ = false;
   mvcc_writes_=0;mvcc_tail_={};mvcc_write_conflict=false;mvcc_undo_full=false;mvcc_prepare_started_=false;
   mvcc_changed_writers_.clear();
+  mix_access_.clear();
+  mix_fetch_policy_ = {};
   read_only_set.clear();
   read_write_set.clear();
   mvcc_write_aliases_.clear();

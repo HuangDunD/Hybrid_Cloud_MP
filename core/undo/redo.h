@@ -3,7 +3,7 @@
 #include "storage/log_record.h"
 
 namespace undo {
-enum class Operation : uint32_t { Initialize = 1, Append = 2, Seal = 3 };
+enum class Operation : uint32_t { Initialize = 1, Append = 2, Seal = 3, FirstAppend = 4 };
 class Redo final : public LogRecord {
 public:
     Redo();
@@ -21,6 +21,8 @@ public:
     Record record;
 
 private:
+    // Preserve the original wire image when checking duplicate records.
+    bool legacy_encoding_ = false;
     std::string Payload() const;
 };
 }  // namespace undo

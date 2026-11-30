@@ -93,6 +93,8 @@ private:
     void CheckHistory(const LogRecord& log);
     bool ShouldReplaySqlRecord(const LogRecord& log, uint64_t record_end) const;
     void apply_single_log(LogRecord* log);
+    RmFileHdr RowFileHeader(int fd);
+    std::unordered_map<int, RmFileHdr> row_file_headers_;
     bool PageForLog(const LogRecord& log, PageKey& key) const;
     bool CaughtUp() const; // streams_mutex_ held
     int ResolveTableFd(table_id_t table_id, const char* name, size_t size);

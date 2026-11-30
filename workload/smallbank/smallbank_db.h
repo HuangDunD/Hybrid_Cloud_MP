@@ -238,16 +238,6 @@ class SmallBank {
         if (idx >= (uint64_t)node_keys.size()) idx %= (uint64_t)node_keys.size();
         acc1 = node_keys[idx];
     }
-    // 偏斜度统计：把 zipfian 访问索引落在前 HOT_KEY_TOP_N 个的视为热点 key（来自 compute_node_config.json）
-    {
-        uint64_t total_keys = node_keys.size();
-        uint64_t num_hot = (uint64_t)HOT_KEY_TOP_N;
-        if (num_hot > total_keys) num_hot = total_keys;
-        bool hot = reused
-            ? std::find(node_keys.begin(), node_keys.begin() + num_hot, acc1) != node_keys.begin() + num_hot
-            : idx < num_hot;
-        const_cast<DTX*>(dtx)->NoteKeyAccess(hot);
-    }
     (void)seed;  // 不再需要页内随机
   }
 
@@ -259,10 +249,8 @@ class SmallBank {
             if (FastRand(seed) % 100 < tx_hot_rate) {
                 // 
                 *acct_id = FastRand(seed) % num_hot_global;
-                const_cast<DTX*>(dtx)->NoteKeyAccess(true);
             } else {
                 *acct_id = FastRand(seed) % num_accounts_global;
-                const_cast<DTX*>(dtx)->NoteKeyAccess(false);
             }
             return;
         } 
@@ -283,7 +271,6 @@ class SmallBank {
             const bool pick_hot = hot == keys.size() || FastRand(seed) % 100 < tx_hot_rate;
             const size_t rank = pick_hot ? FastRand(seed) % hot : hot + FastRand(seed) % (keys.size() - hot);
             *acct_id = keys[rank];
-            const_cast<DTX*>(dtx)->NoteKeyAccess(pick_hot);
             return;
         }
         int partition_size = dtx->compute_server->get_node()->getMetaManager()->GetPartitionSizePerTable(table_id);     // 分区大小
@@ -300,16 +287,12 @@ class SmallBank {
             node_page_cnt += now_page_num % partition_size;
         }
 
-        bool is_hot;
         if (FastRand(seed) % 100 < tx_hot_rate){
-            is_hot = true;
             page_id = (FastRand(seed) % node_page_cnt) * hot_rate;
         }else {
-            is_hot = false;
             int hot = node_page_cnt * hot_rate;
             page_id = ((FastRand(seed) % (node_page_cnt - hot)) + hot);
         }
-        const_cast<DTX*>(dtx)->NoteKeyAccess(is_hot);
 
         int debug_page_id = page_id;
 

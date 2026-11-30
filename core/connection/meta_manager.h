@@ -5,10 +5,12 @@
 
 #include <atomic>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 
 #include "common.h"
 #include "cache/index_cache.h"
+#include "tpcc/zipf.h"
 #include "record/rm_file_handle.h"
 
 struct RemoteNode {
@@ -79,7 +81,7 @@ class MetaManager {
     return table_name_map.size();
   }
   //prefetch index
-  void PrefetchIndex(const int &table_id);
+  void PrefetchIndex(const int &table_id, std::vector<itemkey_t>* load_order = nullptr);
 
   IndexCache *get_index_cache() const {
     return index_cache_;
@@ -96,7 +98,7 @@ class MetaManager {
   // 用途：为 zipfian 等 key-level 热点访问模式提供一份「该节点拥有的全部真实 key」的列表。
   // 这样 zipfian 的 next() 直接给出索引 → 取出真实 key，无论 random_generate 是 true 还是 false 都正确。
   // 必须在 par_size_per_table 完成初始化，且 PrefetchIndex/page_cache 已填充之后调用。
-  void BuildNodeKeyLists(int node_count);
+  void BuildNodeKeyLists(int node_count, int mix_hot_top_n);
   const std::vector<itemkey_t>& GetNodeKeys(table_id_t table_id, node_id_t node_id) const {
     auto it = node_key_lists_.find(table_id);
     assert(it != node_key_lists_.end());
@@ -104,6 +106,11 @@ class MetaManager {
     return it->second[node_id];
   }
   bool HasNodeKeyLists() const { return !node_key_lists_.empty(); }
+  const tpcc::WarehouseDomain& ZipfWarehouses() const { return tpcc_warehouses_; }
+  bool IsMixZipfHot(table_id_t table, itemkey_t key) const {
+    const auto it = mix_zipf_hot_keys_.find(table);
+    return it != mix_zipf_hot_keys_.end() && it->second.count(key);
+  }
 
  private:
   IndexCache* index_cache_;
@@ -113,6 +120,9 @@ class MetaManager {
   std::string storage_workload_str_;
   // [table_id][node_id] -> 该节点持有的全部真实 key（按 page_id, slot 顺序追加）
   std::unordered_map<table_id_t, std::vector<std::vector<itemkey_t>>> node_key_lists_;
+  std::unordered_map<table_id_t, std::unordered_set<itemkey_t>> mix_zipf_hot_keys_;
+  std::unordered_map<itemkey_t, itemkey_t> tpcc_index_customers_;
+  tpcc::WarehouseDomain tpcc_warehouses_;
 
  private:
   std::unordered_map<table_id_t, node_id_t> primary_table_nodes;

@@ -1,3 +1,5 @@
+#include "storage/row_unlock_log.h"
+#include "storage/row_update_log.h"
 #include "server.h"
 #include "common/rpc_transport.h"
 #include "config.h"
@@ -559,11 +561,12 @@ TxnStatus ComputeServer::QueryTxnStatus(node_id_t home, uint64_t start_ts) {
 }
 
 // A distributed writer can own the lock without having installed this row's version.
-static void StampCommittedVersion(DataItem& item, const TxnStatus& outcome) {
-    if (outcome.state != compute_node_service::TXN_COMMITTED || !outcome.commit_ts) return;
-    if (outcome.participant_commit && (item.mvcc.initial ||
-        item.mvcc.creator_home != item.txn_home_node || item.mvcc.creator_local != (item.timeStamp >> 8))) return;
+static tx_id_t StampCommittedVersion(DataItem& item, const TxnStatus& outcome, bool check_creator) {
+    if (outcome.state != compute_node_service::TXN_COMMITTED || !outcome.commit_ts) return 0;
+    if (check_creator && (item.mvcc.initial ||
+        item.mvcc.creator_home != item.txn_home_node || item.mvcc.creator_local != (item.timeStamp >> 8))) return 0;
     item.version = item.commitTimeStamp = outcome.commit_ts;
+    return outcome.commit_ts;
 }
 
 bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_id_t tx_id,
@@ -576,6 +579,10 @@ bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_i
     auto* item = reinterpret_cast<DataItem*>(page->get_data() + offset + sizeof(itemkey_t));
     if (item->lock != EXCLUSIVE_LOCKED ||
         (item->timeStamp == start_ts && item->txn_home_node == home)) return true;
+    // MIX delegates a remote row to its queue owner until explicit Release. Page
+    // migration does not move that queue. A lazy grant (including a handoff to
+    // a lazy waiter) records the holder's home as its queue owner.
+    if (SYSTEM_MODE == 4 && item->lock_wait_record_node != item->txn_home_node) return true;
     const auto old_ts = item->timeStamp;
     const auto old_home = item->txn_home_node;
     TxnStatus status;
@@ -593,14 +600,12 @@ bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_i
     if (IsLazyWorkload()) CHECK(status.state != compute_node_service::TXN_UNKNOWN) << "unresolved Lazy lock owner";
     if (status.state == compute_node_service::TXN_UNKNOWN) return false;
     if (!status.Finished()) return true; // existing write-conflict policy
-    StampCommittedVersion(*item, status);
+    const auto stamp = StampCommittedVersion(*item, status, UsesMvcc() || status.participant_commit);
     item->lock = UNLOCKED;
     itemkey_t key;
     memcpy(&key, page->get_data() + offset, sizeof(key));
     page->set_dirty(true);
-    AddUpdateLog(tx_id, item, &key, rid,
-        reinterpret_cast<char*>(item) + sizeof(DataItem),
-        reinterpret_cast<RmPageHdr*>(page->get_data()));
+    AddUnlockLog(tx_id, *item, key, rid, reinterpret_cast<RmPageHdr*>(page->get_data()), old_ts, stamp, stamp != 0);
     return true;
 }
 
@@ -624,13 +629,13 @@ void ComputeServer::TryCleanCommittedRecord(table_id_t table, const Rid& rid, it
             if (actual_key != key || item->lock != EXCLUSIVE_LOCKED ||
                 item->txn_home_node != participant_txn_home.value_or(getNodeID()) || item->timeStamp != start_ts ||
                 (participant_txn_home && item->lock_wait_record_node != getNodeID())) return;
-            StampCommittedVersion(*item, {compute_node_service::TXN_COMMITTED, commit_ts,
-                                          participant_txn_home.has_value()});
+            const auto stamp = StampCommittedVersion(*item, {compute_node_service::TXN_COMMITTED, commit_ts,
+                participant_txn_home.has_value()}, UsesMvcc() || participant_txn_home.has_value());
             item->lock = UNLOCKED;
             page->set_dirty(true);
             // Buffer the cleanup record; no additional flush or page release RPC.
-            AddUpdateLog(tx_id, item, &key, rid, reinterpret_cast<char*>(item) + sizeof(DataItem),
-                         reinterpret_cast<RmPageHdr*>(page->get_data()));
+            AddUnlockLog(tx_id, *item, key, rid, reinterpret_cast<RmPageHdr*>(page->get_data()),
+                         start_ts, stamp, stamp != 0);
         });
     });
 }
@@ -1197,10 +1202,37 @@ LLSN ComputeServer::AddUpdateLog(uint64_t tx_id ,
     return lsn;
 }
 
+LLSN ComputeServer::AddMvccUpdateLog(tx_id_t tid, const undo::RowImage& before, const undo::RowImage& after,
+                                    RmPageHdr* page, bool rollback, const std::shared_ptr<LogFlushTiming>& timing) {
+    auto* log = new RowUpdateLogRecord(getNodeID(), tid,
+        WORKLOAD_MODE == 4 ? getTableNameByTableID(after.id.table) : std::string{}, rollback, before, after);
+    global_update_log_count++;
+    log->prev_lsn_ = page->LLSN_;
+    const auto lsn = UpdatePageLLSN(page);
+    log->lsn_ = lsn;
+    AddToLogNoBlock(log, timing);
+    return lsn;
+}
+
+LLSN ComputeServer::AddUnlockLog(tx_id_t tid, const DataItem& row, itemkey_t key, const Rid& rid,
+                                 RmPageHdr* page, tx_id_t old_holder, tx_id_t stamp, bool stamp_version) {
+    CHECK(row.lock == UNLOCKED || row.lock == EXCLUSIVE_LOCKED);
+    auto* log = new RowUnlockLogRecord(getNodeID(), tid, row.table_id,
+        WORKLOAD_MODE == 4 ? getTableNameByTableID(row.table_id) : std::string{}, rid, key,
+        old_holder, row.lock == UNLOCKED ? 0 : row.timeStamp, row.txn_home_node, row.lock_wait_record_node,
+        stamp, stamp_version);
+    log->prev_lsn_ = page->LLSN_;
+    const auto lsn = UpdatePageLLSN(page);
+    log->lsn_ = lsn;
+    AddToLogNoBlock(log);
+    return lsn;
+}
+
 LLSN ComputeServer::AddLockLog(uint64_t tx_id, table_id_t table_id,
                                const Rid& rid, lock_t lock_type, RmPageHdr* pagehdr,
                                tx_id_t time_stamp, node_id_t txn_home_node, node_id_t lock_wait_record_node) {
-    std::string table_name = getTableNameByTableID(table_id);
+    const bool compact = WORKLOAD_MODE != 4 && LockLogRecord::CanEncodeShort(lock_type);
+    std::string table_name = compact ? std::string{} : getTableNameByTableID(table_id);
 
     LockLogRecord* log = new LockLogRecord(0,
                                            node_->getMetaManager()->local_machine_id,

@@ -148,8 +148,8 @@ public:
             }
             // Zipfian 模式下，把访问索引在 [0, HOT_KEY_TOP_N) 的 key 视为热点 key
             if (hot_key_top_n_node.exists() && hot_key_top_n_node.is_int64()){
-                HOT_KEY_TOP_N = (int)hot_key_top_n_node.get_int64();
-                if (HOT_KEY_TOP_N < 1) HOT_KEY_TOP_N = 1;
+                HOT_KEY_TOP_N = std::clamp<int64_t>(hot_key_top_n_node.get_int64(), 0,
+                                                    std::numeric_limits<int>::max());
             }
             std::cout << "Node BufferPool Size : " << pool_size_cfg << " frames\n";
         }
@@ -231,7 +231,7 @@ public:
         for (int i = 0 ; i < table_num ; i++){
             // TPCC 负载比较特殊，某些表的页面数量太少了，所以按照页面数量来分区
             if (WORKLOAD_MODE == 1 && SYSTEM_MODE != 2){
-                meta_manager_->par_size_per_table[i] = meta_manager_->page_num_per_table[i] / ComputeNodeCount;
+                meta_manager_->par_size_per_table[i] = std::max(1, meta_manager_->page_num_per_table[i] / ComputeNodeCount);
                 meta_manager_->par_size_per_table[i + 10000] = meta_manager_->page_num_per_table[i + 10000] / ComputeNodeCount;
                 meta_manager_->par_size_per_table[i + 20000] = meta_manager_->page_num_per_table[i + 20000] / ComputeNodeCount;
                 // std::cout << meta_manager_->par_size_per_table[i] << " " << meta_manager_->par_size_per_table[i + 10000] << " " << meta_manager_->par_size_per_table[i + 20000] << "\n";
@@ -251,7 +251,7 @@ public:
 
         // par_size_per_table 与 page_cache 已就绪，构建每个节点的真实 key 列表，
         // 供 zipfian 等 key-level 热点访问模式使用（兼容 random_generate 模式）。
-        meta_manager_->BuildNodeKeyLists(ComputeNodeCount);
+        meta_manager_->BuildNodeKeyLists(ComputeNodeCount, SYSTEM_MODE == 4 ? HOT_KEY_TOP_N : 0);
 
 
         local_buffer_pool = new BufferPool(pool_size_cfg);

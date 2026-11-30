@@ -783,6 +783,13 @@ void Handler::GenThreads(std::string bench_name) {
     total_commit_times.resize(SmallBank_TX_TYPES, 0);
   } else if(bench_name == "tpcc") {
     tpcc_client = new TPCC(nullptr);
+    const auto cfg = JsonConfig::load_file("../../config/tpcc_config.json").get("tpcc");
+    if (cfg.get("use_zipfian").get_int64(0)) {
+      const auto field = cfg.get("zipf_theta");
+      const double theta = field.is_int64() ? static_cast<double>(field.get_int64()) : field.get_double();
+      tpcc_client->EnableZipf(theta);
+      std::cout << "TPCC Zipf theta=" << theta << std::endl;
+    }
     total_try_times.resize(TPCC_TX_TYPES, 0);
     total_commit_times.resize(TPCC_TX_TYPES, 0);
   } else if (bench_name == "ycsb"){

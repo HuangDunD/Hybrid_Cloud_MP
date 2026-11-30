@@ -11,6 +11,7 @@
 
 #include "base/data_item.h"
 #include "tpcc/partition.h"
+#include "tpcc/zipf.h"
 #include "partitioned_heap.h"
 #include "util/fast_random.h"
 #include "util/json_config.h"
@@ -249,7 +250,7 @@ union tpcc_new_order_key_t {
 static_assert(sizeof(tpcc_new_order_key_t) == sizeof(itemkey_t), "");
 
 struct tpcc_new_order_val_t {
-    static constexpr double SCALE_CONSTANT_BETWEEN_NEWORDER_ORDER = 0.7;
+    static constexpr double SCALE_CONSTANT_BETWEEN_NEWORDER_ORDER = tpcc_partition::delivered_order_fraction;
 
     char no_dummy[DUMMY_SIZE + 1];
     int64_t debug_magic;
@@ -447,6 +448,11 @@ const std::string TPCC_TX_NAME[TPCC_TX_TYPES] = {"NewOrder", "Payment", "Deliver
 "OrderStatus", "StockLevel"};
 
 class TPCC {
+    tpcc::ZipfRanks zipf_;
+
+    size_t WarehouseOffset(FastRandom& r, size_t count) const {
+        return zipf_.enabled() ? zipf_.Offset(count, r.NextUniform()) : r.Next() % count;
+    }
 public:
     std::string bench_name;
 
@@ -521,21 +527,30 @@ public:
 
     ~TPCC() {}
 
+    void EnableZipf(double theta) {
+        zipf_.Configure(std::max({num_warehouse, num_district_per_warehouse,
+                                  num_customer_per_district, num_item}), theta);
+    }
+
+    bool UseWarehouseOwners(const ComputeServer* server) const {
+        return zipf_.enabled() || server->UsesKeyRouting();
+    }
+
     /* create workload generation array for benchmarking */
     ALWAYS_INLINE
     TPCCTxType* CreateWorkgenArray(double wr_txn_rate) {
         TPCCTxType* workgen_arr = new TPCCTxType[100];
 
         int rw = 100 * wr_txn_rate;
-        int ro = 100 - rw;
+        const tpcc_partition::OrderReadMix reads(rw);
         int i = 0;
-        int j = ro;
+        int j = reads.stock_level + reads.order_status;
 
-        for (; i < j/2; i++) workgen_arr[i] =TPCCTxType::kStockLevel;
+        for (; i < reads.stock_level; i++) workgen_arr[i] =TPCCTxType::kStockLevel;
 
         for(; i < j; i++) workgen_arr[i] = TPCCTxType::kOrderStatus;
 
-        j = (j + rw * 4 / 92) > 100 ? 100 : (j + rw * 4 / 92);
+        j += reads.delivery;
         for (; i < j; i++) workgen_arr[i] = TPCCTxType::kDelivery; // 4
 
         j = (j + rw * 43 / 92) > 100 ? 100 : (j + rw * 43 / 92);
@@ -601,6 +616,11 @@ public:
         return CheckBetweenInclusive((int)(r.NextUniform() * (max - min + 1) + min), min, max);
     }
 
+    int PickKeyNumber(FastRandom& r, int min, int max) {
+        return zipf_.enabled() ? min + static_cast<int>(zipf_.Offset(max - min + 1, r.NextUniform()))
+                               : RandomNumber(r, min, max);
+    }
+
     ALWAYS_INLINE
     int NonUniformRandom(FastRandom& r, int A, int C, int min, int max) {
         return (((RandomNumber(r, 0, A) | RandomNumber(r, min, max)) + C) % (max - min + 1)) + min;
@@ -608,21 +628,26 @@ public:
 
     ALWAYS_INLINE
     int64_t GetItemId(FastRandom& r) {
+        if (zipf_.enabled()) return PickKeyNumber(r, 1, num_item);
         return CheckBetweenInclusive(g_uniform_item_dist ? RandomNumber(r, 1, num_item) : NonUniformRandom(r, 8191, 7911, 1, num_item), 1, num_item);
     }
 
     ALWAYS_INLINE
     int GetCustomerId(FastRandom& r) {
+        if (zipf_.enabled()) return PickKeyNumber(r, 1, num_customer_per_district);
         return CheckBetweenInclusive(NonUniformRandom(r, 1023, 259, 1, num_customer_per_district), 1, num_customer_per_district);
     }
 
     // pick a number between [start, end)
     ALWAYS_INLINE
     unsigned PickWarehouseId(FastRandom& r, unsigned start, unsigned end, const DTX* dtx = nullptr, bool is_partitioned = true, node_id_t gen_node_id = -1) {
-        if (dtx && dtx->compute_server->UsesKeyRouting()) {
+        if (dtx && UseWarehouseOwners(dtx->compute_server)) {
             CHECK(start == 1 && end == num_warehouse);
-            const auto home = dtx->compute_server->getNodeID();
-            const int owners = std::min<uint32_t>(ComputeNodeCount, num_warehouse);
+            const auto* meta = dtx->compute_server->get_node()->getMetaManager();
+            const auto& domain = meta->ZipfWarehouses();
+            const int owners = zipf_.enabled() ? domain.owners() : std::min<uint32_t>(ComputeNodeCount, num_warehouse);
+            const auto node = dtx->compute_server->getNodeID();
+            const int home = zipf_.enabled() ? static_cast<int>(domain.home(node)) : node;
             int owner = home;
             if (!is_partitioned && home >= owners) {
                 owner = r.Next() % owners;
@@ -630,10 +655,13 @@ public:
                 owner = r.Next() % (owners - 1);
                 if (owner >= home) ++owner;
             }
+            if (zipf_.enabled())
+                return domain.id(owner, WarehouseOffset(r, domain.size(owner)));
             const auto& warehouses = dtx->compute_server->get_node()->getMetaManager()->GetNodeKeys(0, owner);
             CHECK(!warehouses.empty()) << "Each load-generating node needs a warehouse";
-            return warehouses[r.Next() % warehouses.size()];
+            return warehouses[WarehouseOffset(r, warehouses.size())];
         }
+        if (start == end) return start;
         assert(start < end);
         
         const unsigned diff = end + 1;
@@ -646,16 +674,16 @@ public:
             node_id = gen_node_id;
         }
         if(ComputeNodeCount == 1) {
-            return (r.Next() % (diff-1)) + 1;
+            return WarehouseOffset(r, diff - 1) + 1;
         }
         if (diff == 1)
             return start;
         if(is_partitioned) { //生成本地分区事务
-            return node_id * (diff / ComputeNodeCount) + r.Next() % (diff / ComputeNodeCount) + 1;
+            return node_id * (diff / ComputeNodeCount) + WarehouseOffset(r, diff / ComputeNodeCount) + 1;
 
         } else {
             int random = r.Next() % (ComputeNodeCount - 1);
-            return r.Next()  % (diff / ComputeNodeCount) +
+            return WarehouseOffset(r, diff / ComputeNodeCount) +
                              (random < node_id ? random : random + 1) * (diff / ComputeNodeCount) + 1;
 
         }

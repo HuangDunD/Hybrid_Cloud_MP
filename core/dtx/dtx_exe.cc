@@ -8,6 +8,7 @@
 #include "config.h"
 #include "dtx/dtx.h"
 #include "dtx/mvcc_2pc.h"
+#include "storage/prepared_log_record.h"
 #include "mvcc/row.h"
 #include "exception.h"
 #include "record.h"
@@ -16,13 +17,7 @@
 
 bool DTX::TxExe(bool fail_abort, FetchOrder order){
   CHECK(WORKLOAD_MODE != 4) << "SQL uses its own executor";
-  if (compute_server->IsLazyWorkload()) return ExecuteLazy(fail_abort);
-  if (SYSTEM_MODE == 4) {
-    // The same cost-model inputs as before are evaluated before page access;
-    // the selected branch still fixes the plan of this attempt.
-    DecideMixWithCostModel();
-    if (!is_distribute_txn) return ExecuteLazy(fail_abort);
-  }
+  if (compute_server->IsLazyWorkload() || SYSTEM_MODE == 4) return ExecuteLazy(fail_abort);
   if (compute_server->IsMvccWorkload()) {
     if (tx_status == TXStatus::TX_ABORTING) {
       if (fail_abort) TxAbortWorkLoad();
@@ -234,11 +229,11 @@ bool DTX::TxExe(bool fail_abort, FetchOrder order){
 // Called before releasing an already fetched page; never fetches another page.
 void DTX::ApplyWriteOperation(DataSetItem& item, itemkey_t key, const Rid& rid,
                               Page* page, DataItem* disk_item) {
-  CHECK(!compute_server->IsLazyWorkload() && !(SYSTEM_MODE == 4 && !is_distribute_txn))
+  CHECK(!compute_server->IsLazyWorkload() && SYSTEM_MODE != 4)
       << "Lazy writes must append undo before installing a row";
   if (!item.update) return;
   const bool install_here = page &&
-      !(SYSTEM_MODE == 2 || (SYSTEM_MODE == 4 && is_distribute_txn));
+      SYSTEM_MODE != 2 && SYSTEM_MODE != 4;
   if (!install_here) {
     // Owner-side execution retains Prepare/Commit writeback. Repeated accesses
     // within this transaction must nevertheless see earlier callback results.
@@ -278,7 +273,7 @@ void DTX::ApplyWriteOperation(DataSetItem& item, itemkey_t key, const Rid& rid,
 }
 
 void DTX::UndoWorkloadUpdates() {
-  CHECK(!compute_server->IsLazyWorkload() && !(SYSTEM_MODE == 4 && !is_distribute_txn))
+  CHECK(!compute_server->IsLazyWorkload() && SYSTEM_MODE != 4)
       << "Lazy rollback must read the transaction undo chain";
   // Only callbacks installed on the ownership-transfer path need early undo.
   // Restore values before the existing abort code releases the record locks.
@@ -305,7 +300,7 @@ bool DTX::TxCommit(){
   struct timespec start_time, end_time;
   clock_gettime(CLOCK_REALTIME, &start_time);
   // Lazy/ownership-transfer commits have one actual writer: the home node.
-  const bool twopc = SYSTEM_MODE == 2 || (SYSTEM_MODE == 4 && is_distribute_txn);
+  const bool twopc = SYSTEM_MODE == 2 || SYSTEM_MODE == 4;
   const auto stats_path = [&] {
     if (compute_server->IsMvccWorkload() && twopc) {
       if (mvcc_changed_writers_.empty()) return benchmark_stats::ReadOnly;
@@ -333,13 +328,11 @@ bool DTX::TxCommit(){
     // using local_compute_node.two_pc_variant.
     commit_status = Tx2PCCommit();
   }else if (SYSTEM_MODE == 4){
-    // 2PC + Lazy 混合模式：根据 DecideCommitMode() 的结果分流
-    if (is_distribute_txn){
-      commit_status = Tx2PCCommit();
-      hybrid_2pc_commit_cnt++;
-    }else {
-      commit_status = TxCommitSingle();
-      hybrid_lazy_commit_cnt++;
+    commit_status = Commit2PCMvcc();
+    if (commit_status) {
+      const bool remote_writer = mvcc_changed_writers_.size() > mvcc_changed_writers_.count(compute_server->getNodeID());
+      if (remote_writer) ++hybrid_2pc_commit_cnt;
+      else ++hybrid_lazy_commit_cnt;
     }
   }else {
     assert(false);
@@ -358,7 +351,7 @@ bool DTX::TxCommit(){
       : (twopc ? write_participants.size()
                : (commit_path == benchmark_stats::ReadOnly ? 0 : 1));
   stats_attempt.CommitFinished(stats_totals, commit_path, stats_begin, stats_writers);
-  stats_attempt.Finish(stats_totals, SYSTEM_MODE, is_distribute_txn, commit_status);
+  stats_attempt.Finish(stats_totals, SYSTEM_MODE, stats_attempt.remote_row_fetch, commit_status);
   return commit_status;
 }
 
@@ -369,8 +362,7 @@ bool DTX::TxCommitSingleSQL() {
 
 bool DTX::TxCommitSingle() {
   CHECK(WORKLOAD_MODE != 4) << "SQL uses TxCommitSingleSQL";
-  if (compute_server->IsLazyWorkload() ||
-      (SYSTEM_MODE == 4 && !is_distribute_txn)) return CommitLazy();
+  if (compute_server->IsLazyWorkload()) return CommitLazy();
   struct timespec start_time, end_ts_time;
   clock_gettime(CLOCK_REALTIME, &start_time);
   commit_ts = GetTimestampRemote(); // 先拿到一个全局的时间戳
@@ -380,29 +372,6 @@ bool DTX::TxCommitSingle() {
 
   // 去重：同一 tuple 在 read_write_set 中可能出现多次（zipfian 高偏斜下常见）。
   auto unique_indices = UniqueRWIndices();
-  const bool deferred_cleanup =
-      (SYSTEM_MODE == 4 && !is_distribute_txn) &&
-      !unique_indices.empty() && insert_set.empty() && delete_set.empty() &&
-      std::all_of(unique_indices.begin(), unique_indices.end(), [&](size_t i) {
-          return read_write_set[i].second.value_installed;
-      });
-  if (deferred_cleanup) {
-    const auto log_begin = benchmark_stats::NowNs();
-    TxCommitOver();
-    tx_write_commit_log_time += (benchmark_stats::NowNs() - log_begin) / 1e9;
-    compute_server->lock_wait_mgr()->FinishDeferredTxn(start_ts, commit_ts,
-        compute_server->getNodeID(), compute_server->get_compute_channel());
-    for (size_t i : unique_indices) {
-      const auto& entry = read_write_set[i];
-      const auto rid_it = locked_locks_.find(LockLedgerKey{entry.second.item_ptr->table_id, entry.first});
-      if (rid_it == locked_locks_.end()) continue; // optional cleanup never searches the index
-      compute_server->TryCleanCommittedRecord(entry.second.item_ptr->table_id,
-          rid_it->second, entry.first,
-          tx_id, start_ts, commit_ts);
-    }
-    tx_status = TXStatus::TX_COMMIT;
-    return true;
-  }
   for(size_t k = 0 ; k < unique_indices.size() ; k++){
     size_t i = unique_indices[k];
     DataSetItem& data_item = read_write_set[i].second;
@@ -474,8 +443,7 @@ void DTX::TxAbortSQL() {
 
 void DTX::TxAbortWorkLoad() {
   CHECK(WORKLOAD_MODE != 4) << "SQL uses TxAbortSQL";
-  if (compute_server->IsLazyWorkload() ||
-      (SYSTEM_MODE == 4 && !is_distribute_txn)) { AbortLazy(); return; }
+  if (compute_server->IsLazyWorkload() || (SYSTEM_MODE == 4 && mvcc_exports_.empty())) { AbortLazy(); return; }
   if (compute_server->IsMvccWorkload()) { Abort2PCMvcc(); return; }
   const auto stats_begin = benchmark_stats::NowNs();
   // std::cout << "TxAbort\n";
@@ -557,19 +525,6 @@ void DTX::TxAbortWorkLoad() {
     clock_gettime(CLOCK_REALTIME, &abort_log_end_time);
     TxWaitAbortLogTime += (abort_log_end_time.tv_sec - abort_log_start_time.tv_sec) +
                           (double)(abort_log_end_time.tv_nsec - abort_log_start_time.tv_nsec) / 1000000000;
-  } else if (SYSTEM_MODE == 4){
-    struct timespec abort_log_start_time, abort_log_end_time;
-    clock_gettime(CLOCK_REALTIME, &abort_log_start_time);
-
-    if (is_distribute_txn){
-      Tx2PCAbortAll();
-    }else {
-      Tx2PCAbortLocal();
-    }
-
-    clock_gettime(CLOCK_REALTIME, &abort_log_end_time);
-    TxWaitAbortLogTime += (abort_log_end_time.tv_sec - abort_log_start_time.tv_sec) +
-                          (double)(abort_log_end_time.tv_nsec - abort_log_start_time.tv_nsec) / 1000000000;
   }else {
     assert(false);
   }
@@ -580,7 +535,7 @@ void DTX::TxAbortWorkLoad() {
   tx_abort_time += (end_time.tv_sec - start_time.tv_sec) + (double)(end_time.tv_nsec - start_time.tv_nsec) / 1000000000;
   Abort();
   stats_attempt.Add(benchmark_stats::Abort, stats_begin);
-  stats_attempt.Finish(stats_totals, SYSTEM_MODE, is_distribute_txn, false);
+  stats_attempt.Finish(stats_totals, SYSTEM_MODE, false, false);
 }
 
 bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification, const std::vector<MvccWrite>& writes){
@@ -610,6 +565,12 @@ bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
     auto hdr = compute_server->get_file_hdr_cached(write.table);
     CHECK(item.value_size == hdr->record_size_ - sizeof(DataItem));
     prepared->set_value(item.value, item.value_size);
+    if (SYSTEM_MODE == 4 && node == context.id.home) {
+      const auto& route = mix_access_.at({write.table, write.key});
+      CHECK(!route.installed.empty() && route.installed.page.writer == node &&
+            route.install_lsn > route.installed.lsn && locked_locks_.at({write.table, write.key}) == write.rid);
+      prepared->set_undo(undo::EncodeRef(route.installed));
+    }
   }
   CHECK(requests.size() == participants.size() && requests.size() > 1);
   std::sort(participants.begin(), participants.end());
@@ -618,7 +579,7 @@ bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
   identity.set_coordinator_incarnation(compute_server->coordinator_incarnation_);
   identity.set_local_tx_id(tx_id);
   for (auto& entry : requests) {
-    CHECK(write_participants.count(entry.first) == 1);
+    CHECK((SYSTEM_MODE == 4 && entry.first == context.id.home) || write_participants.count(entry.first));
     auto& request = entry.second;
     request.set_transaction_id(tx_id);
     request.set_keys_only(compute_server->UsesKeyRouting());
@@ -627,12 +588,19 @@ bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
     *request.mutable_identity() = identity;
     mvcc_2pc::EncodeContext(context, request.mutable_mvcc());
     request.set_start_ts(start_ts);
-    CHECK(commit_ts > context.snapshot);
-    request.set_commit_ts(commit_ts);
+    // Maximal varint size; the actual timestamp is allocated only after all requests fit.
+    request.set_commit_ts(UINT64_MAX - 1);
     request.set_decision_rule(compute_server->UsesCornusCommit()
         ? twopc_service::PrepareRequest::ALL_YES : twopc_service::PrepareRequest::COORDINATOR_BACKUP);
     request.set_participant_node(entry.first);
     for (auto node : participants) request.add_participants(node);
+    if (SYSTEM_MODE == 4) {
+      auto durable = request;
+      for (auto& write : *durable.mutable_writes()) {
+        if (write.undo().empty()) write.set_undo(std::string(undo::kRefBytes, '\0'));
+      }
+      if (!PreparedLogRecord::Fits(durable)) return false;
+    }
   }
   return true;
 }

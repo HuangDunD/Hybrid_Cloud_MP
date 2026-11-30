@@ -67,6 +67,28 @@ def link_image(source, target):
 
 
 @contextmanager
+def wal_batch_trace(report, enabled):
+    if not enabled:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(dir='/dev/shm', prefix='benchmark-wal.') as directory:
+        trace = Path(directory) / 'batches'
+        yield trace
+        archive = report / 'storage/wal-batches.trace.zst'
+        if trace.exists():
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            pending = archive.with_suffix('.zst.tmp')
+            try:
+                subprocess.run(['zstd', '-q', '-f', '-3', str(trace), '-o', str(pending)], check=True)
+                pending.replace(archive)
+            finally:
+                pending.unlink(missing_ok=True)
+        else:
+            archive.unlink(missing_ok=True)
+            logging.warning('No storage WAL batch trace available for %s', report)
+
+
+@contextmanager
 def execution(b, result_dir):
     workspace = Path(b.workspace)
     build = workspace / 'build'
@@ -146,21 +168,25 @@ def execution(b, result_dir):
                 (runtime/'workload').symlink_to(workspace/'workload', target_is_directory=True)
             parallel(prepare, nodes)
             b.ensure_compute_killed = stop_compute
-            try:
-                b.run_case_mode(root, case, mode, settings, fingerprint)
-                if not b.plan.complete(root, case, mode, fingerprint):
-                    raise RuntimeError(f'Incomplete results in {report}')
-            finally:
+            with wal_batch_trace(report, settings.get('trace_wal_batches', False)) as trace:
                 try:
-                    parallel(stop_node, nodes)
+                    if trace is None:
+                        b.run_case_mode(root, case, mode, settings, fingerprint)
+                    else:
+                        b.run_case_mode(root, case, mode, settings, fingerprint, wal_batch_trace=trace)
+                    if not b.plan.complete(root, case, mode, fingerprint):
+                        raise RuntimeError(f'Incomplete results in {report}')
                 finally:
-                    subprocess.run(['python3', '-c', _STOP_OWNED,
-                                    *(str(runtime_build/name) for name in servers)], check=True)
-                    for name, log in [('storage_server','storage_boot.log'), ('remote_server','remote_boot.log')]:
-                        source = runtime_build / name / log
-                        if source.is_file():
-                            (report / 'storage').mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(source, report / 'storage' / log)
+                    try:
+                        parallel(stop_node, nodes)
+                    finally:
+                        subprocess.run(['python3', '-c', _STOP_OWNED,
+                                        *(str(runtime_build/name) for name in servers)], check=True)
+                        for name, log in [('storage_server','storage_boot.log'), ('remote_server','remote_boot.log')]:
+                            source = runtime_build / name / log
+                            if source.is_file():
+                                (report / 'storage').mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(source, report / 'storage' / log)
             # A successful workload has a verified report. Its WAL/undo workspace
             # can be released before preallocation for the next workload starts.
             def remove_case(node):

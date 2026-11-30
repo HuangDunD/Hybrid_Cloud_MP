@@ -250,6 +250,30 @@ def mvcc_timing_report(cluster, storage, attempts):
     return timing, overview
 
 
+def home_commit_wal_report(cluster):
+    buckets = ("le4096", "le8192", "le12288", "le16384", "le32768", "larger")
+    sizes = ("≤4", "(4,8]", "(8,12]", "(12,16]", "(16,32]", ">32")
+    fields = ("count", "batch_bytes", "batch_records", "previous_rpc_overlap_ns", "before_dequeue_ns",
+              "queue_to_rpc_ns", "rpc_ns", "storage_ns", "write_ns", "fdatasync_ns", "resume_ns")
+    groups = [{key: total(cluster, f"stats_home_commit_wal_{bucket}_{key}") for key in fields}
+              for bucket in buckets]
+    if any(group["count"] is None for group in groups):
+        return None
+    combined = {key: measured_sum([group[key] for group in groups]) for key in fields}
+    rows = []
+    for size, group in zip(("all", *sizes), (combined, *groups)):
+        n = group["count"]
+        queue, rpc, resume = (group[key] for key in ("queue_to_rpc_ns", "rpc_ns", "resume_ns"))
+        dequeue, previous = group["before_dequeue_ns"], group["previous_rpc_overlap_ns"]
+        times = (measured_sum([queue, rpc, resume]), previous, remainder(dequeue, [previous]),
+                 remainder(queue, [dequeue]), rpc, group["storage_ns"], group["write_ns"], group["fdatasync_ns"], resume)
+        rows.append((size, n, divide(group["batch_bytes"], n), divide(group["batch_records"], n),
+                     *(divide(t, n, 1e-3) for t in times)))
+    return table("home_commit_wal", ("batch_KiB", "local_commits", "bytes/batch", "records/batch", "WAL_us",
+                 "in_previous_RPC_us", "other_before_dequeue_us", "dequeue_to_RPC_us", "RPC_us",
+                 "of_RPC_storage_us", "of_storage_write_us", "of_storage_sync_us", "resume_us"), rows)
+
+
 def build_report(directory, metadata=None, *, on_mvcc_timing=None):
     directory = Path(directory)
     settings = read_kv(directory / "summary_human.txt")
@@ -569,6 +593,9 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
                 warnings.append("Log storage/RPC timing does not reconcile for " + reason + ".")
         sections.append(table("log_time_details", ("slice", "count", "total_s", "avg_ms", "meaning"), log_rows,
             row_titles=["IOPS"] + ["log_time_details"] * (len(log_rows) - 1)))
+    home_wal = home_commit_wal_report(cluster)
+    if home_wal:
+        sections.append(home_wal)
     sections.append(table("page_access_stats", ("operation", "count", "per_issued_attempt"), [
         (label, total(cluster, count), divide(total(cluster, count), attempts))
         for label, count in (

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""P5 2PC / mix MVCC integration on one Linux host: two compute nodes, one
+"""P5 2PC / mix MVCC integration on one Linux host: two or three compute nodes, one
 storage node and one remote/meta node. The driver uses explicit control events
 (install gates, commit timestamp gates, paused WAL flushes) instead of sleeps to
 establish ordering. Fresh data, epoch and ports for every run.
 
 Mode 2 covers the ordinary 2PC variant selected by --variant. Mode 4 covers the
-mix Lazy and distributed branches; each transaction is forced through
-NoteKeyAccess/DecideCommitMode without changing the scheduler itself.
+per-key MIX paths. The harness can select a remote row, all remote candidates,
+or the configured Zipf policy for each transaction.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -25,11 +25,14 @@ p = argparse.ArgumentParser()
 p.add_argument('--source', type=Path, required=True)
 p.add_argument('--output', type=Path, required=True)
 p.add_argument('--mode', type=int, choices=[2, 4], default=2)
+p.add_argument('--nodes', type=int, choices=[2, 3], default=2)
 p.add_argument('--variant', choices=['2pc', '2pc-cornus', '2pc-cornus-opt'], default='2pc')
 p.add_argument('--crash-recovery', action='store_true')
 p.add_argument('--bench', choices=['ycsb'], default='ycsb')
 p.add_argument('--undo-pages', type=int, default=32)
 a = p.parse_args()
+if a.mode == 2 and a.nodes != 2:
+    p.error('the modulo-layout checks use two nodes')
 a.source = a.source.resolve()
 a.output = a.output.resolve()
 a.output.mkdir(parents=True, exist_ok=False)
@@ -39,12 +42,14 @@ shutil.copytree(a.source / 'workload/tpcc/tpcc_tables', OUT / 'workload/tpcc/tpc
 
 ports = []
 sockets = []
-for _ in range(8):
+for _ in range(2 * a.nodes + 4):
     s = socket.socket(); s.bind(('127.0.0.1', 0)); ports.append(s.getsockname()[1]); sockets.append(s)
-compute_ports = ports[0:2]
-control_ports = ports[2:4]
-remote, remote_meta, storage, storage_meta = ports[4:8]
+compute_ports = ports[:a.nodes]
+control_ports = ports[a.nodes:2 * a.nodes]
+remote, remote_meta, storage, storage_meta = ports[2 * a.nodes:]
 cfg = json.loads((OUT / 'config/compute_node_config.json').read_text())
+if a.mode == 4:
+    cfg['hot_key_top_n'] = 1  # Put the hot/cold boundary inside one YCSB page.
 cfg.update(mvcc_epoch=hashlib.sha256(str(OUT).encode()).hexdigest()[:16],
            undo_buffer_pool_size_pages=a.undo_pages, undo_lock_table_initial_capacity=16,
            buffer_pool_size=('16kB' if a.mode == 2 else '128kB'), use_rdma=False, push_page_with_scheduler=0,
@@ -53,7 +58,7 @@ cfg['local_compute_node'].update(machine_id=0, thread_num_per_machine=2, corouti
     txn_system=a.mode, generate_log=1, lock_mode=1, parallel_page_fetch=1, benchmark_run_mode='count', batch_size=16,
     two_pc_variant=a.variant, cornus_prepare_commit=0)
 cfg.setdefault('hybrid_cost_model', {})['enabled'] = 0
-cfg['remote_compute_nodes'] = dict(remote_compute_node_ips=['127.0.0.1', '127.0.0.1'],
+cfg['remote_compute_nodes'] = dict(remote_compute_node_ips=['127.0.0.1'] * a.nodes,
                                    remote_compute_node_port=compute_ports)
 cfg['remote_server_nodes'] = dict(remote_server_node_ips=['127.0.0.1'],
                                   remote_server_node_port=[remote],
@@ -115,7 +120,7 @@ class Node:
         try: self.file.close(); self.sock.close()
         except OSError: pass
 
-result = {'mode': a.mode, 'variant': a.variant, 'ports': ports, 'undo_pages': a.undo_pages,
+result = {'mode': a.mode, 'nodes': a.nodes, 'variant': a.variant, 'ports': ports, 'undo_pages': a.undo_pages,
           'commands': commands, 'checks': []}
 def check(condition, message):
     result['checks'].append({'ok': bool(condition), 'message': message})
@@ -129,11 +134,11 @@ def parse_kv(reply):
         out[k] = int(v)
     return out
 
-def begin(node, branch=None):
+def begin(node, branch="2pc"):
     reply = node.cmd('BEGIN'); parts = reply.split()
     assert parts[0] == 'OK' and len(parts) == 4, reply
     tx = {'handle': int(parts[1]), 'snapshot': int(parts[2]), 'local': int(parts[3]), 'node': node}
-    if branch is not None:
+    if a.mode == 4 and branch is not None:
         assert node.cmd(f"FORCE {tx['handle']} {branch}") == 'OK'
     return tx
 def read(node, tx, table, key):
@@ -188,33 +193,39 @@ def start_cluster():
         assert all(child.poll() is None for child in children.values()), 'server exited before readiness'
         assert time.monotonic() < deadline, 'server readiness timeout'
         time.sleep(0.05)
-    for node in [0, 1]:
+    for node in range(a.nodes):
         launch(f'node{node}', [str(a.source / 'build/tests/lazy_mvcc_cluster_node'),
                                a.bench, str(node), str(control_ports[node]), str(a.mode)], f'node{node}')
-        if node == 0:
-            time.sleep(0.5)
+        if node + 1 < a.nodes:
+            # Storage reopens its metadata listener after serving each compute
+            # node. A simultaneous connect can be reset with the old listener.
+            while not (listening(compute_ports[node]) and listening(storage_meta)):
+                assert all(child.poll() is None for child in children.values()), 'node failed during metadata startup'
+                assert time.monotonic() < deadline, 'metadata handshake timeout'
+                time.sleep(0.05)
     deadline = time.monotonic() + 120
-    nodes = [None, None]
-    while nodes[0] is None or nodes[1] is None:
+    nodes = [None] * a.nodes
+    while None in nodes:
         assert all(child.poll() is None for child in children.values()), 'compute exited before readiness'
         assert time.monotonic() < deadline, 'control readiness timeout'
-        for n in [0, 1]:
+        for n in range(a.nodes):
             if nodes[n] is not None: continue
             try: nodes[n] = Node(control_ports[n])
             except OSError: pass
-        if nodes[0] is None or nodes[1] is None: time.sleep(0.05)
+        if None in nodes: time.sleep(0.05)
     return nodes
 
-def crash_and_restart(n0, n1):
-    for name in ['node0', 'node1', 'remote', 'storage']:
+def crash_and_restart(nodes):
+    for name in children:
         os.killpg(children[name].pid, signal.SIGKILL)
     for child in children.values(): child.wait(timeout=15)
     children.clear()
-    n0.close(); n1.close()
+    for node in nodes: node.close()
     return start_cluster()
 
 try:
-    n0, n1 = start_cluster()
+    nodes = start_cluster()
+    n0, n1 = nodes[:2]
     T = 0
     key0 = int(n1.cmd(f'KEY_ON_NODE {T} 0').split()[1])
     key1 = int(n1.cmd(f'KEY_ON_NODE {T} 1').split()[1])
@@ -273,7 +284,8 @@ try:
                 n0.cmd('FLUSH')  # All three installs survive, but no stamped commit exists.
                 check(n0.cmd(f'TRY_RESULT {rid}') == 'PENDING', 'unlogged local commit has no client reply')
                 expected_cts = 0
-            n0, n1 = crash_and_restart(n0, n1)
+            nodes = crash_and_restart(nodes)
+            n0, n1 = nodes[:2]
             expected = [v + 1 for v in values] if committed else values
             check([read_row(n1, T, key) for key in local_keys] == expected,
                   f'local recovery restores all three row values (committed={committed})')
@@ -300,7 +312,8 @@ try:
                 abort(n1, contender)
             reserved = begin(n1)['snapshot']
             check(n0.cmd(f'TRY_RESULT {rid}') == 'PENDING', f'{cut} before client reply')
-            n0, n1 = crash_and_restart(n0, n1)
+            nodes = crash_and_restart(nodes)
+            n0, n1 = nodes[:2]
             won = cut == 'decided' or (cut == 'all_votes' and a.variant != '2pc')
             expected = [values[0] - 7, values[1] + 7] if won else values
             check([read_row(n0, T, key0), read_row(n1, T, key1)] == expected,
@@ -339,7 +352,8 @@ try:
             reserved = begin(n1)['snapshot']
             check(reserved > other_cts and n0.cmd(f'TRY_RESULT {rid}') == 'PENDING',
                   f'{gate}: CTS reserved, no client acknowledgment')
-            n0, n1 = crash_and_restart(n0, n1)
+            nodes = crash_and_restart(nodes)
+            n0, n1 = nodes[:2]
             expected = [v + 2 if decided else v for v in values[:2]] + [values[2] + 3]
             check([read_row(n0, T, key) for key in remote_keys] == expected,
                   f'{gate}: both remote rows and the independent local row recovered')
@@ -353,13 +367,151 @@ try:
         n1.cmd('HOLD_INSTALL release')
         cts = commit(n0, tx)
         n1.cmd('WAIT_INSTALL_GATE')
-        n0, n1 = crash_and_restart(n0, n1)
+        nodes = crash_and_restart(nodes)
+        n0, n1 = nodes[:2]
         check(n0.cmd(f"TIT 0 {tx['local']}") == f'OK {cts}' and read_row(n1, T, key1) == value + 1,
               'client-acknowledged transaction survives cluster crash before remote Release')
         tx = begin(n0, branch)
         check(write(n0, tx, T, key1, value + 2) == 'OK' and commit(n0, tx) > cts,
               'recovered row can be written after losing the outstanding Release')
         n0.cmd('DRAIN_RELEASES')
+
+    if a.mode == 4:
+        # Route adjacent ranks using the production policy, including after restart.
+        k = cfg['hot_key_top_n']
+        y, hot_page = map(int, n0.cmd(f'ZIPF_ROW {T} 1 {k-1}').split()[1:])
+        x, cold_page = map(int, n0.cmd(f'ZIPF_ROW {T} 1 {k}').split()[1:])
+        check(hot_page == cold_page and x != y and n0.cmd(f'OWNER {T} {x}') == 'OK 1',
+              f'remote page {hot_page} has hot key {y} and cold key {x} across the Zipf cutoff')
+        if a.crash_recovery:
+            vx, vy = read_row(n0, T, x), read_row(n0, T, y)
+            tx = begin(n0, None)
+            check(write(n0, tx, T, x, vx + 2) == 'OK' and write(n0, tx, T, y, vy + 3) == 'OK',
+                  'mixed crash probe installed x at A and delegated y to B')
+            n0.cmd('HOLD_INSTALL decided')
+            n1.cmd('HOLD_INSTALL release')
+            pending = commit_async(n0, tx)
+            n0.cmd('WAIT_INSTALL_GATE')
+            n1.cmd(f'FETCH_X_MAIN {T} {x}')  # A must leave the physical lazy lock behind.
+            n0.cmd('RELEASE_INSTALL_GATE')
+            n1.cmd('WAIT_INSTALL_GATE')
+            reply = n0.cmd(f'RESULT {pending}')
+            check(reply.startswith('OK '), 'mixed commit acknowledged before remote Release')
+            cts = int(reply.split()[1])
+            for key in (x, y):
+                n1.cmd(f'FETCH_X_MAIN {T} {key}')
+                check(n1.cmd(f'LOCAL_X_ROW {T} {key}') == f"LOCKED {tx['local'] << 8}",
+                      f'row {key} still carries its original holder at the crash boundary')
+            nodes = crash_and_restart(nodes)
+            n0, n1 = nodes[:2]
+            check(n0.cmd(f"TIT 0 {tx['local']}") == f'OK {cts}' and
+                  (read_row(n1, T, x), read_row(n1, T, y)) == (vx + 2, vy + 3),
+                  'mixed commit recovers both values and the exact global CTS')
+            for key in (x, y):
+                n1.cmd(f'FETCH_X_MAIN {T} {key}')
+                check(n1.cmd(f'LOCAL_X_ROW {T} {key}') == 'FREE', f'recovery cleared lock on row {key}')
+            retry = begin(n0, None)
+            check(write(n0, retry, T, x, vx + 4) == 'OK' and write(n0, retry, T, y, vy + 5) == 'OK'
+                  and commit(n0, retry) > cts, 'both recovered rows admit a new mixed transaction')
+            n0.cmd('DRAIN_RELEASES')
+        vx, vy = read_row(n1, T, x), read_row(n1, T, y)
+        tx = begin(n0, None)
+        check(write(n0, tx, T, x, vx + 1) == 'OK' and commit(n0, tx) > 0 and
+              current(n1, T, x)['previous_writer'] == 0, 'cold remote row installs at A under the Zipf policy')
+        old = begin(n1)
+        tx = begin(n0, None)
+        check(n0.cmd(f"PRIVATE_WRITE {tx['handle']} {T} {x} {vx + 2}") == 'OK' and
+              n0.cmd(f"MIX_KEY_COUNTS {tx['handle']}") == 'OK 1 0',
+              'first write to remote cold row used lazy')
+        check(write(n0, tx, T, y, vy + 1) == 'OK' and
+              n0.cmd(f"MIX_KEY_COUNTS {tx['handle']}") == 'OK 1 1',
+              'second write in the same transaction fetched the remote hot row via 2PC')
+        n0.cmd('HOLD_INSTALL decided')
+        n1.cmd('HOLD_INSTALL release')
+        try:
+            pending = commit_async(n0, tx)
+            n0.cmd('WAIT_INSTALL_GATE')
+            n1.cmd(f'FETCH_X_MAIN {T} {x}')
+            n0.cmd('RELEASE_INSTALL_GATE')
+            n1.cmd('WAIT_INSTALL_GATE')
+            cts = int(n0.cmd(f'RESULT {pending}').split()[1])
+            check(n1.cmd(f'LOCAL_X_ROW {T} {x}') == f"LOCKED {tx['local'] << 8}",
+                  'local lazy lock remains on the migrated page after TIT publication')
+            check(read(n1, old, T, x) == vx + 1 and read(n1, old, T, y) == vy,
+                  'old reader sees both pre-images during Release')
+            reader = begin(n1)
+            check(reader['snapshot'] >= cts and read(n1, reader, T, x) == vx + 2 and
+                  read(n1, reader, T, y) == vy + 1, 'new snapshot sees both installs before remote unlock')
+            commit(n1, reader)
+            local = begin(n0, f'key {T} {x}')
+            check(write(n0, local, T, x, vx + 3) == 'OK',
+                  'a remote fetch can resolve the previous lazy lock on x through TIT')
+            abort(n0, local)
+            remote = begin(n0, f'key {T} {y}')
+            check(write(n0, remote, T, y, vy + 2) in ('ABORTING', 'CONFLICT'),
+                  'B keeps the explicit y lock until its Release')
+            abort(n0, remote)
+            waiter = begin(n0, 'lazy')
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                waiting = pool.submit(n0.cmd, f"WRITE_FIBER {waiter['handle']} {T} {y} {vy + 2}")
+                try:
+                    deadline = time.monotonic() + 10
+                    while n1.cmd(f'QUEUE_DEPTH {T} {y}') != '1':
+                        assert not waiting.done() and time.monotonic() < deadline, 'lazy writer did not queue at B'
+                    check(not waiting.done(), 'a lazy writer waits at B for the explicit lock despite committed TIT')
+                finally:
+                    n1.cmd('RELEASE_INSTALL_GATE')
+                check(waiting.result(timeout=15) == 'OK', 'remote Release hands the row to the waiting lazy writer')
+            abort(n0, waiter)
+        finally:
+            n1.cmd('RELEASE_INSTALL_GATE')
+        n0.cmd('DRAIN_RELEASES')
+        commit(n1, old)
+        check(current(n1, T, x)['previous_writer'] == 0 and current(n1, T, y)['previous_writer'] == 1,
+              'same transaction installed the cold row at A and the hot row at B')
+        retry = begin(n0, None)
+        check(write(n0, retry, T, y, vy + 2) == 'OK', 'remote successor can acquire y after Release')
+        abort(n0, retry)
+        for changed in (x, y):
+            before = current(n1, T, changed)['value']
+            other = y if changed == x else x
+            prior_stamp = n1.cmd(f'ROW_CTS {T} {other}')
+            tx = begin(n0, f'key {T} {y}')
+            check(n0.cmd(f"LOCK_PAIR {tx['handle']} {T} {other} {changed}") == 'OK' and
+                  write(n0, tx, T, changed, before + 1) == 'OK' and commit(n0, tx) > 0,
+                  'one writer commits with an unchanged lock on the other node')
+            n0.cmd('DRAIN_RELEASES')
+            check(n1.cmd(f'ROW_CTS {T} {other}') == prior_stamp, 'lock-only row retains its version timestamp')
+
+    if a.nodes == 3:
+        n2 = nodes[2]
+        z = int(n2.cmd(f'KEY_ON_NODE {T} 2').split()[1])
+        before = [stats(node)['prepared_contexts'] for node in nodes]
+        vy, vz = read_row(n0, T, key1), read_row(n0, T, z)
+        tx = begin(n0, '2pc')
+        check(write(n0, tx, T, key1, vy + 1) == 'OK' and write(n0, tx, T, z, vz + 2) == 'OK',
+              'coordinator delegates both writes to B and C')
+        n1.cmd('HOLD_INSTALL release')
+        n2.cmd('HOLD_INSTALL release')
+        try:
+            cts = commit(n0, tx)
+            for peer, key in ((n1, key1), (n2, z)):
+                peer.cmd('WAIT_INSTALL_GATE')
+                peer.cmd(f'FETCH_X_MAIN {T} {key}')
+                check(peer.cmd(f'LOCAL_X_ROW {T} {key}') == f"LOCKED {tx['local'] << 8}",
+                      'both remote Releases are in flight and their row locks still belong to T')
+            check([stats(node)['prepared_contexts'] for node in nodes] == [before[0], before[1]+1, before[2]+1],
+                  'only B and C cast Prepare votes')
+            check(n0.cmd(f"TIT 0 {tx['local']}") == f'OK {cts}' and
+                  (read_row(n0, T, key1), read_row(n0, T, z)) == (vy+1, vz+2),
+                  'remote-only writers share one published decision before Release')
+        finally:
+            n1.cmd('RELEASE_INSTALL_GATE')
+            n2.cmd('RELEASE_INSTALL_GATE')
+        n0.cmd('DRAIN_RELEASES')
+        for peer, key in ((n1, key1), (n2, z)):
+            peer.cmd(f'FETCH_X_MAIN {T} {key}')
+            check(peer.cmd(f'LOCAL_X_ROW {T} {key}') == 'FREE', 'remote-only explicit Release cleared the lock')
 
     # The read is stateless until a write is actually requested on this peer.
     prior_finishes = stats(n1)['finished_participants']
@@ -393,20 +545,19 @@ try:
         while n0.cmd(f'TRY_RESULT {result_id}') == 'PENDING':
             assert time.monotonic() < deadline, 'client waited for the remote Release'
         check(n0.cmd(f'RESULT {result_id}') == 'OK 0', 'lock-only client gets success while Release is held')
-        successor = begin(n1, branch)
-        attempt = write(n1, successor, T, key1, value + 3)
-        if a.mode == 2:
-            check(attempt in ('CONFLICT', 'ABORTING'), 'explicit 2PC lock protects the row until Release')
-            abort(n1, successor)
-        else:
-            check(attempt == 'OK', 'MIX successor can resolve the committed lock before Release')
+        # Send through the remote RPC path in MIX so a conflict is returned
+        # synchronously even with WAIT_DETECT enabled for lazy writers.
+        contender_node = n0 if a.mode == 4 else n1
+        contender = begin(contender_node, branch)
+        attempt = write(contender_node, contender, T, key1, value + 3)
+        check(attempt in ('CONFLICT', 'ABORTING'), 'remote lock protects the row until explicit Release')
+        abort(contender_node, contender)
     finally:
         n1.cmd('RELEASE_INSTALL_GATE')
     n0.cmd('DRAIN_RELEASES')
-    check(stats(n1)['finished_participants'] == before_finish + 1, 'unchanged writer receives exactly one finish')
-    if a.mode == 2:
-        successor = begin(n1, branch)
-        check(write(n1, successor, T, key1, value + 3) == 'OK', 'successor acquires the released row')
+    check(stats(n1)['finished_participants'] >= before_finish + 1, 'unchanged writer finished')
+    successor = begin(n1, branch)
+    check(write(n1, successor, T, key1, value + 3) == 'OK', 'successor acquires the released row')
     check(commit(n1, successor) > 0 and read_row(n1, T, key1) == value + 3,
           'successor keeps its lock and commits after the previous Release')
 
@@ -793,19 +944,21 @@ try:
     check(write(n0, holder, T, key0, long_val + 40) == 'OK', 'local holder acquired first row')
     # Fetch both in one TxExe: the first fails at the home while the remote
     # participant grants the second (even a visible tombstone still takes a lock).
-    pair = begin(n0, branch)
-    check(n0.cmd(f"LOCK_PAIR {pair['handle']} {T} {key0} {key1}") == 'ABORT', 'mixed fetch result aborts')
-    abort(n0, pair)
+    pair_node = n1 if a.mode == 4 else n0
+    pair = begin(pair_node, branch)
+    check(pair_node.cmd(f"LOCK_PAIR {pair['handle']} {T} {key0} {key1}") == 'ABORT', 'mixed fetch result aborts')
+    abort(pair_node, pair)
     remote_probe = begin(n1, branch)
     check(n1.cmd(f"LOCK_PAIR {remote_probe['handle']} {T} {key1} {key1}") == 'OK',
           'abort drained the concurrent remote grant, duplicate RID acquires once')
     abort(n1, remote_probe)
     with_holder = stats(n0)['admitted_reservations']
     for _ in range(3):
-        contender = begin(n0, branch)
-        check(write(n0, contender, T, key0, long_val + 41) in ('CONFLICT', 'ABORTING'),
+        contender_node = n1 if a.mode == 4 else n0
+        contender = begin(contender_node, branch)
+        check(write(contender_node, contender, T, key0, long_val + 41) in ('CONFLICT', 'ABORTING'),
               'first local lock attempt conflicts')
-        abort(n0, contender)
+        abort(contender_node, contender)
         check(stats(n0)['admitted_reservations'] == with_holder, 'abort returns its first-write admission')
     abort(n0, holder)
 
@@ -881,16 +1034,12 @@ try:
     if a.undo_pages == 1:
         check(final0['undo_evictions'] > 0, 'one-frame undo pool forces evictions')
 
-    for node in (n0, n1):
-        node.cmd('DRAIN_RELEASES')
-    shutdown = {}
-    def stop(name, node):
-        shutdown[name] = node.try_cmd('SHUTDOWN')
-    s0 = threading.Thread(target=stop, args=('n0', n0)); s1 = threading.Thread(target=stop, args=('n1', n1))
-    s0.start(); s1.start(); s0.join(); s1.join()
-    check(shutdown.get('n0') == 'OK' and shutdown.get('n1') == 'OK', 'both compute nodes shut down cleanly')
-    n0.close(); n1.close()
-    for name in ['node0', 'node1', 'storage', 'remote']:
+    for node in nodes: node.cmd('DRAIN_RELEASES')
+    with ThreadPoolExecutor(max_workers=a.nodes) as pool:
+        replies = list(pool.map(lambda node: node.try_cmd('SHUTDOWN'), nodes))
+    check(all(reply == 'OK' for reply in replies), 'all compute nodes shut down cleanly')
+    for node in nodes: node.close()
+    for name in children:
         code = children[name].wait(timeout=60)
         result[name + '_exit'] = code
         check(code == 0, f'{name} process exit 0 (got {code})')

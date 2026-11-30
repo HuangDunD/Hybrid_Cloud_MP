@@ -1,6 +1,7 @@
 #pragma once
 
 #include <brpc/channel.h>
+#include <functional>
 #include "compute_node/prepared_txn.h"
 
 namespace page_cost { class OnlineCommitCost; }
@@ -24,7 +25,8 @@ private:
 class PrepareNotifications {
 public:
     ~PrepareNotifications() { Drain(); }
-    bool Prepare(const Requests& requests, brpc::Channel* channels);
+    using LocalPrepare = std::function<void(const twopc_service::PrepareRequest&, twopc_service::PrepareResponse&)>;
+    bool Prepare(const Requests& requests, brpc::Channel* channels, const LocalPrepare& local = {});
     void Commit(const Requests& requests, brpc::Channel* channels,
                 page_cost::OnlineCommitCost* cost_model = nullptr);
     bool Accept(const twopc_service::AllPreparedRequest& notification);

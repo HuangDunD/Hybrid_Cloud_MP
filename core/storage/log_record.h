@@ -42,7 +42,9 @@ enum LogType: int {
     UNDO_PAGE,
     MVCC_COMMIT,
     TWO_PHASE_DECISION,
-    REMOTE_SINGLE_COMMIT
+    REMOTE_SINGLE_COMMIT,
+    ROW_UNLOCK,
+    ROW_UPDATE
 };
 
 /* used for debug, convert LogType into string */
@@ -61,7 +63,9 @@ static std::string LogTypeStr[] = {
     "UNDO_PAGE",
     "MVCC_COMMIT",
     "TWO_PHASE_DECISION",
-    "REMOTE_SINGLE_COMMIT"
+    "REMOTE_SINGLE_COMMIT",
+    "ROW_UNLOCK",
+    "ROW_UPDATE"
 };
 
 // Transient compute-side timing, shared only by a synchronous waiter and its
@@ -69,6 +73,8 @@ static std::string LogTypeStr[] = {
 struct LogFlushTiming {
     uint64_t enqueued_ns = 0, rpc_start_ns = 0, rpc_end_ns = 0;
     uint64_t storage_ns = 0, write_ns = 0, sync_ns = 0;
+    uint64_t dequeued_ns = 0, previous_rpc_start_ns = 0, previous_rpc_end_ns = 0;
+    uint64_t batch_bytes = 0, batch_records = 0;
 };
 
 class LogRecord {
@@ -920,7 +926,6 @@ public:
         log_tid_ = INVALID_TXN_ID;
         log_node_id_ = INVALID_NODE_ID;
         prev_lsn_ = INVALID_LSN;
-        table_name_ = nullptr;
         table_id_ = -1;
         timeStamp_ = 0;
     }
@@ -936,82 +941,86 @@ public:
         timeStamp_ = time_stamp;
         txn_home_node_ = txn_home_node;
         lock_wait_record_node_ = lock_wait_record_node;
-        log_tot_len_ += sizeof(table_id_t);
-        log_tot_len_ += sizeof(Rid);
-        log_tot_len_ += sizeof(lock_t);
-        log_tot_len_ += sizeof(tx_id_t); // timeStamp_
-        log_tot_len_ += sizeof(uint8_t); // txn_home_node_
-        log_tot_len_ += sizeof(uint8_t); // lock_wait_record_node_
-        table_name_size_ = table_name.length();
-        log_tot_len_ += sizeof(size_t);
-        table_name_ = new char[table_name_size_];
-        memcpy(table_name_, table_name.c_str(), table_name_size_);
-        log_tot_len_ += table_name_size_;
+        table_name_ = std::move(table_name);
+        if (table_name_.empty()) {
+            CHECK(CanEncodeShort(lock_type_));
+            log_tot_len_ = kShortSize;
+        } else {
+            log_tot_len_ = kNamedFixedSize + table_name_.size();
+        }
     }
 
-    ~LockLogRecord() override {
-        delete[] table_name_;
+    static bool CanEncodeShort(lock_t state) {
+        return state == UNLOCKED || state == EXCLUSIVE_LOCKED;
     }
 
-    void serialize(char *dest) const override {
+    void serialize(char* dest) const override {
         LogRecord::serialize(dest);
-        int offset = OFFSET_LOG_DATA;
-        memcpy(dest + offset, &table_id_, sizeof(table_id_t));
-        offset += sizeof(table_id_t);
-        memcpy(dest + offset, &rid_, sizeof(Rid));
-        offset += sizeof(Rid);
-        memcpy(dest + offset, &lock_type_, sizeof(lock_t));
-        offset += sizeof(lock_t);
-        memcpy(dest + offset, &timeStamp_, sizeof(tx_id_t));
-        offset += sizeof(tx_id_t);
-        memcpy(dest + offset, &txn_home_node_, sizeof(uint8_t));
-        offset += sizeof(uint8_t);
-        memcpy(dest + offset, &lock_wait_record_node_, sizeof(uint8_t));
-        offset += sizeof(uint8_t);
-        memcpy(dest + offset, &table_name_size_, sizeof(size_t));
-        offset += sizeof(size_t);
-        memcpy(dest + offset, table_name_, table_name_size_);
-        offset += table_name_size_;
+        char* p = dest + LOG_HEADER_SIZE;
+        auto put = [&p](auto value) { memcpy(p, &value, sizeof(value)); p += sizeof(value); };
+        put(table_id_);
+        put(rid_);
+        if (log_tot_len_ == kShortSize) {
+            CHECK(CanEncodeShort(lock_type_));
+            put(uint8_t(lock_type_ == EXCLUSIVE_LOCKED));
+        } else {
+            put(lock_type_);
+        }
+        put(timeStamp_);
+        put(txn_home_node_);
+        put(lock_wait_record_node_);
+        if (log_tot_len_ != kShortSize) {
+            put(table_name_.size());
+            memcpy(p, table_name_.data(), table_name_.size());
+        }
     }
 
-    void deserialize(const char *src) override {
+    void deserialize(const char* src) override {
         LogRecord::deserialize(src);
-        int offset = OFFSET_LOG_DATA;
-        table_id_ = *reinterpret_cast<const table_id_t *>(src + offset);
-        offset += sizeof(table_id_t);
-        rid_ = *reinterpret_cast<const Rid *>(src + offset);
-        offset += sizeof(Rid);
-        lock_type_ = *reinterpret_cast<const lock_t *>(src + offset);
-        offset += sizeof(lock_t);
-        timeStamp_ = *reinterpret_cast<const tx_id_t *>(src + offset);
-        offset += sizeof(tx_id_t);
-        txn_home_node_ = *reinterpret_cast<const uint8_t *>(src + offset);
-        offset += sizeof(uint8_t);
-        lock_wait_record_node_ = *reinterpret_cast<const uint8_t *>(src + offset);
-        offset += sizeof(uint8_t);
-        table_name_size_ = *reinterpret_cast<const size_t *>(src + offset);
-        offset += sizeof(size_t);
-        table_name_ = new char[table_name_size_];
-        memcpy(table_name_, src + offset, table_name_size_);
-        offset += table_name_size_;
+        const bool compact = log_tot_len_ == kShortSize;
+        CHECK(log_type_ == LogType::LOCK && log_tot_len_ <= LOG_REPLAY_BUFFER_SIZE);
+        CHECK(compact || log_tot_len_ >= kNamedFixedSize);
+        const char* p = src + LOG_HEADER_SIZE;
+        auto get = [&p](auto& value) { memcpy(&value, p, sizeof(value)); p += sizeof(value); };
+        get(table_id_);
+        get(rid_);
+        if (compact) {
+            uint8_t state;
+            get(state);
+            CHECK(state <= 1);
+            lock_type_ = state ? EXCLUSIVE_LOCKED : UNLOCKED;
+        } else {
+            get(lock_type_);
+        }
+        get(timeStamp_);
+        get(txn_home_node_);
+        get(lock_wait_record_node_);
+        table_name_.clear();
+        if (!compact) {
+            size_t length;
+            get(length);
+            CHECK(length == log_tot_len_ - kNamedFixedSize);
+            table_name_.assign(p, length);
+        }
     }
 
     void format_print() override {
         LogRecord::format_print();
         printf("lock rid: %d, %d\n", rid_.page_no_, rid_.slot_no_);
-        printf("table name: %s\n", table_name_);
-        printf("lock type: %d\n", lock_type_);
-        printf("time stamp: %lu\n", (unsigned long)timeStamp_);
-        printf("txn home node: %u, lock wait record node: %u\n",
-               (unsigned)txn_home_node_, (unsigned)lock_wait_record_node_);
+        printf("table id: %d, table name: %s\n", table_id_, table_name_.c_str());
+        printf("lock type: %lu\n", lock_type_);
+        printf("time stamp: %lu\n", timeStamp_);
+        printf("txn home node: %u, lock wait record node: %u\n", txn_home_node_, lock_wait_record_node_);
     }
 
     table_id_t table_id_;
     Rid rid_{};
     lock_t lock_type_{};
-    tx_id_t timeStamp_{0}; // 事务时间戳（DTX::start_ts），用于识别“本事务自持写锁”
-    uint8_t txn_home_node_{0};
-    uint8_t lock_wait_record_node_{0};
-    char *table_name_;
-    size_t table_name_size_{};
+    tx_id_t timeStamp_{};
+    uint8_t txn_home_node_{}, lock_wait_record_node_{};
+    std::string table_name_;
+private:
+    // The short length is disjoint from every historical named LOCK.
+    static constexpr size_t kShortSize = LOG_HEADER_SIZE + sizeof(table_id_t) + sizeof(Rid) + sizeof(tx_id_t) + 3;
+    static constexpr size_t kNamedFixedSize = kShortSize - 1 + sizeof(lock_t) + sizeof(size_t);
 };

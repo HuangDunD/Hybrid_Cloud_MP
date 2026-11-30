@@ -50,8 +50,6 @@ struct ClusterNode {
     std::unique_ptr<ThreadPool> fetch_pool;
     std::map<uint64_t, std::unique_ptr<DTX>> txns;
     std::map<uint64_t, std::shared_ptr<Result>> results;
-    std::map<uint64_t, bool> force_2pc;
-    std::map<uint64_t, bool> force_applied;
     std::atomic<uint64_t> main_fetch_x{0};
     std::mutex install_mutex;
     std::condition_variable install_cv;
@@ -120,7 +118,6 @@ struct ClusterNode {
                                         server->get_pagetable_channel(), fetch_pool.get());
         tx->TxBegin(1);
         const auto handle = next_txn_handle++;
-        force_applied[handle] = false;
         auto* raw = tx.get();
         txns.emplace(handle, std::move(tx));
         return raw;
@@ -130,17 +127,7 @@ struct ClusterNode {
         CHECK(false) << "transaction not in the control table";
         return 0;
     }
-    void MaybeForce(DTX& tx) {
-        if (system_mode != 4) return;
-        const auto handle = Handle(&tx);
-        auto forced = force_2pc.find(handle);
-        if (forced == force_2pc.end() || force_applied[handle]) return;
-        tx.NoteKeyAccess(forced->second);
-        tx.DecideCommitMode();
-        force_applied[handle] = true;
-    }
     std::string Read(DTX& tx, table_id_t table, itemkey_t key) {
-        MaybeForce(tx);
         tx.ClearReadOnlySet();
         auto item = std::make_shared<DataItem>(table);
         tx.AddToReadOnlySet(item, key);
@@ -151,14 +138,12 @@ struct ClusterNode {
         return "VALUE " + std::to_string(Number(item));
     }
     std::string Write(DTX& tx, table_id_t table, itemkey_t key, uint64_t value) {
-        MaybeForce(tx);
         auto item = std::make_shared<DataItem>(table);
         tx.AddToReadWriteSet(item, key, [value](DataItem& row) { SetNumber(row, value); });
         if (!tx.TxExe()) return tx.mvcc_undo_full ? "FULL" : (tx.mvcc_write_conflict ? "CONFLICT" : "ABORTING");
         return "OK";
     }
     std::string Delete(DTX& tx, table_id_t table, itemkey_t key) {
-        MaybeForce(tx);
         auto item = std::make_shared<DataItem>(table);
         tx.AddToReadWriteSet(item, key, [](DataItem& row) { row.valid = 0; });
         if (!tx.TxExe()) return tx.mvcc_undo_full ? "FULL" : (tx.mvcc_write_conflict ? "CONFLICT" : "ABORTING");
@@ -294,9 +279,18 @@ std::string Dispatch(ClusterNode& node, const std::string& line, bool* quit) {
     if (command == "FORCE") {
         uint64_t handle; std::string branch;
         in >> handle >> branch;
-        CHECK(branch == "2pc" || branch == "lazy");
-        node.force_2pc[handle] = branch == "2pc";
-        node.force_applied[handle] = false;
+        if (branch == "key") {
+            table_id_t table; itemkey_t key;
+            CHECK(in >> table >> key);
+            node.Get(handle)->SetMixFetchPolicy([table, key](auto t, auto k, const Rid&, bool) {
+                return t == table && k == key;
+            });
+        } else {
+            CHECK(branch == "2pc" || branch == "lazy");
+            node.Get(handle)->SetMixFetchPolicy([remote = branch == "2pc"](auto, auto, const Rid&, bool) {
+                return remote;
+            });
+        }
         return "OK";
     }
     if (command == "OWNER") {
@@ -305,6 +299,20 @@ std::string Dispatch(ClusterNode& node, const std::string& line, bool* quit) {
         const auto rid = node.index.Search(table, key);
         CHECK(rid.page_no_ != INVALID_PAGE_ID);
         return "OK " + std::to_string(node.server->get_node_id_by_page_id(table, rid.page_no_));
+    }
+    if (command == "MIX_KEY_COUNTS") {
+        uint64_t handle;
+        in >> handle;
+        const auto& totals = node.Get(handle)->stats_totals;
+        return "OK " + std::to_string(totals.mix_lazy_keys) + " " + std::to_string(totals.mix_remote_keys);
+    }
+    if (command == "ZIPF_ROW") {
+        int table, owner;
+        size_t rank;
+        in >> table >> owner >> rank;
+        const auto key = node.meta->GetNodeKeys(table, owner).at(rank);
+        const auto rid = node.index.Search(table, key);
+        return "OK " + std::to_string(key) + " " + std::to_string(rid.page_no_);
     }
     if (command == "KEY_ON_NODE") {
         int table; int target;
@@ -357,7 +365,6 @@ std::string Dispatch(ClusterNode& node, const std::string& line, bool* quit) {
         uint64_t handle; int table; itemkey_t a, b;
         in >> handle >> table >> a >> b;
         auto& tx = *node.Get(handle);
-        node.MaybeForce(tx);
         tx.AddToReadWriteSet(std::make_shared<DataItem>(table), a);
         tx.AddToReadWriteSet(std::make_shared<DataItem>(table), b);
         return tx.TxExe() ? "OK" : "ABORT";

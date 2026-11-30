@@ -39,6 +39,9 @@ endif()
 add_executable(fsm_layout_test test_cases/fsm_layout_test.cc)
 target_link_libraries(fsm_layout_test storage load_table core global ${BRPC_LIB} ${DYNAMIC_LIB})
 
+add_executable(tpcc_zipf_heat_test test_cases/tpcc_zipf_heat_test.cc)
+target_link_libraries(tpcc_zipf_heat_test ${BRPC_LIB} ${DYNAMIC_LIB})
+
 add_executable(prepared_2pc_test test_cases/prepared_2pc_test.cc)
 target_link_libraries(prepared_2pc_test storage core global ${BRPC_LIB} ${DYNAMIC_LIB})
 
