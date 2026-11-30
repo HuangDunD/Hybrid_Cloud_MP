@@ -10,6 +10,7 @@ cmake-build-debug-docker/*
 third_party/brpc
 .idea/
 result/
+/outputs/
 perf*
 cmake-build-debug/
 output.txt
