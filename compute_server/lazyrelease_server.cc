@@ -148,7 +148,7 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
             // update_m.unlock();
         }
         //! lock remote ok and unlatch local
-        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockRemoteOK(node_->node_id);
+        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockRemoteOK(node_->node_id, response->hold_epoch());
         delete response;
         if (need_to_record){
             auto end_time = std::chrono::high_resolution_clock::now();
@@ -169,6 +169,9 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
         const auto elapsed = benchmark_stats::NowNs() - access_start;
         benchmark_stats::page_access[phase][access_path].Add(
             elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
+        if (page_id > 0)
+            node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->RecordHoldAccess(
+                false, lock_remote ? elapsed : 0, phase != benchmark_stats::Commit);
         if (phase != benchmark_stats::Commit)
             node_->page_cost_stats_.RecordLazy(table_id, page_id, page_cost::Kind::Read, lock_remote,
                 elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
@@ -342,7 +345,7 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
             // tx_update_time += wait_push_time;
             // update_m.unlock();
         }
-        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockRemoteOK(node_->node_id);
+        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockRemoteOK(node_->node_id, response->hold_epoch());
         if (need_to_record){
             auto end_time = std::chrono::high_resolution_clock::now();
             auto duration_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count();
@@ -363,6 +366,9 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
         const auto elapsed = benchmark_stats::NowNs() - access_start;
         benchmark_stats::page_access[phase][access_path].Add(
             elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
+        if (page_id > 0)
+            node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->RecordHoldAccess(
+                true, lock_remote ? elapsed : 0, phase != benchmark_stats::Commit);
         if (phase != benchmark_stats::Commit)
             node_->page_cost_stats_.RecordLazy(table_id, page_id, cost_state.upgrade ? page_cost::Kind::Upgrade : page_cost::Kind::Write, lock_remote,
                 elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
@@ -419,6 +425,8 @@ void ComputeServer::rpc_lazy_release_s_page(table_id_t table_id, page_id_t page_
     page_id_pb->set_table_id(table_id);
     request.set_allocated_page_id(page_id_pb);
     request.set_node_id(node_->node_id);
+    if (table_id < 10000 && page_id > 0)
+        *request.mutable_hold_stats() = lr_lock->HoldStatsNoLock();
 
     node_id_t page_belong_node = get_node_id_by_page_id(table_id , page_id);
     if( page_belong_node == node_->node_id) {
@@ -488,6 +496,8 @@ void ComputeServer::rpc_lazy_release_x_page(table_id_t table_id, page_id_t page_
     page_id_pb->set_table_id(table_id);
     unlock_request.set_allocated_page_id(page_id_pb);
     unlock_request.set_node_id(node_->node_id);
+    if (table_id < 10000 && page_id > 0)
+        *unlock_request.mutable_hold_stats() = lr_lock->HoldStatsNoLock();
 
     node_id_t page_belong_node = get_node_id_by_page_id(table_id , page_id);
     if( page_belong_node == node_->node_id) {

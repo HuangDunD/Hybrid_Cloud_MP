@@ -580,7 +580,7 @@ def ensure_compute_killed(client):
 
 def remove_remote_compute_outputs(client, build_dir):
     compute_dir = os.path.join(build_dir, "compute_server")
-    ssh_exec(client, [f"rm -f {compute_dir}/result.txt {compute_dir}/page_hold.tsv {compute_dir}/page_cost.tsv {compute_dir}/page_cost_prewarm.tsv"], verbose=False)
+    ssh_exec(client, [f"rm -f {compute_dir}/result.txt {compute_dir}/page_hold.tsv {compute_dir}/gplm_page_hold.tsv {compute_dir}/page_cost.tsv {compute_dir}/page_cost_prewarm.tsv"], verbose=False)
 
 def remove_remote_compute_logs(client, build_dir):
     compute_dir = os.path.join(build_dir, "compute_server")
@@ -714,6 +714,10 @@ def fetch_node_results(client, node_idx, result_base_dir, build_dir, header=None
     if 'stats_page_hold_completed_count' in read_kv(lp1):
         sftp_get(client, f"{build_dir}/compute_server/page_hold.tsv",
                  os.path.join(node_dir, 'page_hold.tsv'))
+
+    if 'stats_gplm_page_hold_collected' in read_kv(lp1):
+        sftp_get(client, f"{build_dir}/compute_server/gplm_page_hold.tsv",
+                 os.path.join(node_dir, 'gplm_page_hold.tsv'))
 
     if 'stats_page_cost_collected' in read_kv(lp1):
         sftp_get(client, f"{build_dir}/compute_server/page_cost.tsv",
@@ -1608,7 +1612,7 @@ class BenchmarkPlan:
     def begin(root, case, mode, run_fingerprint):
         BenchmarkPlan.set_state(root, case, mode, run_fingerprint, 'running')
         directory = BenchmarkPlan.result_path(root, case, mode)
-        for pattern in ('summary_human.txt', 'summary_matrix.txt', 'stats.log', 'node*/result.txt', 'node*/effective_config.json', 'node*/page_hold.tsv', 'node*/page_cost.tsv', 'node*/page_cost_prewarm.tsv', 'node*/compute.out', 'storage/storage_timing_stats.txt', 'storage/disk_io.jsonl'):
+        for pattern in ('summary_human.txt', 'summary_matrix.txt', 'stats.log', 'node*/result.txt', 'node*/effective_config.json', 'node*/page_hold.tsv', 'node*/gplm_page_hold.tsv', 'node*/page_cost.tsv', 'node*/page_cost_prewarm.tsv', 'node*/compute.out', 'storage/storage_timing_stats.txt', 'storage/disk_io.jsonl'):
             for old in directory.glob(pattern):
                 old.unlink()
 

@@ -214,6 +214,7 @@ class PageTableServiceImpl : public PageTableService {
 
             LLSN now_lsn = page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->getLsnIDNoBlock();
             response->set_lsn(now_lsn);
+            response->set_hold_epoch(page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->HoldEpochNoLock());
 
             if (!need_from_storage){
                 if (newest_node_id != INVALID_NODE_ID){
@@ -261,6 +262,7 @@ class PageTableServiceImpl : public PageTableService {
 
                 LLSN now_lsn = page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->getLsnIDNoBlock();
                 response->set_lsn(now_lsn);
+                response->set_hold_epoch(page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->HoldEpochNoLock());
 
                 if (!need_from_storage){
                     if (newest_node_id != INVALID_NODE_ID){
@@ -307,6 +309,7 @@ class PageTableServiceImpl : public PageTableService {
 
                 LLSN now_lsn = page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->getLsnIDNoBlock();
                 response->set_lsn(now_lsn);
+                response->set_hold_epoch(page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->HoldEpochNoLock());
 
                 if (!need_from_storage){
                     // 对于读锁来说，newest_node_id 一定等于-1
@@ -360,6 +363,7 @@ class PageTableServiceImpl : public PageTableService {
 
                 LLSN now_lsn = page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->getLsnIDNoBlock();
                 response->set_lsn(now_lsn);
+                response->set_hold_epoch(page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->HoldEpochNoLock());
 
                 if (!need_from_storage){
                     assert(newest_node != INVALID_NODE_ID);
@@ -440,7 +444,8 @@ class PageTableServiceImpl : public PageTableService {
         
         // 第三种情况，可以安全释放锁了
         // 这里也先别释放 mutex ，在后面会自己释放锁,要么在 TransferControl里，要么在 TranfserPending 里
-        bool need_validate = gl->UnlockAnyNoBlock(node_id);
+        bool need_validate = gl->UnlockAnyNoBlock(node_id,
+            request->has_hold_stats() ? &request->hold_stats() : nullptr, true);
         
         // 请求队列一定为空，否则 is_pending = true
         assert(page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->is_request_queue_empty());
@@ -487,7 +492,8 @@ class PageTableServiceImpl : public PageTableService {
         
         // 第三种情况，可以安全释放锁了
         // 这里也先别释放 mutex ，在后面会自己释放锁,要么在 TransferControl里，要么在 TranfserPending 里
-        bool need_validate = gl->UnlockAnyNoBlock(node_id);
+        bool need_validate = gl->UnlockAnyNoBlock(node_id,
+            request->has_hold_stats() ? &request->hold_stats() : nullptr, true);
         
         // 请求队列一定为空，否则 is_pending = true
         assert(page_lock_table_list_->at(table_id)->LR_GetLock(page_id)->is_request_queue_empty());
@@ -522,7 +528,8 @@ class PageTableServiceImpl : public PageTableService {
             LR_GlobalPageLock* global_lock = page_lock_table_list_->at(table_id)->LR_GetLock(page_id);
             // 简单粗暴：如果 X 锁，need_valid = true,否则 need_validate = false
             // 在这里加速，后面解锁
-            bool need_valid = global_lock->UnlockAny(node_id);
+            bool need_valid = global_lock->UnlockAny(node_id,
+                request->has_hold_stats() ? &request->hold_stats() : nullptr);
             GlobalValidInfo* valid_info = page_valid_table_list_->at(table_id)->GetValidInfo(page_id);
                                                                
             // 当解锁了本节点后，能够进行下一轮所有权授予的时候，会做两件事情：
@@ -574,7 +581,8 @@ class PageTableServiceImpl : public PageTableService {
             LR_GlobalPageLock* global_lock = page_lock_table_list_->at(table_id)->LR_GetLock(page_id);
             // 简单粗暴：如果 X 锁，need_valid = true,否则 need_validate = false
             // 在这里加速，后面解锁
-            bool need_valid = global_lock->UnlockAny(node_id);
+            bool need_valid = global_lock->UnlockAny(node_id,
+                request->has_hold_stats() ? &request->hold_stats() : nullptr);
             GlobalValidInfo* valid_info = page_valid_table_list_->at(table_id)->GetValidInfo(page_id);
 
                                                                

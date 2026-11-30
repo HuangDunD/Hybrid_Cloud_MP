@@ -268,6 +268,9 @@ void ComputeNodeServiceImpl::Pending(::google::protobuf::RpcController* controll
         page_id_pb->set_table_id(table_id);
         unlock_request.set_allocated_page_id(page_id_pb);
         unlock_request.set_node_id(server->get_node()->getNodeID());
+        if (table_id < 10000 && page_id > 0)
+            *unlock_request.mutable_hold_stats() =
+                server->get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->HoldStatsNoLock();
 
         brpc::Controller cntl;
         /*
@@ -639,7 +642,7 @@ void ComputeServer::NotifyLockSuccess(const compute_node_service::LockSuccessReq
     const auto table_id = request.page_id().table_id();
     const auto page_id = request.page_id().page_no();
     // NotifyLockPageSuccess keeps the local mutex held until the push list is ready.
-    node_->NotifyLockPageSuccess(table_id, page_id, request.xlock_succeess(), request.is_newest());
+    node_->NotifyLockPageSuccess(table_id, page_id, request.xlock_succeess(), request.is_newest(), request.hold_epoch());
     auto* local_lock = node_->getLazyPageLockTable(table_id)->GetLock(page_id);
     for (auto dest_node : request.dest_node_ids()) {
         assert(dest_node != node_->getNodeID());
@@ -702,6 +705,9 @@ int ComputeServer::Pending(page_id_t page_id, bool xpending, table_id_t table_id
             page_id_pb->set_table_id(table_id);
             unlock_request.set_allocated_page_id(page_id_pb);
             unlock_request.set_node_id(get_node()->getNodeID());
+            if (table_id < 10000 && page_id > 0)
+                *unlock_request.mutable_hold_stats() =
+                    get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->HoldStatsNoLock();
 
             page_table_service_impl_->LRPAnyUnLock_Localcall(&unlock_request , unlock_response);
             get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->UnlockRemoteOK();

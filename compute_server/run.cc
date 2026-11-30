@@ -161,6 +161,9 @@ int main(int argc, char* argv[]) {
             g_compute_server->get_node()->page_cost_stats_.DumpCosts(page_costs);
             result_file << "stats_page_cost_collected=1\npage_cost_scope=model_history_including_prewarm\n";
             if (SYSTEM_MODE == 1 || SYSTEM_MODE == 4) {
+                std::ofstream global_holds("gplm_page_hold.tsv");
+                g_compute_server->DumpGlobalPageHolds(global_holds);
+                result_file << "stats_gplm_page_hold_collected=1\n";
                 // Workers have crossed the finish barrier; unfinished holds stay open.
                 std::ofstream page_holds("page_hold.tsv");
                 page_holds << "table_id\tpage_id\tcompleted_holds\tcompleted_accesses\tcompleted_reused_holds"

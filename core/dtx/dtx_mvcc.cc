@@ -82,6 +82,7 @@ bool DTX::ExecuteLazy(bool fail_abort) {
         } else {
             const auto hdr = compute_server->get_file_hdr_cached(table);
             auto* data = compute_server->FetchSPage(table, rid.page_no_, -1, benchmark_stats::Execute);
+            NotePageHold(table, rid.page_no_);
             row = mvcc::CopyRow(data, *hdr, MvccIdentity(table, rid, key));
             // 当前值和版本信息已经复制出来，先放主页面锁，再去查可能需要取页的 undo 链。
             ReleaseSPage(table, rid.page_no_);
@@ -129,8 +130,11 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
     for (;;) {
         // 页 X 权限保护锁字段的检查和修改；留下的行写锁负责阻止其他事务覆盖这一行。
         Page* page = compute_server->FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute);
+        NotePageHold(table, rid.page_no_);
         const bool resolved = compute_server->ResolveFinishedWriter(table, rid, tx_id, start_ts,
                                                                     home, page);
+        // Resolving an old writer may have released and reacquired the page.
+        NotePageHold(table, rid.page_no_);
         CHECK(resolved);
         auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
         if (disk->lock == UNLOCKED ||
@@ -407,6 +411,7 @@ Rid DTX::ReserveSqlSlot(table_id_t table, itemkey_t& key, bool indexed, const Rm
         if (page_id == INVALID_PAGE_ID) page_id = server->rpc_create_page(table);
         CHECK(page_id > 0);
         Page* page = server->FetchXPage(table, page_id);
+        NotePageHold(table, page_id);
         char* bitmap = page->get_data() + sizeof(RmPageHdr);
         int slot = Bitmap::first_bit(false, bitmap, file.num_records_per_page_);
         if (slot == file.num_records_per_page_) {

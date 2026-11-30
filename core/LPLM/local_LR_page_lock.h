@@ -2,6 +2,7 @@
 #include "common.h"
 #include "config.h"
 #include "compute_node/page_cost_stats.h"
+#include "remote_page_table/remote_page_table.pb.h"
 
 #include <mutex>
 #include <map>
@@ -32,8 +33,13 @@ public:
 private:
     page_cost::PageCostStats* cost_stats_;
     int stats_table_id_;
+    // Retain the completed sample until the existing unlock request has copied it.
+    page_table_service::PageHoldStats hold_stats_;
+    uint64_t hold_epoch_ = 0; // Supplied by GPLM, not a node-local sequence.
+    bool hold_active_ = false;
     void EndHoldNoLock() {
         if (cost_stats_) cost_stats_->EndHold(stats_table_id_, page_id);
+        hold_active_ = false;
     }
 
     page_id_t page_id;          // 数据页id
@@ -57,6 +63,35 @@ private:
     bthread::ConditionVariable cv; // 条件变量，用于等待远程锁的成功通知
 
 public:
+    // Called before Fetch returns, while its local page latch is still held.
+    // Direct S->X upgrades preserve both the first acquisition cost and txn dedup.
+    void RecordHoldAccess(bool write, uint64_t acquire_ns, bool count_access) {
+        std::lock_guard<bthread::Mutex> guard(mutex);
+        if (!hold_active_) {
+            hold_stats_.Clear();
+            hold_active_ = true;
+        }
+        // Another local S reader may reach this counter just after LockRemoteOK,
+        // before the acquiring reader. Let the acquiring reader fill in its cost.
+        if (acquire_ns && !hold_stats_.acquire_ns()) hold_stats_.set_acquire_ns(acquire_ns);
+        if (count_access) {
+            if (write) hold_stats_.set_write_count(hold_stats_.write_count() + 1);
+            else hold_stats_.set_read_count(hold_stats_.read_count() + 1);
+        }
+    }
+
+    // Count each transaction once per GPLM epoch, including S release/rejoin.
+    void RecordHoldTransaction(uint64_t& last_epoch) {
+        std::lock_guard<bthread::Mutex> guard(mutex);
+        if (hold_active_ && last_epoch != hold_epoch_) {
+            last_epoch = hold_epoch_;
+            hold_stats_.set_txn_count(hold_stats_.txn_count() + 1);
+        }
+    }
+
+    // Caller holds mutex, including during Pending/unlock and eviction handshakes.
+    const page_table_service::PageHoldStats& HoldStatsNoLock() const { return hold_stats_; }
+
     struct CostSnapshot { bool usable; bool upgrade; };
     // Advisory only: never grants a permission or changes buffer/page state.
     CostSnapshot SnapshotForCost(bool write) {
@@ -230,9 +265,10 @@ public:
         cv.notify_one(); // 通知等待的线程远程页面推送成功
     }
 
-    void RemoteNotifyLockSuccess(bool xlock, bool is_newest){
+    void RemoteNotifyLockSuccess(bool xlock, bool is_newest, uint64_t epoch){
         mutex.lock();
         assert(is_granting == true);
+        hold_epoch_ = epoch;
         if(xlock) assert(lock == EXCLUSIVE_LOCKED);
         else assert(lock > 0); 
         success_return = true;
@@ -323,9 +359,12 @@ public:
     }
 
     // 调用LockExclusive()或者LockShared()之后, 如果返回true, 则需要调用这个函数将granting状态转换为shared或者exclusive
-    void LockRemoteOK(node_id_t node_id){
+    void LockRemoteOK(node_id_t node_id, uint64_t epoch = 0){
         mutex.lock();
         assert(is_granting == true);
+        // Immediate grant supplies the response epoch; queued grant already
+        // received it in RemoteNotifyLockSuccess.
+        if (epoch) hold_epoch_ = epoch;
         // 可以通过lock的值来判断远程的锁模式，因为LockMode::GRANTING和LockMode::UPGRADING的时候其他线程不能加锁
         if(lock == EXCLUSIVE_LOCKED){
             remote_mode = LockMode::EXCLUSIVE;
