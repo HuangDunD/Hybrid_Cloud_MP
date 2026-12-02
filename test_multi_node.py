@@ -34,6 +34,10 @@ run_seconds = 20               # time 模式下正式测量秒数（不含预热
 prewarm_seconds = 10           # 事务预热秒数；0 关闭预热
 # TPS 固定每 2 秒输出一次。
 
+# 每个计算节点的缓冲池。None 沿用 compute_node_config.json；也可在这里按页覆盖。
+buffer_pool_size_pages = None       # 默认 500_000 页（约 1.91 GiB），数据、索引和 FSM 共享
+undo_buffer_pool_size_pages = None  # 默认 1_310_720 页（5 GiB）
+
 # 按 bench_names 的顺序跑负载，每组参数按 modes 顺序跑完。
 modes = ['mix', '2pc-cornus', 'lazy']
 bench_names = ['ycsb', 'smallbank', 'tatp', 'tpcc']
@@ -111,6 +115,13 @@ def load_compute_config():
     """Use the same cluster addresses for SSH, the case plan and deployed nodes."""
     config_path = Path(workspace, 'config', 'compute_node_config.json')
     config_data = json.loads(config_path.read_text())
+    for pages in (buffer_pool_size_pages, undo_buffer_pool_size_pages):
+        if pages is not None and (type(pages) is not int or not 1 <= pages <= 2**31 - 1):
+            raise ValueError('Buffer pool sizes must be positive 32-bit page counts')
+    if buffer_pool_size_pages is not None:
+        config_data['buffer_pool_size'] = f'{buffer_pool_size_pages * 4}kB'  # 4 KiB per page
+    if undo_buffer_pool_size_pages is not None:
+        config_data['undo_buffer_pool_size_pages'] = undo_buffer_pool_size_pages
     config_data['use_rdma'] = use_rdma
     config_data['remote_compute_nodes']['remote_compute_node_ips'] = list(compute_server_hostnames)
     config_data['remote_server_nodes']['remote_server_node_ips'] = [remote_server_host]

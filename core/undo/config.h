@@ -3,6 +3,7 @@
 #include <butil/logging.h>
 #include "util/json_config.h"
 namespace undo {
+constexpr size_t kDefaultBufferSizePages = 1'310'720;  // 5 GiB at 4 KiB per page.
 constexpr size_t kDefaultLockTableInitialCapacity = 10000;
 
 // Number of mapped page-ID slots, independent of the undo buffer frame budget.
@@ -27,7 +28,7 @@ inline uint64_t Capacity(const JsonConfig& config) {
 
 inline size_t BufferSize(const JsonConfig& config) {
     auto setting = config.get("undo_buffer_pool_size_pages");
-    if (!setting.exists()) return 10000;
+    if (!setting.exists()) return kDefaultBufferSizePages;
     CHECK(setting.is_int64() && setting.get_int64() > 0 &&
           setting.get_int64() <= std::numeric_limits<int32_t>::max());
     return size_t(setting.get_int64());

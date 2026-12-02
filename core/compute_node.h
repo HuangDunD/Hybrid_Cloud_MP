@@ -487,7 +487,7 @@ private:
     ERLocalPageLockTable* eager_local_page_lock_table = nullptr;
     LRLocalPageLockTable* lazy_local_page_lock_table = nullptr;
 
-    size_t undo_buffer_size_ = 10000;
+    size_t undo_buffer_size_ = undo::kDefaultBufferSizePages;
     size_t undo_lock_table_initial_capacity_ = undo::kDefaultLockTableInitialCapacity;
     uint64_t undo_capacity_pages_ = 0;
     BufferPool* undo_buffer_pool_ = nullptr;
@@ -542,10 +542,12 @@ private:
         if (!setting.exists()) {
             // Older configurations specify the three page classes separately.
             // Their combined frame budget becomes one shared cache per node.
+            const auto table = config.get("table_buffer_pool_size_per_table");
+            const auto index = config.get("index_buffer_pool_size_per_table");
+            const auto fsm = config.get("fsm_buffer_pool_size_per_table");
+            if (!table.exists() && !index.exists() && !fsm.exists()) return 500'000;
             uint64_t total = 0;
-            for (const char* name : {"table_buffer_pool_size_per_table", "index_buffer_pool_size_per_table",
-                                     "fsm_buffer_pool_size_per_table"}) {
-                const auto frames = config.get(name);
+            for (const auto& frames : {table, index, fsm}) {
                 CHECK(frames.is_int64() && frames.get_int64() > 0);
                 total += uint64_t(frames.get_int64());
                 CHECK_LE(total, uint64_t(std::numeric_limits<frame_id_t>::max()));

@@ -160,7 +160,7 @@ HYBRID_BENCHMARK_WORKSPACE="$PWD" python3 tests/integration/run_native_oltp.py -
 
 ### 常见配置修改
 - **修改缓冲池大小**：
-  编辑 `config/compute_node_config.json`，设置 `"buffer_pool_size": "128MB"` 或 `"1GB"`。这是每个计算节点统一的页面缓存容量，由所有表的数据、索引及 FSM 页面共享；单位按 1024 换算，支持小数。
+  每个计算节点的普通缓冲池默认 500,000 页（约 1.91 GiB），由数据、索引及 FSM 共享。独立 undo 缓冲池默认 1,310,720 页（5 GiB）。在 `config/compute_node_config.json` 中，`buffer_pool_size` 按容量填写，`undo_buffer_pool_size_pages` 按页填写。多节点压测也可在 `test_multi_node.py` 顶部按页数覆盖这两项。
 - **修改分区大小**：
   编辑 `config/compute_node_config.json`，修改 `"partition_size_per_table"` (默认为 100)。
 

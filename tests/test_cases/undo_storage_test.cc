@@ -134,7 +134,7 @@ void CheckFormats() {
           sizeof(tpcc_item_val_t), sizeof(tpcc_stock_val_t), sizeof(smallbank_savings_val_t),
           sizeof(smallbank_checking_val_t), sizeof(ycsb_user_table_val)})
         CHECK(size <= undo::kMaxValueBytes);
-    CHECK(undo::BufferSize(JsonConfig::load("{}", "test")) == 10000);
+    CHECK(undo::BufferSize(JsonConfig::load("{}", "test")) * uint64_t(PAGE_SIZE) == 5ULL * 1024 * 1024 * 1024);
     CHECK(undo::BufferSize(JsonConfig::load("{\"undo_buffer_pool_size_pages\":1}", "test")) == 1);
     undo::Record full{1, {}, Old(undo::kMaxValueBytes)};
     auto page = undo::Initialize(key, txn, 1);
