@@ -126,8 +126,3 @@ enum class OperationType {READ, WRITE};
 
 #define ATOM_FETCH_ADD(dest, value) __sync_fetch_and_add(&(dest), value)
 
-
-enum lock_mode_type {NO_WAIT = 0, WAIT_DETECT = 1 };
-extern int LOCK_MODE;
-extern int DEADLOCK_CHECK_INTERVAL_MS;
-extern int LOCK_WAIT_TIMEOUT_MS;

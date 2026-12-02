@@ -1,5 +1,8 @@
 # 固定写归属节点数量：Lazy 与 2PC/Cornus
 
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
+
+
 > 版本提示：下方原结论属于旧日志实现。2026-11-18 分段预初始化 WAL 后，低并发多写者的胜负发生变化，见本文末尾复测；不要把旧边界直接用于当前模型。
 
 已完成 5 次功能短验、18 次主矩阵和 8 次反向顺序复测，共 31 次服务器运行，均正常结束、无统计对账警告。受控 owner-side 提交样本全部落在指定的 1/2/3 写者组，Lazy 则全部为实际单写者。节点有效配置均为 4 读、6 写、θ=0.6；默认 `write_owner_count=0` 的原负载也已短验。
@@ -163,7 +166,7 @@ Lazy 执行时安装更新，补版本和清锁也复用更新日志，因此其
 ## 原始证据与版本
 
 - 测试代码：`222f178`，本轮只增加 YCSB 负载选项及配置读取，没有改提交、日志或并发控制协议。
-- 开发机结果根目录：`/data/workspace/Hybrid_Cloud_MP/result/`。
+- 开发机结果根目录：`result/`。
 - 主矩阵：`write_owners_main_t{2,10}_n{1,2,3}_20261116`；反向复测：`write_owners_repeat_t{2,10}_n{2,3}_20261116`；短验为 `write_owners_smoke_*_20261116`。
 - 汇总：`write_owners_analysis_with_io_20261116.json`，另有 `write_owners_iostat_20261116.log`、RDMA 连接采样、完整运行日志及临时运行/分析脚本。
 - 本地完整归档：仓库忽略目录 `result/write_owners_validation_20261116/`。31 个完整报告均已保存，节点配置、版本、计数与原始计时可复核。
@@ -208,4 +211,4 @@ TPS 为两轮均值；执行/提交为累计时间除以累计完成尝试，包
 
 全部 32 次主实验和 5 次补充均完成，节点无断言、统计无 WARNING，回放追上持久日志；检查涵盖实际运行和统计一致性，不等于完整业务或故障恢复验证。开发配置恢复原始字节，生产 storage_pool 恢复当前 50% 实现，四台机器无残留计算/存储/remote 服务。部署目录保留 runner 生成的运行配置差异，源码 HEAD 均为 `9cc47e5`。
 
-数据在服务器 `/data/workspace/Hybrid_Cloud_MP/result/wal_rebaseline_20261118/`，已同步到本地同名 `result/` 目录。`writers_*` 为两轮主实验，`followup/` 为新旧存储对照和设备补采；`validation.json`、`deployment_status.json`、`environment.json`、有效配置及二进制哈希记录验证和环境。实验脚本随结果归档，没有新加生产脚本/仓库测试。ID 复用结论见 [ID 复用实验的新版复测](ID_REUSE_EXPERIMENT_20261117.md#2026-11-18分段预初始化-wal-后重新测量)。
+数据在服务器 `result/wal_rebaseline_20261118/`，已同步到本地同名 `result/` 目录。`writers_*` 为两轮主实验，`followup/` 为新旧存储对照和设备补采；`validation.json`、`deployment_status.json`、`environment.json`、有效配置及二进制哈希记录验证和环境。实验脚本随结果归档，没有新加生产脚本/仓库测试。ID 复用结论见 [ID 复用实验的新版复测](ID_REUSE_EXPERIMENT_20261117.md#2026-11-18分段预初始化-wal-后重新测量)。

@@ -55,7 +55,7 @@ cfg.update(mvcc_epoch=hashlib.sha256(str(OUT).encode()).hexdigest()[:16],
            buffer_pool_size=('16kB' if a.mode == 2 else '128kB'), use_rdma=False, push_page_with_scheduler=0,
            partition_size_per_table=8, log_flush_interval_ms=3, log_flush_batch_trigger=16)
 cfg['local_compute_node'].update(machine_id=0, thread_num_per_machine=2, coroutine_num=1,
-    txn_system=a.mode, generate_log=1, lock_mode=1, parallel_page_fetch=1, benchmark_run_mode='count', batch_size=16,
+    txn_system=a.mode, generate_log=1, parallel_page_fetch=1, benchmark_run_mode='count', batch_size=16,
     two_pc_variant=a.variant, cornus_prepare_commit=0)
 cfg.setdefault('hybrid_cost_model', {})['enabled'] = 0
 cfg['remote_compute_nodes'] = dict(remote_compute_node_ips=['127.0.0.1'] * a.nodes,
@@ -232,6 +232,77 @@ try:
     check(key0 != key1, 'the transfer uses two distinct rows')
     check(int(n1.cmd(f'OWNER {T} {key0}').split()[1]) == 0, 'first key is owned by node 0')
     check(int(n1.cmd(f'OWNER {T} {key1}').split()[1]) == 1, 'second key is owned by node 1')
+
+    # An explicit empty abort still has a durable, recoverable outcome.
+    tx = begin(n0)
+    n0.cmd('PAUSE_FLUSH')
+    n0.cmd('FLUSH')
+    before = stats(n0)
+    rid = int(n0.cmd(f"ABORT_ASYNC {tx['handle']}").split()[1])
+    deadline = time.monotonic() + 10
+    while stats(n0)['current_lsn'] == before['current_lsn']:
+        assert time.monotonic() < deadline, 'ABORT was never queued'
+        time.sleep(0.01)
+    check(n0.cmd(f"LOCAL_STATUS 0 {tx['local']}") == 'FOUND ACTIVE 0' and
+          n0.cmd(f'TRY_RESULT {rid}') == 'PENDING', 'abort stays private until its LSN is durable')
+    n0.cmd('RESUME_FLUSH')
+    check(n0.cmd(f'RESULT {rid}') == 'OK 0' and stats(n0)['abort_wal_waits'] == before['abort_wal_waits'] + 1,
+          'one WAL wait for explicit abort')
+    check(n1.cmd(f"QUERY_STATUS 0 {tx['local']}") == 'FOUND ABORTED 0', 'empty abort is published')
+
+    initial = [read_row(n0, T, key0), read_row(n1, T, key1)]
+    tx = begin(n0)
+    check(write(n0, tx, T, key0, initial[0] + 1) == 'OK' and
+          write(n0, tx, T, key1, initial[1] - 1) == 'OK', 'local and remote grants before abort')
+    n1.cmd('HOLD_INSTALL release')
+    before = stats(n0)
+    abort(n0, tx)
+    n1.cmd('WAIT_INSTALL_GATE')
+    check(n1.cmd(f"QUERY_STATUS 0 {tx['local']}") == 'FOUND ABORTED 0' and
+          stats(n0)['abort_wal_waits'] == before['abort_wal_waits'] + 1,
+          'remote observer and caller know the durable abort with Release still outstanding')
+    n1.cmd('RELEASE_INSTALL_GATE')
+    n0.cmd('DRAIN_RELEASES')
+    if a.mode == 4:
+        tx = begin(n0)
+        check(write(n0, tx, T, key0, initial[0] + 1) == 'OK' and
+              write(n0, tx, T, key1, initial[1] - 1) == 'OK', 'mixed abort owns both rows')
+        n0.cmd('HOLD_INSTALL release')
+        rid = int(n0.cmd(f"ABORT_ASYNC {tx['handle']}").split()[1])
+        n0.cmd('WAIT_INSTALL_GATE')
+        successor = begin(n1, 'lazy')
+        check(write(n1, successor, T, key0, initial[0] + 2) == 'OK',
+              'successor takes the restored row while the old home Release is paused')
+        n0.cmd('RELEASE_INSTALL_GATE')
+        check(n0.cmd(f'RESULT {rid}') == 'OK 0', 'old Release completes with a newer owner')
+        blocker = begin(n0, 'lazy')
+        check(write(n0, blocker, T, key0, initial[0] + 3) in ('CONFLICT', 'ABORTING'),
+              'delayed Release preserved the successor lock')
+        abort(n0, blocker)
+        abort(n1, successor)
+        n0.cmd('DRAIN_RELEASES')
+    if a.crash_recovery:
+        empty = begin(n0)
+        abort(n0, empty)
+        tx = begin(n0)
+        check(write(n0, tx, T, key0, initial[0] + 1) == 'OK' and
+              write(n0, tx, T, key1, initial[1] - 1) == 'OK', 'write both rows before crash')
+        n1.cmd('FLUSH')  # Persist the remote lock, so recovery must actually clear it.
+        n0.cmd('HOLD_INSTALL abort_durable')
+        n0.cmd(f"ABORT_ASYNC {tx['handle']}")
+        n0.cmd('WAIT_INSTALL_GATE')
+        nodes = crash_and_restart(nodes)
+        n0, n1 = nodes[:2]
+        for aborted in [empty, tx]:
+            check(n0.cmd(f"LOCAL_STATUS 0 {aborted['local']}") == 'FOUND ABORTED 0',
+                  'WAL recovers the explicit abort even without a cleanup callback')
+        check([read_row(n0, T, key0), read_row(n1, T, key1)] == initial,
+              'both pre-images survive crash before Release dispatch')
+        probe = begin(n0)
+        check(write(n0, probe, T, key0, initial[0]) == 'OK' and
+              write(n0, probe, T, key1, initial[1]) == 'OK', 'both recovered locks are reusable')
+        abort(n0, probe)
+        n0.cmd('DRAIN_RELEASES')
 
     if a.mode == 2:
         index = OUT / 'run/storage_server/ycsb_user_table_index.txt'
@@ -451,18 +522,11 @@ try:
             check(write(n0, remote, T, y, vy + 2) in ('ABORTING', 'CONFLICT'),
                   'B keeps the explicit y lock until its Release')
             abort(n0, remote)
-            waiter = begin(n0, 'lazy')
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                waiting = pool.submit(n0.cmd, f"WRITE_FIBER {waiter['handle']} {T} {y} {vy + 2}")
-                try:
-                    deadline = time.monotonic() + 10
-                    while n1.cmd(f'QUEUE_DEPTH {T} {y}') != '1':
-                        assert not waiting.done() and time.monotonic() < deadline, 'lazy writer did not queue at B'
-                    check(not waiting.done(), 'a lazy writer waits at B for the explicit lock despite committed TIT')
-                finally:
-                    n1.cmd('RELEASE_INSTALL_GATE')
-                check(waiting.result(timeout=15) == 'OK', 'remote Release hands the row to the waiting lazy writer')
-            abort(n0, waiter)
+            # 等待语义删除后，被 FORCE 到 lazy 的写者也只能立即失败，而不是在 B 排队。
+            blocked = begin(n0, 'lazy')
+            check(write(n0, blocked, T, y, vy + 2) == 'ABORTING',
+                  'lazy writer fails fast while B holds the explicit y lock')
+            abort(n0, blocked)
         finally:
             n1.cmd('RELEASE_INSTALL_GATE')
         n0.cmd('DRAIN_RELEASES')
@@ -545,8 +609,8 @@ try:
         while n0.cmd(f'TRY_RESULT {result_id}') == 'PENDING':
             assert time.monotonic() < deadline, 'client waited for the remote Release'
         check(n0.cmd(f'RESULT {result_id}') == 'OK 0', 'lock-only client gets success while Release is held')
-        # Send through the remote RPC path in MIX so a conflict is returned
-        # synchronously even with WAIT_DETECT enabled for lazy writers.
+        # Send through the remote RPC path in MIX so the conflict is returned
+        # synchronously while the participant still holds the row lock.
         contender_node = n0 if a.mode == 4 else n1
         contender = begin(contender_node, branch)
         attempt = write(contender_node, contender, T, key1, value + 3)
@@ -709,10 +773,10 @@ try:
     rid = commit_async(n0, tx)
     check(probe['snapshot'] == before_wal, 'older snapshot predates this commit')
     check(read(n1, probe, T, key0) == va, 'unpublished WAL-held commit is invisible')
-    abort(n1, probe)
     check(n0.cmd(f'TRY_RESULT {rid}') == 'PENDING', 'commit is not complete while a prepare flush is paused')
     n1.cmd('FLUSH')
     n1.cmd('RESUME_FLUSH')
+    abort(n1, probe)
     reply = n0.cmd(f'RESULT {rid}')
     check(reply.startswith('OK '), 'commit completes after the participant WAL is durable')
     cts5 = int(reply.split()[1]); check(cts5 == before_wal + 1, 'WAL-held commit gets the next position')
@@ -838,20 +902,17 @@ try:
         n1.cmd('HOLD_INSTALL commit')
         result_id = commit_async(n0, holder_tx)
         n1.cmd('WAIT_INSTALL_GATE')
-        waiter = begin(n0, 'lazy')
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(n0.cmd, f"WRITE_FIBER {waiter['handle']} {T} {key1} {vb - 3}")
-            try:
-                deadline = time.monotonic() + 10
-                while n1.cmd(f'QUEUE_DEPTH {T} {key1}') != '1':
-                    assert time.monotonic() < deadline and not pending.done(), 'writer never queued on participant 1'
-                    time.sleep(0.01)
-            finally:
-                n1.cmd('RELEASE_INSTALL_GATE')
-            check(pending.result(timeout=15) == 'OK', 'queued remote writer woke and acquired the released row')
-        check(n0.cmd(f'RESULT {result_id}').startswith('OK '), 'queued holder committed')
-        check(commit(n0, waiter) > 0 and read_row(n1, T, key1) == vb - 3, 'woken writer committed its own update')
-        check(n1.cmd(f'QUEUE_DEPTH {T} {key1}') == '0', 'remote participant drained its wait queue')
+        # 参与者仍持有行锁时，lazy 写者立即失败；Release 之后新事务才能拿到这一行。
+        blocked = begin(n0, 'lazy')
+        check(write(n0, blocked, T, key1, vb - 3) == 'ABORTING',
+              'lazy writer fails fast while participant 1 holds the row lock')
+        abort(n0, blocked)
+        n1.cmd('RELEASE_INSTALL_GATE')
+        check(n0.cmd(f'RESULT {result_id}').startswith('OK '), 'holder committed')
+        successor = begin(n0, 'lazy')
+        check(write(n0, successor, T, key1, vb - 3) == 'OK', 'writer acquires the released row')
+        check(commit(n0, successor) > 0 and read_row(n1, T, key1) == vb - 3,
+              'successor committed its own update')
 
     # Reserve the remote single writer's CTS before its Commit RPC goes out.
     old_reader = begin(n1, branch)
@@ -976,8 +1037,11 @@ try:
     check(write(n0, inflight, T, key0, long_val + 40) == 'OK', 'capacity in-flight write')
     after_inflight0 = stats(n0); after_inflight1 = stats(n1)
     pages_after_inflight = after_inflight0['undo_pages'] + after_inflight1['undo_pages']
+    # WAIT_DETECT 删除后，冲突不再等待：容量探针必须写一行没有行锁的本地 key，
+    # 否则会先撞上 inflight 的锁并返回 ABORTING，走不到 undo 容量拒绝。
+    capacity_key = int(n1.cmd(f'KEY_ON_NODE {T} 0 1').split()[1])
     fresh = begin(n0, branch)
-    rejected = write(n0, fresh, T, key0, long_val + 41)
+    rejected = write(n0, fresh, T, capacity_key, long_val + 41)
     check(rejected in ('FULL', 'CONFLICT', 'ABORTING'), f'new write rejected at capacity (got {rejected})')
     abort(n0, fresh)
     after_reject = stats(n0)
@@ -1005,7 +1069,7 @@ try:
         after_inflight0 = stats(n0); after_inflight1 = stats(n1)
         pages_after_inflight = after_inflight0['undo_pages'] + after_inflight1['undo_pages']
         fresh = begin(n0, 'lazy')
-        rejected = write(n0, fresh, T, key0, long_val + 51)
+        rejected = write(n0, fresh, T, capacity_key, long_val + 51)
         check(rejected in ('FULL', 'CONFLICT', 'ABORTING'), f'Lazy new write rejected at capacity (got {rejected})')
         abort(n0, fresh)
         after0 = stats(n0); after1 = stats(n1)

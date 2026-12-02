@@ -19,10 +19,6 @@ double WR_TXN_RATE = 0.8;
 double LOCAL_TRASACTION_RATE = 0.8;
 uint64_t ATTEMPTED_NUM = 1000;
 double CrossNodeAccessRatio = 0.1;
-int LOCK_MODE = WAIT_DETECT;
-// 死锁检测触发间隔
-int DEADLOCK_CHECK_INTERVAL_MS = 100;
-int LOCK_WAIT_TIMEOUT_MS = 1000;
 int delay_time = 0;
 double LongTxnRate = 0.10;
 double HYBRID_SKEW_THRESHOLD = 0.5;

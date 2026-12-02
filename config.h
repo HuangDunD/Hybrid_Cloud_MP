@@ -128,11 +128,5 @@ enum class OperationType {READ, WRITE};
 
 #define ATOM_FETCH_ADD(dest, value) __sync_fetch_and_add(&(dest), value)
 
-// NO_WAIT ：写碰到别的事务持有锁的元组，直接回滚
-// WAIT_DETECT：锁等待
-enum lock_mode_type {NO_WAIT = 0, WAIT_DETECT = 1 };
-extern int LOCK_MODE;
-// 死锁检测触发时间
-extern int DEADLOCK_CHECK_INTERVAL_MS;
-// 这个是 DEBUG 的，WookongDB 目前跑的都是 TP 负载，几乎不可能超过 1s 还拿不到行锁
-extern int LOCK_WAIT_TIMEOUT_MS;
+// Freeze the serviceable local queue prefix when GPLM recalls a page.
+inline bool lazy_fifo_recall = true;

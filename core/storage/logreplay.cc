@@ -852,6 +852,10 @@ void LogReplay::BeginBenchmarkBoot(const storage_service::OpendbRequest& req, un
 }
 
 LogReplay::~LogReplay() {
+    StopBackgroundReplay();
+}
+
+void LogReplay::StopBackgroundReplay() {
     replay_stop_.store(true);
     cv_.notify_all();
     if (replay_thread_.joinable()) replay_thread_.join();

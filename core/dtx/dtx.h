@@ -191,7 +191,7 @@ class DTX {
   using FetchTasks = std::vector<std::pair<size_t, Rid>>;
   void Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel);
   bool InstallMvcc(DataSetItem&, itemkey_t key, const Rid& rid);
-  bool InstallLockedMvcc(DataSetItem&, const Rid&, const undo::RowImage& before, Page&, DataItem& disk);
+  bool InstallLockedMvcc(DataSetItem&, const Rid&, undo::RowImage& before, Page&, DataItem& disk);
   bool CommitLazy();
   void AbortLazy();
   std::optional<undo::RowImage> PrivateMvcc(table_id_t table,itemkey_t key) const;
@@ -199,6 +199,9 @@ class DTX {
   bool AdmitLazyUndo();
   bool mvcc_undo_requested_ = false;
   uint64_t mvcc_writes_ = 0;
+  // First physical before-image per changed Lazy row. Move the already-read
+  // image here at install; persisted undo remains authoritative on cache miss.
+  std::vector<undo::RowImage> lazy_before_;
   undo::Ref mvcc_tail_;
 
   // P5: 2PC / mix-distributed execution and commit.
@@ -212,6 +215,7 @@ class DTX {
   node_id_t MixExecutor(table_id_t table, itemkey_t key, const Rid& rid, bool write);
   bool FlushLazyWrites();
   void RollbackLazyWrites();
+  void PersistMvccAbort(const mvcc::Context& context);
   bool CheckMvccWriteCandidate(DataSetItem&, const Rid&, itemkey_t key, bool check_status);
   std::vector<MvccWrite> MvccWriteSet(bool changed_only);
   bool MvccWriteChanged(size_t index) const;
@@ -230,7 +234,7 @@ class DTX {
   void Abort2PCMvcc();
   std::set<node_id_t> mvcc_exports_;
   std::set<node_id_t> mvcc_changed_writers_;
-  bool mvcc_prepare_started_ = false;
+  bool mvcc_commit_started_ = false;
  public:
   bool mvcc_write_conflict = false;
   bool mvcc_undo_full = false;
@@ -392,28 +396,6 @@ class DTX {
   void ReleaseSPage(table_id_t table_id, page_id_t page_id , int type = -1);
   void ReleaseXPage(table_id_t table_id, page_id_t page_id , int type = -1); 
 
-  // Reserve before fetching page X. No successor may run until DeliverHandoff.
-  PendingHandoff PrepareTupleUnlock(table_id_t table_id, const Rid& rid) {
-    PendingHandoff ph;
-    compute_server->lock_wait_mgr()->PrepareHandoff(
-        TupleWaitKey{table_id, rid.page_no_, rid.slot_no_}, start_ts,
-        (node_id_t)compute_server->get_node()->getNodeID(),
-        compute_server->get_compute_channel(), nullptr, nullptr, &ph);
-    return ph;
-  }
-
-  ALWAYS_INLINE
-  bool UnlockTupleWithHandoff(table_id_t table_id, const Rid& rid, DataItem* item,
-                              tx_id_t holder_ts, PendingHandoff* ph) {
-    return compute_server->UnlockTupleWithHandoff2PC(table_id, rid, item, holder_ts, ph);
-  }
-
-  inline void DeliverHandoff(const PendingHandoff& ph) {
-    compute_server->lock_wait_mgr()->DeliverHandoff(
-        ph, (node_id_t)compute_server->get_node()->getNodeID(),
-        compute_server->get_compute_channel());
-  }
-
   DataItemPtr GetDataItemFromPageRO(table_id_t table_id, char* data, Rid rid , RmFileHdr *file_hdr , itemkey_t item_key);
   DataItemPtr GetDataItemFromPageRW(table_id_t table_id, char* data, Rid rid, DataItem*& orginal_item , RmFileHdr *file_hdr , itemkey_t item_key);
    
@@ -530,6 +512,7 @@ void DTX::TxBegin(tx_id_t txid) {
     clock_gettime(CLOCK_REALTIME, &start_time);
     
     Clean();  // Clean the last transaction states
+    lazy_before_.clear();
     locked_locks_.clear();   // 【修复】清空上个事务的加锁台账
     tx_id = txid;
     struct timespec start_time1, end_time1;
@@ -547,7 +530,7 @@ void DTX::TxBegin(tx_id_t txid) {
               (start_ts & 0xFF) == context.id.home);
     } else start_ts = GetTimestampRemote();
     // 把当前事务时间戳，登记到活跃事务列表里
-    compute_server->lock_wait_mgr()->OnTxnBegin(start_ts);
+    compute_server->txn_status()->OnTxnBegin(start_ts);
     clock_gettime(CLOCK_REALTIME, &end_time1);
     tx_get_timestamp_time1 += (end_time1.tv_sec - start_time1.tv_sec) + (double)(end_time1.tv_nsec - start_time1.tv_nsec) / 1000000000;
 
@@ -599,7 +582,7 @@ void DTX::Clean() {
   CHECK(!mvcc_snapshot_) << "active MVCC transaction must commit/abort before Clean";
   CHECK(mvcc_exports_.empty()) << "participant contexts must drain before Clean";
   mvcc_undo_requested_ = false;
-  mvcc_writes_=0;mvcc_tail_={};mvcc_write_conflict=false;mvcc_undo_full=false;mvcc_prepare_started_=false;
+  mvcc_writes_=0;mvcc_tail_={};mvcc_write_conflict=false;mvcc_undo_full=false;mvcc_commit_started_=false;
   mvcc_changed_writers_.clear();
   page_hold_visits_.clear();
   mix_access_.clear();

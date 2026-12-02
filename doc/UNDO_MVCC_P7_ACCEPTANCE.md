@@ -1,16 +1,19 @@
 # Undo / MVCC P7 整体验收报告
 
-更新：2026-11-19（Asia/Shanghai）。验证环境：AliYun1，同机 loopback；源码基线 `09fed8e0f4f9eb1820e7a856d95f2e4de466ea71`。本报告记录 P7 当前范围的实际实现与运行结果，不把未运行项写成通过。P6 的 GC、历史链截断、事务状态回收、undo 页/槽复用按 2026-11-19 范围调整延期；本轮采用追加保留，不把空间回收列为通过条件。
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
+
+
+更新：2026-11-19（Asia/Shanghai）。验证环境：验证主机，同机 loopback；源码基线 `09fed8e0f4f9eb1820e7a856d95f2e4de466ea71`。本报告记录 P7 当前范围的实际实现与运行结果，不把未运行项写成通过。P6 的 GC、历史链截断、事务状态回收、undo 页/槽复用按 2026-11-19 范围调整延期；本轮采用追加保留，不把空间回收列为通过条件。
 
 ## 1. 现场、同步和构建
 
-- 本地仓库：`/Users/noctis/Documents/项目/Hybrid_Cloud_MP`，分支 `master`，HEAD `09fed8e`；50 个暂存文件、39 个已跟踪未暂存文件、21 个未跟踪文件（有重叠；新增本报告后未跟踪为 22）。未 reset、未提交、未推送，已有改动全部保留。
-- 远端原 Git 工作区：`/data/workspace/Hybrid_Cloud_MP`，HEAD 同为 `09fed8e`。本轮把当前完整工作树同步到该目录，源码同步后 `git status --short --untracked-files=all` 为 88 项，新增本报告后为 89 项；关键修复文件已存在。同步前备份为 `/tmp/hybrid-original-before-p7.tgz`。
-- 独立验证副本：`/data/workspace/mvcc-p7-accept-20261119.9f6e6c`，从空 `build/` 构建，不复用旧二进制。P6 的旧验证目录没有覆盖。
+- 本地仓库：`$PROJECT_ROOT`，分支 `master`，HEAD `09fed8e`；50 个暂存文件、39 个已跟踪未暂存文件、21 个未跟踪文件（有重叠；新增本报告后未跟踪为 22）。未 reset、未提交、未推送，已有改动全部保留。
+- 远端原 Git 工作区：`$PROJECT_ROOT`，HEAD 同为 `09fed8e`。本轮把当前完整工作树同步到该目录，源码同步后 `git status --short --untracked-files=all` 为 88 项，新增本报告后为 89 项；关键修复文件已存在。同步前备份为 `/tmp/hybrid-original-before-p7.tgz`。
+- 独立验证副本：`$BENCH_WORKDIR/mvcc-p7-accept-20261119.9f6e6c`，从空 `build/` 构建，不复用旧二进制。P6 的旧验证目录没有覆盖。
 - 环境：GCC 11.4.0、CMake 3.22.1、protoc 3.12.4、brpc 1.9.0；Debug (`-O0`)。根 CMake 在 configure 阶段生成 protobuf，因此 `storage_service.proto`/`twoPC.proto` 改动后先重新 configure。
 
 ```bash
-cd /data/workspace/mvcc-p7-accept-20261119.9f6e6c
+cd "$BENCH_WORKDIR/mvcc-p7-accept-20261119.9f6e6c"
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug   # exit 0
 cmake --build build -j8                         # exit 0
 ```
@@ -260,4 +263,4 @@ python3 tests/integration/run_mvcc_multinode_workload.py --source . \
 
 本轮 P7 当前范围（Lazy/2PC/mix 的正常运行路径整体验收、正确性修复、单/两节点三类负载、受控容量、页面/undo/redo、性能观察）在该环境实际通过。P5 的退出条件重新复核通过；P6 按范围调整延期，不作为本轮缺口；旧历史和所需事务状态保持可读、不可回收。跨物理机、3+ 节点、HA、完整崩溃恢复、网络重复注入、长期空间增长和与旧系统的等价性能比较仍未验证，不能由本报告外推。
 
-结果目录：`/data/workspace/mvcc-p7-accept-20261119.9f6e6c/validation/`；基线目录：`/data/workspace/mvcc-p7-baseline-20261119.28ac93`；原 Git 工作区：`/data/workspace/Hybrid_Cloud_MP`。未提交、未推送。
+结果目录：`$BENCH_WORKDIR/mvcc-p7-accept-20261119.9f6e6c/validation/`；基线目录：`$BENCH_WORKDIR/mvcc-p7-baseline-20261119.28ac93`；原 Git 工作区：`$PROJECT_ROOT`。未提交、未推送。

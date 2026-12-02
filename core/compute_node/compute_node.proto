@@ -110,82 +110,6 @@ message TransferHotLocateRequest{
 
 message TransferHotLocateResponse{}
 
-// 锁等待
-message RegisterTupleWaitRequest {
-    sint32 table_id = 1;
-    sint32 page_no = 2;
-    sint32 slot_no = 3;
-    uint64 item_key = 4;
-    uint64 holder_ts = 5;    // 持锁事务 start_ts
-    uint64 waiter_ts = 6;    // 等待事务 start_ts
-    sint32 waiter_node = 7;  // 等待事务所在节点
-}
-
-message RegisterTupleWaitResponse {
-    // true：holder 你请求的 holder 已经释放了这个锁，waiter 无需挂起，直接重试
-    bool granted = 1;
-}
-
-// 分布式死锁检测（惰性链式走查）用：询问「某事务当前在等谁」。
-// 由超时的 waiter 沿 holder 链逐跳询问，走回自己即成环。
-// 因为只在检测触发时才发，正常等待路径完全没有中心节点的 RPC。
-message QueryWaiterHolderRequest {
-    uint64 waiter_ts = 1;    // 被询问的事务 start_ts
-}
-
-message QueryWaiterHolderResponse {
-    // false：该事务当前没有在等待（已结束 / 尚未挂起 / 已放弃）-> 链断，无环
-    bool waiting = 1;
-    uint64 holder_ts = 2;    // waiting=true 时有效：它在等谁
-    sint32 txn_home_node = 3;  // waiting=true 时有效：它所等待的持锁事务的 home
-}
-
-// Two-phase tuple handoff. RESERVE pins a live waiter, installs its queue and
-// updates tail dependencies without waking it. After updating owner/data/WAL
-// under page X and releasing the page, PUBLISH permits the successor to run.
-// All compute nodes must be upgraded together; the old one-phase receiver is
-// not compatible with reservation semantics.
-message HandoffQueueRequest {
-    sint32 table_id = 1;
-    sint32 page_no = 2;
-    sint32 slot_no = 3;
-    uint64 item_key = 4;
-    uint64 owner_ts = 5;     // 新 holder（被唤醒者）的 start_ts
-    uint64 version = 6;      // 队列版本号：接收端用它丢弃重复/过期的接力包
-    repeated uint64 tail_ts = 7;    // 剩余等待者（队首已被 pop 走了），FIFO
-    repeated sint32 tail_node = 8;
-    // RESERVE runs without page X; PUBLISH runs after owner/data/WAL update
-    // and page release. Both sides must use this two-phase protocol.
-    enum Phase { RESERVE = 0; PUBLISH = 1; }
-    Phase phase = 9;
-    uint64 source_holder_ts = 10;
-}
-
-// 接手者节点的回执：只有确认「接手者还在等待」才接受。
-// false = 这个人已经不在等待（死锁 victim 已回滚 / 已超时），发送方会把这具尸体
-// 从 FIFO 里丢掉并继续问下一个；元组字节只写给 accepted=true 的那个人。
-message HandoffQueueResponse {
-    bool accepted = 1;
-}
-
-// 过户落地后，接手者节点要把队列里"排在他后面的人"记录的「我在等谁」一起改成新 holder。
-// 不更新的话，死锁检测的链式走查会沿着【过期的 holder】走：环里有任何一个队尾等待者，
-// 走查就会在那个已经走人的旧 holder 处断链，环永远查不出来 -> 双方一直等到看门狗 assert。
-// 按目的节点合并成一条消息（一次过户最多一个节点一条）。
-message UpdateWaiterHolderRequest {
-    repeated uint64 waiter_ts = 1;   // 这些等待者现在等的人换了
-    uint64 new_holder_ts = 2;        // 换成谁
-    sint32 new_txn_home_node = 3;
-    // 过户版本：同一个 key 的 handoff 版本单调递增。接收方只接受严格更新的版本，
-    // 防止异步/重试导致的旧更新把 tail 的 holder 记录回退到已经退出等待的旧 owner。
-    uint64 version = 4;
-    sint32 table_id = 5;
-    sint32 page_no = 6;
-    sint32 slot_no = 7;
-}
-
-message UpdateWaiterHolderResponse {}
-
 // In-memory home-node transaction table. UNKNOWN is not a terminal outcome.
 enum TxnState {
     TXN_UNKNOWN = 0;
@@ -193,28 +117,22 @@ enum TxnState {
     TXN_COMMITTED = 2;
     TXN_ABORTED = 3;
 }
-message QueryTxnStatusRequest { uint64 start_ts = 1; }
+message QueryTxnStatusRequest {
+    uint64 start_ts = 1;
+    PageID page = 2; // When present, request the cached pre-transaction image of this row.
+    sint32 slot = 3;
+    reserved 4;
+}
 message QueryTxnStatusResponse {
     TxnState state = 1;
     uint64 commit_ts = 2;
+    reserved 4;
+    bytes before_image = 5;
     bool participant_commit = 3; // MIX can also lock rows that it never writes
 }
-message FinishedTxnWaiter {
-    uint64 waiter_ts = 1;
-    sint32 table_id = 2;
-    sint32 page_no = 3;
-    sint32 slot_no = 4;
-}
-// Retry notification only; it does not transfer ownership of a tuple lock.
-message NotifyTxnFinishedRequest {
-    uint64 holder_ts = 1;
-    repeated FinishedTxnWaiter waiters = 2;
-}
-message NotifyTxnFinishedResponse {}
 
 service ComputeNodeService {
     rpc QueryTxnStatus(QueryTxnStatusRequest) returns (QueryTxnStatusResponse);
-    rpc NotifyTxnFinished(NotifyTxnFinishedRequest) returns (NotifyTxnFinishedResponse);
     rpc Pending(PendingRequest) returns (PendingResponse);
     rpc GetPage(GetPageRequest) returns (GetPageResponse);
     rpc LockSuccess(LockSuccessRequest) returns(LockSuccessResponse);
@@ -228,13 +146,4 @@ service ComputeNodeService {
     rpc NotifyDropTable(NotifyDropTableRequest) returns (NotifyDropTableResponse);
     rpc quitDropTable(quitDropTableRequest) returns (quitDropTableResponse);
     rpc ClearTable(ClearTableRequest) returns (ClearTableResponse);
-
-    // 元组锁等待（WAIT_DETECT 模式）
-    rpc RegisterTupleWait(RegisterTupleWaitRequest) returns (RegisterTupleWaitResponse);
-    // 分布式死锁检测：询问某事务当前在等谁（惰性链式走查的单跳）
-    rpc QueryWaiterHolder(QueryWaiterHolderRequest) returns (QueryWaiterHolderResponse);
-    // 锁过户：新 holder 所在节点接收等待队列接力包并唤醒新 holder
-    rpc HandoffQueue(HandoffQueueRequest) returns (HandoffQueueResponse);
-    // 过户落地后同步队尾等待者的「我在等谁」（死锁检测的链要跟着锁一起走）
-    rpc UpdateWaiterHolder(UpdateWaiterHolderRequest) returns (UpdateWaiterHolderResponse);
 };

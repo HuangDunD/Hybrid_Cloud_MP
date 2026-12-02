@@ -109,7 +109,8 @@ class StoragePoolImpl : public StorageService{
     void MarkFetchStartIfNeeded();
     double GetStorageRunTimeSec() const;
     std::string GetStatsOutputPath() const;
-    void DumpStorageStatsToFile() const;
+    void DumpStorageStatsToFile(const char* final_replay = nullptr, uint64_t final_replay_ns = 0) const;
+    std::once_flag shutdown_stats_;
     DurablePrepareNotifier prepare_notifier_;
     LogManager* log_manager_;
     DiskManager* disk_manager_;

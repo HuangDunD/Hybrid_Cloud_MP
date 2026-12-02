@@ -208,6 +208,10 @@ inline LogWaitRow tso_commit_rpc;
 inline LogWaitRow tit_local_commit;
 inline LogWaitRow tit_status_rpc;
 inline LogWaitRow tit_pending_wait;
+// Deferred record-lock owner resolution (ResolveFinishedWriter). The reader-side pair
+// above answers "may I see this version"; this pair answers "may I clear this lock".
+inline LogWaitRow tit_lock_local;
+inline LogWaitRow tit_lock_rpc;
 inline LogWaitRow remote_release_completion;
 inline LogWaitRow cornus_notify_ahead, cornus_notify_behind;
 inline LogWaitRow undo_begin;
@@ -229,6 +233,8 @@ inline const NamedTiming mvcc_timings[] = {
     {"tit_local_commit", tit_local_commit},
     {"tit_status_rpc", tit_status_rpc},
     {"tit_pending_wait", tit_pending_wait},
+    {"tit_lock_local", tit_lock_local},
+    {"tit_lock_rpc", tit_lock_rpc},
     {"remote_release_completion", remote_release_completion},
     {"cornus_notify_ahead", cornus_notify_ahead},
     {"cornus_notify_behind", cornus_notify_behind},

@@ -143,6 +143,8 @@ message ReleaseRequest {
     TxnIdentity identity = 8;
     // MIX committed at the home. Release local queues even when the page moved.
     bool deferred_unlock = 9;
+    // The home persisted ABORT. Row cleanup is conditional system WAL.
+    bool aborted = 10;
 };
 
 message ReleaseResponse { bool ok = 1; };

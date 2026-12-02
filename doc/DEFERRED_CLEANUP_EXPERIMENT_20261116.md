@@ -1,5 +1,8 @@
 # Lazy 延迟清锁：服务器验证与成本对照
 
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
+
+
 本轮先验证取消 Lazy 提交强制取页是否生效，再比较 Lazy、普通 2PC、Cornus 和存储通知版 Cornus 的成本。暂不推进 MIX，不改变模拟快照读，不要求 owner-side 提前安装更新。
 
 主要结论：Lazy 提交取页已经消除，提交时间的约 97%–99% 落在提交日志同步等待上；但净吞吐收益取决于执行、锁持有和失败工作的变化。高偏斜 SmallBank 的收益在反向顺序复测中保持约 26%，其余五个条件的首轮差异在 −4.3% 到 +1.9% 之间。高偏斜 YCSB 仍主要受页面权限竞争影响，Cornus 的执行优势远大于新增提交成本。
@@ -8,7 +11,7 @@
 
 - 新版：`042d4d8` 实现最小 home 事务状态表、延迟清锁和等待者重试；`c716eab` 修正服务器编译发现的三个成员函数的命名空间位置。实际测试版本为 `c716eab`。
 - 对照：`cd7c3d4`，已经具有执行时更新回调，但 Lazy 提交仍逐条取页、补版本和清锁。对照不是本轮所有事务模型修改之前的版本。
-- 开发/存储/remote 节点 `172.16.208.1`，计算节点 `.2/.3/.4`；每机 8 vCPU、约 30 GiB 内存。用户设置存储盘为 20,000 IOPS，本轮未从云 API 独立核验限额。
+- 开发、存储和协调服务共用一台主机，另有三台计算节点；每机 8 vCPU、约 30 GiB 内存。用户设置存储盘为 20,000 IOPS，本轮未从云 API 独立核验限额。
 - 四机使用主网卡 eRDMA；27 次业务 socket 采样全部为 `rdma_state=ON`、`handshake_state=ESTABLISHED`。
 - 沿用实际 `-O0 -DDEBUG` 构建，不是优化构建的峰值性能。每个 worker 一个负载 fiber，未增加同线程多事务并发。
 - 日志开启；沿用 3 ms 后台刷新周期、16 条记录唤醒阈值及主动同步请求唤醒机制。数据页读取配置为 `buffered`，每表数据缓存 10,000 页，索引 15,000 页，FSM 4,000 页。
@@ -158,14 +161,14 @@ Prepare 首末差按完成多写 Prepare 的样本归一化。日志等待是跨
 
 ## 原始证据
 
-新版结果位于开发机 `/data/workspace/Hybrid_Cloud_MP/result/`：
+新版结果位于开发机 `result/`：
 
 - `model_smoke_v2_20261116`、`model_wait_20261116`、`model_tpcc_20261116`。
 - `model_new_t2_z0.6_20261116`、`model_new_t10_z0.6_20261116`、`model_new_t10_z0.95_20261116`。
 - `model_repeat_new_20261116`；旧版反向复测为 baseline 仓库下的 `model_repeat_base_20261116`。
 - `model_new_iostat_20261116.log`、`model_base_iostat_20261116.log`，以及 RDMA/RPC JSONL 采样。
 
-旧版结果位于 `/data/workspace/Hybrid_Cloud_MP_baseline/result/model_base_*_20261116`，部署隔离在 `/usr/local/exper/hcmp_baseline/Hybrid_Cloud_MP`；正常新版部署目录仍为 `/usr/local/exper/Hybrid_Cloud_MP`。
+旧版结果位于 `$BASELINE_ROOT/result/model_base_*_20261116`，部署隔离在 `$DEPLOY_PARENT/hcmp_baseline/Hybrid_Cloud_MP`；正常新版部署目录仍为 `$DEPLOY_ROOT`。
 
 本地归档在仓库忽略目录 `result/model_validation_20261116/`。每个执行目录保留 `stats.log`、`summary_human.txt`、节点 `result.txt`、`tps.log`、有效配置、版本元数据和存储统计。实验分析使用临时脚本，不增加运行入口或仓库测试文件。
 
@@ -260,4 +263,4 @@ ID 复用实验制造的是 worker 近期对象重访，本实验改变的是共
 
 开发 workload JSON 恢复运行前原始字节，生产二进制哈希保持不变，四台部署 HEAD 均为 `9cc47e5`，计算/存储/remote 服务退出；部署目录保留 runner 生成的运行配置。没有本地编译/负载测试，没有新增生产脚本或仓库测试文件，没有自动提交。
 
-服务器原始结果：`/data/workspace/Hybrid_Cloud_MP/result/wal_skew_rebaseline_20261118/`，同步到本地同名 `result/` 目录。每个 case 保留 `stats.log`、节点有效配置与原始输出、存储统计和设备采样；根目录 `summary.json` 为两轮聚合，`measurements.json` 保留逐次累计量，`validation.json`/`environment.json` 保存检查与环境，临时执行和分析脚本随结果归档。
+服务器原始结果：`result/wal_skew_rebaseline_20261118/`，同步到本地同名 `result/` 目录。每个 case 保留 `stats.log`、节点有效配置与原始输出、存储统计和设备采样；根目录 `summary.json` 为两轮聚合，`measurements.json` 保留逐次累计量，`validation.json`/`environment.json` 保存检查与环境，临时执行和分析脚本随结果归档。

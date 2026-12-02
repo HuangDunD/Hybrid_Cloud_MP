@@ -1,3 +1,4 @@
+#include "mvcc/row.h"
 #include "storage/row_unlock_log.h"
 #include "storage/row_update_log.h"
 #include "server.h"
@@ -47,7 +48,6 @@ void ComputeServer::ResetBenchmarkStats() {
     undo_fetch_count_ = 0;
     undo_fetch_ns_ = 0;
     tx_update_time = 0;
-    lock_wait_mgr_.ResetBenchmarkStats();
     page_cost_model_.ResetBenchmarkStats();
     global_wait_log_flush_time_ns = 0;
     global_log_flush_count = 0;
@@ -222,85 +222,7 @@ void ComputeNodeServiceImpl::Pending(::google::protobuf::RpcController* controll
     bool xpending = (request->pending_type() == PendingType::XPending);
     int dest_node_id = request->dest_node_id();
 
-    assert(dest_node_id != server->get_node()->getNodeID());
-    if (table_id < 10000){
-        // LOG(INFO) << "Receive Pending , table_id = " << table_id << " page_id = " << page_id << " dest_node_id = " << dest_node_id ;
-    }
-
-    int unlock_remote = server->get_node()->PendingPage(page_id, xpending, table_id);
-
-    assert(server->get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->getDestNodeIDNoBlock() == INVALID_NODE_ID);
-
-    if(unlock_remote > 0){
-        // unlock_remote == 3 是一种很特殊的情况，表示本节点已经释放掉页面了，但是还没同步到 GPLM，因此 GPLM 还以为我还在用
-        // 只有两个主节点的时候，不会出现 unlock_remote = 3 的情况，这里先 assert 一下 debug
-        assert(unlock_remote != 3);
-        if (table_id < 10000){
-            // LOG(INFO) << "Remote Pending Release , table_id = " << table_id << " page_id = " << page_id << " dest_node_id = " << dest_node_id;
-        }
-
-        // 如果锁已经用完了，那就先向下一轮获得锁的某个节点发送一次 Push 数据
-        if (dest_node_id != -1){
-            server->PushPageToOther(table_id , page_id , dest_node_id , true , false , 0);
-        }
-
-        // 在这里就得把页面给淘汰了，不然就有下面这个问题：
-        /*
-            捋一遍流程：
-            1. 我现在远程持有 S 锁，我希望升级为 X 锁，于是向远程申请
-            2. 在我的申请到达之前，一个节点发了 X 请求，远程让我Pending，并把我升级的那个请求放到请求队列里
-            3. Pending到我这的时候，发现我在升级，于是直接把我本地的锁给放了(不放会死锁)，然后执行 LRPAnyUnlock
-            4. LRPAnyUnlock 把锁给了另外一个节点，由于请求队列里还有我，所以同时会给另外一个节点发Pending，同时告诉它需要向我Push数据
-            5. 另外一个节点跑完后，把数据页推给了我，关键点来了，此时我第3步的Pending还没跑完，最后我把这个数据页给扔了，就导致这里找不到数据页
-        */
-        if (table_id < 10000){
-            // LOG(INFO) << "Remote Pending Release Page , table_id = " << table_id << " page_id = " << page_id;
-        }
-        server->get_node()->getBufferPool(table_id)->releaseBufferPage(table_id , page_id);
-
-        int dest_node_id = server->get_node_id_by_page_id(table_id , page_id);
-        assert(dest_node_id != server->get_node()->get_node_id());
-
-        brpc::Channel* page_table_channel =  server->get_compute_channel() + server->get_node_id_by_page_id(table_id , page_id);
-        page_table_service::PageTableService_Stub pagetable_stub(page_table_channel);
-        page_table_service::PAnyUnLockRequest unlock_request;
-        page_table_service::PAnyUnLockResponse* unlock_response = new page_table_service::PAnyUnLockResponse();
-        page_table_service::PageID* page_id_pb = new page_table_service::PageID();
-        page_id_pb->set_page_no(page_id);
-        page_id_pb->set_table_id(table_id);
-        unlock_request.set_allocated_page_id(page_id_pb);
-        unlock_request.set_node_id(server->get_node()->getNodeID());
-        if (table_id < 10000 && page_id > 0)
-            *unlock_request.mutable_hold_stats() =
-                server->get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->HoldStatsNoLock();
-
-        brpc::Controller cntl;
-        /*
-            这里是同步的，等待 LRPAnyUnlock 执行完
-            此时持有 LocalPageLock 的锁，等待
-        */
-        pagetable_stub.LRPAnyUnLock(&cntl, &unlock_request, unlock_response, NULL);
-        if(cntl.Failed()){
-            LOG(ERROR) << "Fail to unlock page " << page_id << " in remote page table";
-        }
-        server->get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->UnlockRemoteOK();
-        delete unlock_response;
-    }else {
-        // 之前有个想法，如果是读锁，可以直接把页面给推出去，不需要等到 release 的时候，但是发现不行，原因是就算有所有权，页面也不一定在内存里，可能正在淘汰页面，或者正在从存储拿
-        // 所以这里只能先标记一下需要向谁推送页面，然后等到 lazy_release 的时候，再把页面给推出去
-        if (table_id < 10000){
-            // LOG(INFO) << "Remote Pending Wait Lock Release , table_id = " << table_id << " page_id = " << page_id;
-        }
-        if (dest_node_id != INVALID_NODE_ID){
-            // 保存下来，等到 lazy_release 的时候再 Push
-            server->get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->setDestNodeIDNoBlock(dest_node_id);
-        }
-        server->get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->UnlockMtx();
-    }
-
-    // 添加模拟延迟
-    if (NetworkLatency != 0)  usleep(NetworkLatency); 
-    return;
+    server->Pending(page_id, xpending, table_id, dest_node_id);
 }
 
 void ComputeNodeServiceImpl::NotifyCreateTable(::google::protobuf::RpcController* controller,
@@ -445,121 +367,51 @@ void ComputeNodeServiceImpl::TransferHotLocate(::google::protobuf::RpcController
         return;
     }
 
-// 远程发现锁冲突了，且持有锁的节点在远程
-// 此时需要去远程登记下，锁等待关系，不然远程放掉元组锁的时候，不知道要通知我
-void ComputeNodeServiceImpl::RegisterTupleWait(::google::protobuf::RpcController* controller,
-                       const ::compute_node_service::RegisterTupleWaitRequest* request,
-                       ::compute_node_service::RegisterTupleWaitResponse* response,
-                       ::google::protobuf::Closure* done){
-    brpc::ClosureGuard done_guard(done);
-    TupleWaitKey key;
-    key.table_id = (table_id_t)request->table_id();
-    key.page_no  = (page_id_t)request->page_no();
-    key.slot_no  = request->slot_no();
-    bool granted = server->lock_wait_mgr()->OnRegisterTupleWait(
-        key, request->holder_ts(), request->waiter_ts(), (node_id_t)request->waiter_node());
-    response->set_granted(granted);
-    return;
-}
-
+// 事务状态查询：供 Lazy/MIX 记录锁清理（ResolveFinishedWriter）判定原 holder 的去向。
 void ComputeNodeServiceImpl::QueryTxnStatus(::google::protobuf::RpcController*,
         const compute_node_service::QueryTxnStatusRequest* request,
         compute_node_service::QueryTxnStatusResponse* response, ::google::protobuf::Closure* done) {
     brpc::ClosureGuard guard(done);
-    const auto status = server->lock_wait_mgr()->QueryTxnStatus(request->start_ts());
+    const RowSlotKey key{request->page().table_id(), request->page().page_no(), request->slot()};
+    const auto status = server->txn_status()->QueryTxnStatus(request->start_ts());
+    if (status.state == compute_node_service::TXN_ABORTED && request->has_page()) {
+        auto before = server->CachedAbortImage(request->start_ts(), key);
+        if (before) response->set_before_image(undo::EncodeRow(*before));
+    }
     response->set_state(status.state);
     response->set_commit_ts(status.commit_ts);
     response->set_participant_commit(status.participant_commit);
 }
+}
 
-void ComputeNodeServiceImpl::NotifyTxnFinished(::google::protobuf::RpcController*,
-        const compute_node_service::NotifyTxnFinishedRequest* request,
-        compute_node_service::NotifyTxnFinishedResponse*, ::google::protobuf::Closure* done) {
-    brpc::ClosureGuard guard(done);
-    for (const auto& w : request->waiters()) {
-        server->lock_wait_mgr()->OnTxnFinishedWaiter(request->holder_ts(), w.waiter_ts(),
-            TupleWaitKey{w.table_id(), w.page_no(), w.slot_no()});
+TxnStatus ComputeServer::QueryTxnStatus(node_id_t home, uint64_t start_ts, const RowSlotKey* key,
+                                         std::optional<undo::RowImage>* before) {
+    if (home == getNodeID()) {
+        benchmark_stats::ScopedTimer timer(benchmark_stats::tit_lock_local);
+        const auto status = txn_status()->QueryTxnStatus(start_ts);
+        if (before && key && status.state == compute_node_service::TXN_ABORTED)
+            *before = CachedAbortImage(start_ts, *key);
+        return status;
     }
-}
-
-// 分布式死锁检测（惰性链式走查）的单跳：回答「这个事务当前在等谁」。
-// 只在等待超过 DEADLOCK_CHECK_INTERVAL_MS 时被问到，正常等待路径不会走这里。
-void ComputeNodeServiceImpl::QueryWaiterHolder(::google::protobuf::RpcController* controller,
-                       const ::compute_node_service::QueryWaiterHolderRequest* request,
-                       ::compute_node_service::QueryWaiterHolderResponse* response,
-                       ::google::protobuf::Closure* done){
-    brpc::ClosureGuard done_guard(done);
-    uint64_t holder_ts = 0;
-    node_id_t txn_home_node = -1;
-    if (server->lock_wait_mgr()->QueryWaiterHolder(request->waiter_ts(),
-                                                   &holder_ts, &txn_home_node)) {
-        response->set_waiting(true);
-        response->set_holder_ts(holder_ts);
-        response->set_txn_home_node((int32_t)txn_home_node);
-    } else {
-        response->set_waiting(false);   // 没在等 -> 链断
-    }
-    return;
-}
-
-// 锁过户：本节点是新 holder 所在节点。安装/合并随锁接力过来的等待队列，并唤醒新 holder。
-void ComputeNodeServiceImpl::HandoffQueue(::google::protobuf::RpcController* controller,
-                       const ::compute_node_service::HandoffQueueRequest* request,
-                       ::compute_node_service::HandoffQueueResponse* response,
-                       ::google::protobuf::Closure* done){
-    brpc::ClosureGuard done_guard(done);
-    TupleWaitKey key;
-    key.table_id = (table_id_t)request->table_id();
-    key.page_no  = (page_id_t)request->page_no();
-    key.slot_no  = request->slot_no();
-    const int n = request->tail_ts_size();
-    std::vector<std::pair<uint64_t, node_id_t>> tail;
-    tail.reserve(n);
-    for (int i = 0; i < n; ++i) {
-        const node_id_t tail_node = (i < request->tail_node_size())
-                                        ? (node_id_t)request->tail_node(i) : -1;
-        tail.emplace_back(request->tail_ts(i), tail_node);
-    }
-    if (request->phase() == compute_node_service::HandoffQueueRequest::PUBLISH) {
-        response->set_accepted(server->lock_wait_mgr()->PublishHandoff(
-            key, request->owner_ts(), request->source_holder_ts(), request->version()));
-    } else if (request->phase() == compute_node_service::HandoffQueueRequest::RESERVE) {
-        response->set_accepted(server->lock_wait_mgr()->TryAcceptHandoff(
-            key, request->owner_ts(), request->version(), tail,
-            (node_id_t)server->get_node()->getNodeID(), server->get_compute_channel(),
-            request->source_holder_ts()));
-    }
-    return;
-}
-
-// 过户落地后：把本条链上"排在后面的人"记录的「我在等谁」改成新 holder。
-// 不做的话死锁检测的链式走查会沿着过期记录走，看不见真环（活锁 -> 看门狗 assert）。
-void ComputeNodeServiceImpl::UpdateWaiterHolder(::google::protobuf::RpcController* controller,
-                       const ::compute_node_service::UpdateWaiterHolderRequest* request,
-                       ::compute_node_service::UpdateWaiterHolderResponse* response,
-                       ::google::protobuf::Closure* done){
-    brpc::ClosureGuard done_guard(done);
-    std::vector<uint64_t> waiter_ts(request->waiter_ts().begin(), request->waiter_ts().end());
-    const TupleWaitKey key{request->table_id(), request->page_no(), request->slot_no()};
-    server->lock_wait_mgr()->OnUpdateWaiterHolder(waiter_ts, request->new_holder_ts(),
-                                                  (node_id_t)request->new_txn_home_node(),
-                                                  key, request->version());
-    return;
-}
-}
-
-TxnStatus ComputeServer::QueryTxnStatus(node_id_t home, uint64_t start_ts) {
-    if (home == getNodeID()) return lock_wait_mgr()->QueryTxnStatus(start_ts);
+    // One cross-node round trip. ResolveFinishedWriter releases the page before this
+    // call, so the elapsed time is the status lookup and not page protection.
+    benchmark_stats::ScopedTimer timer(benchmark_stats::tit_lock_rpc);
     compute_node_service::QueryTxnStatusRequest request;
     compute_node_service::QueryTxnStatusResponse response;
     brpc::Controller cntl;
     request.set_start_ts(start_ts);
+    if (key) {
+        request.mutable_page()->set_table_id(key->table_id);
+        request.mutable_page()->set_page_no(key->page_no);
+        request.set_slot(key->slot_no);
+    }
     compute_node_service::ComputeNodeService_Stub stub(&nodes_channel[home]);
     stub.QueryTxnStatus(&cntl, &request, &response, nullptr);
     if (cntl.Failed()) {
         LOG(ERROR) << "Transaction status query failed: " << cntl.ErrorText();
         return {};
     }
+    if (before && !response.before_image().empty()) *before = undo::DecodeRow(response.before_image());
     return {response.state(), response.commit_ts(), response.participant_commit()};
 }
 
@@ -570,6 +422,85 @@ static tx_id_t StampCommittedVersion(DataItem& item, const TxnStatus& outcome, b
         item.mvcc.creator_home != item.txn_home_node || item.mvcc.creator_local != (item.timeStamp >> 8))) return 0;
     item.version = item.commitTimeStamp = outcome.commit_ts;
     return outcome.commit_ts;
+}
+
+// Only visit a resident frame while this node still has exclusive permission.
+// The callback must not fetch undo, wait for storage, or make an RPC.
+void ComputeServer::VisitLocalLazyRow(const undo::RowId& id, const std::function<void(Page&, DataItem&)>& visit) {
+    RmFileHdr::ptr hdr;
+    {
+        std::unique_lock<bthread::Mutex> guard(file_hdr_cache_mutex_, std::try_to_lock);
+        if (!guard.owns_lock()) return;
+        auto it = file_hdr_cache_.find(id.table);
+        if (it == file_hdr_cache_.end()) return;
+        hdr = it->second;
+    }
+    node_->getLazyPageLockTable(id.table)->GetLock(id.page)->TryWithExclusiveLocal([&] {
+        return node_->getBufferPool(id.table)->TryVisitCachedPage({int(id.table), int(id.page)}, [&](Page* page) {
+            visit(*page, *mvcc::RowAt(page->get_data(), *hdr, id));
+        });
+    });
+}
+
+undo::RowImage ComputeServer::BeforeAbortedWriter(undo::RowImage row, const mvcc::TxnId& owner) {
+    while (!row.version.initial && row.version.creator == owner) {
+        benchmark_stats::ScopedTimer timer(benchmark_stats::undo_rollback_step);
+        const auto ref = row.previous;
+        CHECK(!ref.empty());
+        row = Mvcc().Undo().Read(ref, row.id).RestorePrevious(row, ref);
+    }
+    return row;
+}
+
+static bool IsLockOwner(const DataItem& row, uint64_t start) {
+    return row.lock == EXCLUSIVE_LOCKED && row.timeStamp == start && row.txn_home_node == (start & 255);
+}
+static bool IsCreator(const DataItem& row, uint64_t start) {
+    return !row.mvcc.initial && row.mvcc.creator_home == (start & 255) && row.mvcc.creator_local == (start >> 8);
+}
+std::optional<undo::RowImage> ComputeServer::CachedAbortImage(uint64_t start, const RowSlotKey& key) {
+    const auto index = RowSlotKeyHash{}(key) % abort_images_.size();
+    std::lock_guard<std::mutex> guard(abort_image_mutexes_[index % abort_image_mutexes_.size()]);
+    const auto& slot = abort_images_[index];
+    const auto& id = slot.before.id;
+    if (slot.owner == start && id.table == uint32_t(key.table_id) && id.page == uint32_t(key.page_no) &&
+        id.slot == uint32_t(key.slot_no)) return slot.before;
+    return std::nullopt;
+}
+
+void ComputeServer::TryRollbackLocalRow(undo::RowImage before, uint64_t start) {
+    const auto& id = before.id;
+    bool restored = false;
+    VisitLocalLazyRow(id, [&](Page& page, DataItem& row) {
+        CHECK(IsLockOwner(row, start) && IsCreator(row, start));
+        const auto current = mvcc::RowImageFromDisk(row, id);
+        mvcc::InstallRow(row, before);
+        page.set_dirty(true);
+        AddMvccUpdateLog(start >> 8, current, before, reinterpret_cast<RmPageHdr*>(page.get_data()), true);
+        restored = true;
+    });
+    if (!restored) {
+        const RowSlotKey key{int(id.table), int(id.page), int(id.slot)};
+        const auto index = RowSlotKeyHash{}(key) % abort_images_.size();
+        std::lock_guard<std::mutex> guard(abort_image_mutexes_[index % abort_image_mutexes_.size()]);
+        abort_images_[index] = {start, std::move(before)};
+    }
+}
+
+// This page maintenance can run after the original transaction's Abort LSN.
+// Transaction zero identifies system WAL; old_holder names the actual owner.
+void ComputeServer::ApplyAbortUnlock(Page& page, DataItem& row, const undo::RowId& id) {
+    const auto prior = row.timeStamp;
+    row.lock = UNLOCKED;
+    page.set_dirty(true);
+    AddUnlockLog(0, row, id.key, {int(id.page), int(id.slot)},
+                 reinterpret_cast<RmPageHdr*>(page.get_data()), prior, 0, false);
+}
+void ComputeServer::TryUnlockAbortedRow(const undo::RowId& id, uint64_t start) {
+    VisitLocalLazyRow(id, [&](Page& page, DataItem& row) {
+        if (IsLockOwner(row, start) && !IsCreator(row, start))
+            ApplyAbortUnlock(page, row, id);
+    });
 }
 
 bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_id_t tx_id,
@@ -588,13 +519,14 @@ bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_i
     if (SYSTEM_MODE == 4 && item->lock_wait_record_node != item->txn_home_node) return true;
     const auto old_ts = item->timeStamp;
     const auto old_home = item->txn_home_node;
-    TxnStatus status;
-    if (old_home == getNodeID()) {
-        status = lock_wait_mgr()->QueryTxnStatus(old_ts);
-    } else {
-        // Do not keep the page protected while querying another compute node.
-        ReleaseXPage(table, rid.page_no_);
-        status = QueryTxnStatus(old_home, old_ts);
+    const RowSlotKey key_slot{table, rid.page_no_, rid.slot_no_};
+    const auto* lookup_key = UsesDeferredAbort() && IsCreator(*item, old_ts) ? &key_slot : nullptr;
+    std::optional<undo::RowImage> cached;
+    // Remote queries run outside the page latch. Recheck the owner after reacquiring it.
+    const bool remote = old_home != getNodeID();
+    if (remote) ReleaseXPage(table, rid.page_no_);
+    const auto status = QueryTxnStatus(old_home, old_ts, lookup_key, lookup_key ? &cached : nullptr);
+    if (remote) {
         page = FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute);
         item = reinterpret_cast<DataItem*>(page->get_data() + offset + sizeof(itemkey_t));
         if (item->lock != EXCLUSIVE_LOCKED || item->timeStamp != old_ts ||
@@ -603,12 +535,38 @@ bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_i
     if (IsLazyWorkload()) CHECK(status.state != compute_node_service::TXN_UNKNOWN) << "unresolved Lazy lock owner";
     if (status.state == compute_node_service::TXN_UNKNOWN) return false;
     if (!status.Finished()) return true; // existing write-conflict policy
+    if (UsesDeferredAbort() && status.state == compute_node_service::TXN_ABORTED) {
+        itemkey_t key;
+        memcpy(&key, page->get_data() + offset, sizeof(key));
+        const undo::RowId id{uint32_t(table), uint32_t(rid.page_no_), uint32_t(rid.slot_no_), key};
+        if (IsCreator(*item, old_ts)) {
+            const auto current = mvcc::CopyRow(page->get_data(), *hdr, id);
+            if (!cached) {
+                ReleaseXPage(table, rid.page_no_);
+                cached = BeforeAbortedWriter(current, current.version.creator);
+                page = FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute);
+                item = mvcc::RowAt(page->get_data(), *hdr, id);
+                if (!IsLockOwner(*item, old_ts)) return true;
+            }
+            const auto& old = *cached;
+            CHECK(old.id == id && (old.version.initial || !(old.version.creator == current.version.creator)));
+            if (IsCreator(*item, old_ts)) {
+                CHECK(undo::DecodeRef({item->mvcc.history.data(), item->mvcc.history.size()}) == current.previous);
+                mvcc::InstallRow(*item, old);
+                page->set_dirty(true);
+                AddMvccUpdateLog(0, current, old, reinterpret_cast<RmPageHdr*>(page->get_data()), true);
+            }
+        }
+        ApplyAbortUnlock(*page, *item, id);
+        return true;
+    }
     const auto stamp = StampCommittedVersion(*item, status, UsesMvcc() || status.participant_commit);
     item->lock = UNLOCKED;
     itemkey_t key;
     memcpy(&key, page->get_data() + offset, sizeof(key));
     page->set_dirty(true);
-    AddUnlockLog(tx_id, *item, key, rid, reinterpret_cast<RmPageHdr*>(page->get_data()), old_ts, stamp, stamp != 0);
+    AddUnlockLog(status.state == compute_node_service::TXN_ABORTED ? 0 : tx_id, *item, key, rid,
+                 reinterpret_cast<RmPageHdr*>(page->get_data()), old_ts, stamp, stamp != 0);
     return true;
 }
 
@@ -657,83 +615,18 @@ void ComputeServer::NotifyLockSuccess(const compute_node_service::LockSuccessReq
 }
 
 int ComputeServer::Pending(page_id_t page_id, bool xpending, table_id_t table_id , node_id_t dest_node_id){
-    assert(dest_node_id != get_node()->getNodeID());
-
-    int unlock_remote = get_node()->PendingPage(page_id, xpending, table_id);
-
-    if (table_id < 10000){
-        // LOG(INFO) << "Local Pending , table_id = " << table_id << " page_id = " << page_id << " dest_node_id = " << dest_node_id;
+    assert(dest_node_id != node_->getNodeID());
+    auto* local = node_->getLazyPageLockTable(table_id)->GetLock(page_id);
+    const int release = local->Pending(node_->getNodeID(), xpending);
+    assert(local->getDestNodeIDNoBlock() == INVALID_NODE_ID);
+    local->setDestNodeIDNoBlock(dest_node_id);
+    if (release) {
+        const bool local_manager = get_node_id_by_page_id(table_id, page_id) == node_->getNodeID();
+        CompleteLazyRecall(table_id, page_id, local, local_manager && table_id < 10000);
+    } else {
+        local->UnlockMtx();
     }
-
-    assert(get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->getDestNodeIDNoBlock() == INVALID_NODE_ID);
-
-    if(unlock_remote > 0){
-        // unlock_remote == 3 是一种很特殊的情况，表示本节点已经释放掉页面了，但是还没同步到 GPLM，因此 GPLM 还以为我还在用
-        // 只有两个主节点的时候，不会出现 unlock_remote = 3 的情况，这里先 assert 一下 debug
-        assert(unlock_remote != 3);
-        if(unlock_remote != 3){
-
-            // 如果锁已经用完了，那就先向下一轮获得锁的某个节点发送一次 Push 数据
-            if (dest_node_id != -1){
-                if (table_id < 10000){
-                    // LOG(INFO) << "Local Pending , Send Page To node : " << dest_node_id << " table_id = " << table_id << " page_id = " << page_id;
-                    PushPageToOther(table_id , page_id , dest_node_id , true , false , 1);
-                }else {
-                    PushPageToOther(table_id , page_id , dest_node_id , true , false , 0);
-                }
-            }
-
-            // 在这里就得把页面给淘汰了，不然就有下面这个问题：
-            /*
-                捋一遍流程：
-                1. 我现在正在远程持有 S 锁，我希望升级为 X 锁，于是向远程申请
-                2. 在我的申请到达之前，一个节点发了 X 请求，远程让我Pending，并把我升级的那个请求放到请求队列里
-                3. Pending到我这的时候，发现我在升级，于是直接把我本地的锁给放了(不放会死锁)，然后执行 LRPAnyUnlock
-                4. LRPAnyUnlock 把锁给了另外一个节点，由于请求队列里还有我，所以同时会给另外一个节点发Pending，同时告诉它需要向我Push数据
-                5. 另外一个节点跑完后，把数据页推给了我，关键点来了，此时我第3步的Pending还没跑完，最后我把这个数据页给扔了，就导致这里找不到数据页
-            */
-            if (table_id < 10000){
-                // LOG(INFO) << "Local Receive Pending , Immediate Release Buffer , table_id = " << table_id << " page_id = " << page_id;
-            }
-            get_node()->getBufferPool(table_id)->releaseBufferPage(table_id , page_id);
-
-            node_id_t node_id = get_node_id_by_page_id(table_id , page_id);
-            assert(node_id == get_node()->get_node_id());
-
-            // brpc::Controller cntl;
-            // brpc::Channel* page_table_channel =  get_compute_channel() + get_node_id_by_page_id(table_id , page_id);
-            // page_table_service::PageTableService_Stub pagetable_stub(page_table_channel);
-            page_table_service::PAnyUnLockRequest unlock_request;
-            page_table_service::PAnyUnLockResponse* unlock_response = new page_table_service::PAnyUnLockResponse();
-            page_table_service::PageID* page_id_pb = new page_table_service::PageID();
-            page_id_pb->set_page_no(page_id);
-            page_id_pb->set_table_id(table_id);
-            unlock_request.set_allocated_page_id(page_id_pb);
-            unlock_request.set_node_id(get_node()->getNodeID());
-            if (table_id < 10000 && page_id > 0)
-                *unlock_request.mutable_hold_stats() =
-                    get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->HoldStatsNoLock();
-
-            page_table_service_impl_->LRPAnyUnLock_Localcall(&unlock_request , unlock_response);
-            get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->UnlockRemoteOK();
-            // delete response;
-            delete unlock_response;
-        }
-    }else {
-        // 之前有个想法，如果是读锁，可以直接把页面给推出去，不需要等到 release 的时候，但是发现不行，原因是就算有所有权，页面也不一定在内存里，可能正在淘汰页面，或者正在从存储拿
-        // 所以这里只能先标记一下需要向谁推送页面，然后等到 lazy_release 的时候，再把页面给推出去
-        if (table_id < 10000){
-            // LOG(INFO) << "Local Pending , Wait Lock Release , table_id = " << table_id << " page_id = " << page_id;
-        }
-        if (dest_node_id != INVALID_NODE_ID){
-            // 保存下来，等到 lazy_release 的时候再 Push
-            get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->setDestNodeIDNoBlock(dest_node_id);
-        }
-        get_node()->getLazyPageLockTable(table_id)->GetLock(page_id)->UnlockMtx();
-    }
-
-    // 添加模拟延迟
-    if (NetworkLatency != 0)  usleep(NetworkLatency); 
+    if (NetworkLatency != 0) usleep(NetworkLatency);
     return 0;
 }
 
@@ -1388,6 +1281,11 @@ void ComputeServer::ReleaseUndoPage(const undo::PageKey& key, bool exclusive) {
 void ComputeServer::ClearUndoCache() {
     // Explicit quiescent cache drop, using the same permission/WAL handshake
     // as replacement. It must not discard a frame behind LPLM/GPLM's back.
+    for (size_t shard = 0; shard < abort_image_mutexes_.size(); ++shard) {
+        std::lock_guard<std::mutex> guard(abort_image_mutexes_[shard]);
+        for (size_t i = shard; i < abort_images_.size(); i += abort_image_mutexes_.size())
+            abort_images_[i] = {};
+    }
     auto* pool = node_->getBufferPool(UNDO_TABLE_ID);
     for (const auto number : pool->CachedPageIds(UNDO_TABLE_ID)) {
         while (pool->is_in_bufferPool({UNDO_TABLE_ID, number})) {

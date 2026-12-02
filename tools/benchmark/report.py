@@ -7,6 +7,7 @@ are never rewritten. Missing measurements remain N/A, not zero.
 """
 import argparse
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -188,6 +189,8 @@ MVCC_COMPUTE_TIMINGS = {
     "tit_local_commit": "publish the durable commit decision in the writer home TIT",
     "tit_status_rpc": "remote creator status lookup at its home, including any pending wait",
     "tit_pending_wait": "home TIT wait for a creator whose decision affects the reader snapshot",
+    "tit_lock_local": "same-node lookup of a deferred record-lock owner in the home TIT, no RPC",
+    "tit_lock_rpc": "cross-node lookup of a deferred record-lock owner over ComputeNodeService::QueryTxnStatus",
     "remote_release_completion": "remote Release dispatch through all replies and home cleanup, including aborts; overlaps foreground work",
     "undo_begin": "create transaction undo segment (older builds also time begin/reuse), including participants",
     "undo_admit": "check or reserve undo capacity for a write",
@@ -198,8 +201,8 @@ MVCC_COMPUTE_TIMINGS = {
     "mvcc_visible": "resolve the visible row, including any history walks",
     "undo_history_step": "read and reconstruct one previous version during a visibility walk",
     "undo_read": "read an undo record for visibility or rollback",
-    "undo_rollback_step": "undo one installed Lazy write, including row fetch, restore and update log enqueue",
-    "undo_rollback_read": "rollback subset of undo_read",
+    "undo_rollback_step": "one undo-chain step during eager rollback or Lazy writer repair after a before-image cache miss",
+    "undo_rollback_read": "read an eager transaction-chain rollback record; Lazy writer repair reads are included in undo_read",
     "undo_fetch": "obtain an undo page, including cache hits and permission waits",
     "undo_wal_wait": "wait for undo-page WAL on page handoff or eviction",
 }
@@ -229,7 +232,10 @@ def mvcc_timing_report(cluster, storage, attempts):
         per_call = divide(ns, calls, 1e-3)
         if name in ("tso_snapshot_rpc", "tso_commit_rpc"):
             overview[name + "_us_per_call"] = per_call
-        rows.append((name, calls, divide(ns, 1e6), per_call, per_attempt, meaning))
+        calls_per_attempt = divide(calls, attempts)
+        overview[name + "_calls_per_attempt"] = calls_per_attempt
+        rows.append((name, calls, divide(ns, 1e6), per_call, per_attempt,
+                     calls_per_attempt, meaning))
 
     add("txn_begin", total(cluster, "stats_txn_completed"), total(cluster, "stats_txn_begin_ns"),
         "whole Begin phase for completed attempts")
@@ -244,7 +250,7 @@ def mvcc_timing_report(cluster, storage, attempts):
             ns = total(sources, MVCC_NS_KEYS.get(name, name + "_ns"))
             add(name, calls, ns, meaning)
     timing = table("mvcc_timing", ("operation", "calls", "total_ms", "us_per_call",
-                                    "us_per_attempt", "scope"), rows)
+                                    "us_per_attempt", "calls_per_attempt", "scope"), rows)
     timing += ("Times include blocking. Nested operations and background work overlap. "
                "Per-attempt values divide cumulative work by all issued attempts, including aborts.")
     return timing, overview
@@ -308,7 +314,8 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
     sections.append(table("run_settings", ("setting", "value"), [
         (k, settings.get(k)) for k in ("case_id", "bench_name", "system_name", "node_count", "thread_num",
         "run_mode", "run_seconds", "prewarm_seconds", "mvcc_commit_protocol",
-        "attempts_per_thread", "local_ratio", "zipf_theta", "tx_hot", "write_txn_ratio", "lock_mode",
+        "attempts_per_thread", "local_ratio", "zipf_theta", "tx_hot", "write_txn_ratio", "id_reuse_prob",
+        "id_reuse_window_size",
         "generate_log", "parallel_page_fetch", "rpc_transport", "hybrid_skew_threshold", "hot_key_top_n", "code_revision",
         "source_fingerprint", "run_fingerprint")] ))
     sections.append(table("node_throughput", ("node", "run_mode", "measured_s", "drain_s", "committed_tps",
@@ -363,7 +370,6 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
     # These are diagnostic slices, NOT additional mutually exclusive stages.
     slices = [
         ("fetch_execute", "tx_fetch_exe_time", "execute; includes locking"),
-        ("row_lock_wait", "lock_wait_time", "execute; may overlap remote RPCs"),
         ("ownership_transfer", "ownership_transfer_time_total", "execute/commit/abort"),
         ("remote_2pc_fetch", "twopc_remote_fetch_time", "execute"),
         ("storage_page_fetch_all", "fetch_storage_page_time", "all page types; includes metadata pages"),
@@ -604,15 +610,6 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             ("ownership_transfer", "ownership_transfer_count"),
             ("remote_2pc_fetch", "twopc_remote_fetch_count"),
             ("eviction", "evicted_pages_count"))]))
-    sections.append(table("lock_wait_stats", ("scope", "waits", "total_s", "ms_per_issued_attempt",
-        "suspended_p50_ms", "suspended_p99_ms", "max_queue"), [
-        ["cluster", total(cluster, "lock_wait_total"), total(cluster, "lock_wait_time"),
-         divide(total(cluster, "lock_wait_time"), attempts, 1000), None, None,
-         max((n.get("lock_wait_wq_depth_max", 0) for n in nodes), default=0) if all("lock_wait_wq_depth_max" in n for n in cluster) else None]] + [
-        [f.parent.name, n.get("lock_wait_total"), n.get("lock_wait_time"),
-         divide(n.get("lock_wait_time"), txn_counts(n)[0], 1000), divide(n.get("lock_wait_us_p50"), 1000),
-         divide(n.get("lock_wait_us_p99"), 1000), n.get("lock_wait_wq_depth_max")]
-        for f, n in zip(files, nodes)]))
 
     if any("stats_page_hold_completed_count" in n for n in nodes):
         if any(n.get("page_cost_scope") == "model_history_including_prewarm" for n in nodes):
@@ -645,10 +642,13 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
                         and n.get("benchmark_prewarm_seconds", 0) > 0):
                     baseline = f.parent / "page_cost_prewarm.tsv"
                     if not baseline.is_file():
+                        baseline = baseline.with_suffix('.tsv.gz')
+                    if not baseline.is_file():
                         warnings.append("Page hold reconciliation needs page_cost_prewarm.tsv.")
                         page_calls = None
                         break
-                    with baseline.open() as source:
+                    opener = gzip.open if baseline.suffix == '.gz' else open
+                    with opener(baseline, 'rt') as source:
                         page_calls += sum(int(r["count"]) for r in csv.DictReader(source, delimiter="\t")
                                           if r["operation"] in ("lazy_local", "lazy_acquire"))
         if number(accesses) and number(page_calls) and number(cached) and accesses != page_calls + cached:
@@ -754,6 +754,13 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             columns += ["lsn_retries"]
             values += [storage.get("storage_page_read_lsn_retries")]
         sections.append(table("storage_page_reads", columns, [values]))
+    if "storage_final_replay_policy" in storage:
+        durable = storage.get("storage_wal_durable_bytes")
+        read = storage.get("storage_replay_read_bytes")
+        unread = (durable - read) / 1048576 if number(durable) and number(read) else None
+        sections.append(table("storage_shutdown", ("final_replay", "wait_ms", "unread_WAL_MiB", "pending_records"), [[
+            storage["storage_final_replay_policy"], divide(storage.get("storage_final_replay_wait_ns"), 1e6),
+            unread, storage.get("storage_replay_pending_records")]]))
     storage_log_columns = ["logwrite_calls", "fdatasync_calls", "write_total_s",
         "sync_total_s", "avg_sync_ms", "logwrite_calls_per_sync"]
     storage_log_values = [
@@ -804,8 +811,8 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         "Log record construction counters are not persisted-record counters, especially with generate_log=0.",
         "Storage data-page count excludes metadata pages; all-page fetch time cannot be divided by that count.",
     ] + ["WARNING: " + x for x in warnings]
-    overview = {k: settings.get(k) for k in ("case_id", "bench_name", "system_name", "case_name", "lock_mode",
-                "run_mode", "run_seconds", "prewarm_seconds", "generate_log", "thread_num", "node_count", "local_ratio", "write_txn_ratio", "zipf_theta")}
+    overview = {k: settings.get(k) for k in ("case_id", "bench_name", "system_name", "case_name",
+                "run_mode", "run_seconds", "prewarm_seconds", "generate_log", "thread_num", "node_count", "local_ratio", "write_txn_ratio", "zipf_theta", "id_reuse_prob", "id_reuse_window_size")}
     overview.update(sum_node_window_tps=total(cluster, "benchmark_committed_tps"), attempts=attempts, commits=commits, abort_pct=divide(aborts, attempts, 100),
                     legacy_sum_worker_tps=total(cluster, "throughput"),
                     avg_completed_attempt_ms=divide(total(cluster, "stats_txn_total_ns"), measured, 1e-6),
@@ -814,7 +821,6 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
                     prepare_ms_per_attempt=phase_ms[0],
                     backup_ms_per_attempt=phase_ms[1],
                     distributed_commit_ms_per_attempt=phase_ms[2],
-                    lock_wait_ms_per_attempt=divide(total(cluster, "lock_wait_time"), attempts, 1000),
                     source=str(directory))
     overview.update(mvcc_overview)
     return "\n\n".join(sections) + "\n" + "\n".join(notes) + "\n", overview

@@ -1,4 +1,4 @@
-"""Run short three-node workload cases on AliYun1 and verify the drained storage files."""
+"""Run short three-node workload cases on the benchmark host and verify the drained storage files."""
 import argparse
 from collections import Counter
 from contextlib import ExitStack
@@ -62,8 +62,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--result-dir', required=True, type=Path)
     args = parser.parse_args()
-    if ROOT != Path('/data/workspace/Hybrid_Cloud_MP'):
-        parser.error('This test uses the isolated AliYun1 runtime of test_multi_node.py')
+    if not bench.use_isolated_workspace:
+        parser.error('Set HYBRID_BENCHMARK_WORKSPACE to the repository on the benchmark host')
     args.result_dir.mkdir(parents=True, exist_ok=False)
     storage_config = json.loads((ROOT / 'config/storage_node_config.json').read_text())
     storage_config['local_storage_node']['wal_preallocate_size'] = '32MB'
@@ -86,11 +86,12 @@ def main():
         subprocess.run(['c++', '-std=c++17', '-O2', '-I.', '-Icommon', '-Icore', '-Iworkload',
                         'tests/integration/verify_native_oltp.cc', '-o', binary], cwd=ROOT, check=True)
 
-        def run_and_check(root, case, mode, settings, fingerprint):
-            run(root, case, mode, settings, fingerprint)
+        def run_and_check(root, case, mode, settings, fingerprint, **kwargs):
+            metadata = run(root, case, mode, settings, fingerprint, **kwargs)
             # The driver has drained redo and stopped storage. Check before it releases the case directory.
             verify(Path(bench.plan.result_path(root, case, mode)), Path(bench.remote_build_dir) / 'storage_server',
                    binary, case, settings, mode)
+            return metadata
 
         overrides.enter_context(patch.multiple(bench, run_settings=settings, distribute_config_to_node=stage_config,
             run_case_mode=run_and_check, bench_names=['tatp', 'sysbench'], thread_num=2, run_mode='count',
@@ -104,7 +105,7 @@ def main():
             with patch.multiple(bench, use_zipfian=zipf, write_txn_ratios=writes, local_ratios=local, modes=modes,
                                 attempt_num_by_bench=dict(bench.attempt_num_by_bench,
                                                           tatp=300 if zipf else 90, sysbench=75 if zipf else 40)):
-                bench.main(['--result-dir', str(args.result_dir / label)])
+                bench.main(['--result-dir', str(args.result_dir / label), '--drain-storage-replay'])
 
 
 if __name__ == '__main__':

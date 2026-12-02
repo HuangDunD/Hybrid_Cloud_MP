@@ -181,7 +181,7 @@ Pending 立即释放和获准的缓冲池淘汰，都通过现有释放请求捎
 | --- | --- | --- |
 | lazy_acquire | read / write / upgrade；success | 本次 Fetch 发起了权限申请，包含本地等待、协调、推页或存储读页，不等于纯网络迁移 |
 | lazy_local | read / write；success | 本次 Fetch 未发起权限申请，仍可能等待其他本地线程完成获取或释放 latch |
-| remote_fetch | read / write；success / conflict | 发起端 GetDataItem 调用与原有远程访问计时一致，含返回后的数据提取；不含外层收到冲突后的 WaitForLock 等待 |
+| remote_fetch | read / write；success / conflict | 发起端 GetDataItem 调用与原有远程访问计时一致，含返回后的数据提取；不含外层收到冲突后的处理 |
 
 Lazy 的两类成本均排除 Commit 阶段，与持有访问计数一致；包括 Begin、Execute、Abort 和未标记阶段。
 `count`、`total_ns` 是包含预热的模型累计观测；`recent_ms` 是逐次 EWMA，使用已有 `ewma_alpha`，
@@ -316,7 +316,7 @@ Lazy、2PC 和 mix 的事务均向 `remote_server` 获取时间戳。每笔事�
 | --- | --- |
 | 写入 | `undo_begin` 开启或复用事务的 undo 段，`undo_admit` 检查或预留容量，`undo_append` 追加旧版本，`undo_redo_enqueue` 为 undo 页生成 redo 并入队，`undo_page_apply` 更新页并标脏，`undo_seal` 封口 |
 | 读历史 | `mvcc_visible` 完整的版本可见性解析，`undo_history_step` 向前走一个版本，`undo_read` 读取一条 undo 记录，含历史读和回滚 |
-| 回滚 | `undo_rollback_step` 撤销一条 Lazy 写入，`undo_rollback_read` 是其中读取旧版本的时间 |
+| 回滚 | `undo_rollback_step` 统计主动沿事务链撤销或 Lazy 接手写者缓存未命中后沿行链恢复的一步。本地镜像恢复和缓存命中不走 undo 链。`undo_rollback_read` 仅统计主动沿事务链读取的时间，接手写者的行链读取计入 `undo_read`。 |
 | 页与 WAL | `undo_fetch` 获取 undo 页，包含本地命中和取权限；`undo_wal_wait` 统计脏 undo 页交接或淘汰时的 WAL 等待，原始次数字段为 `undo_wal_waits` |
 | 存储回放 | `storage_undo_redo` 提交 undo 页 redo 给回放器，包含当场完成的应用；`storage_undo_validate` 在回放行更新时验证它引用的 undo 记录。原始值在 `storage/storage_timing_stats.txt` |
 
@@ -391,7 +391,7 @@ execution_path_timing 对 eager/lazy/2pc/single/mix_lazy/mix_2pc 分别统计，
 **各行除以本路径的完整尝试数**，包含执行期回滚。outcome_latency 则按成功/回滚各自的数目计算。
 execution_path_timing 放在 commit_path_stats 之后、混合策略统计之前，便于对照 MIX 的实际执行路径。
 page_access_stats 只展示操作总次数及每次事务尝试的平均次数（包括回滚），不再重复展示时间；耗时见 time_details。
-报告在 run_settings 后依次展示 node_throughput、outcome_latency、txn_time_breakdown、time_details、page_access_stats、lock_wait_stats，再展示页面持有、提交路径、混合策略及日志统计。txn_summary、throughput_summary 和 node_summary 放在末尾供核对总量。
+报告在 run_settings 后依次展示 node_throughput、outcome_latency、txn_time_breakdown、time_details、page_access_stats，再展示页面持有、提交路径、混合策略及日志统计。txn_summary、throughput_summary 和 node_summary 放在末尾供核对总量。
 路径在事务收尾时按实际选择确定；mix_2pc 不等于一定执行多参与者 Prepare。
 每条路径也单独列出 other_ms，避免把未落在 DTX 方法里的业务时间遗漏。
 
@@ -498,7 +498,7 @@ AUTO_BOOTSTRAP=0 沿用原脚本的含义：使用已部署的程序，跳过部
 
 2026-10-22 已在真实集群验证提交 99837f2：31 上完整构建 compute_server、storage_pool、
 remote_node，部署到 31/32/33 三个计算节点与 34 存储/元信息节点。
-采用 YCSB lazy、每节点 2 个线程、generate_log=0、lock_mode=0：
+采用 YCSB lazy、每节点 2 个线程、generate_log=0：
 
 - 时间模式：各节点测量 10 秒，约每 2 秒输出 TPS，全部自然结束并返回 0。
   窗口内提交 9749 笔，收尾另完成 6 笔；节点窗口 TPS 之和为 974.9。
@@ -506,30 +506,30 @@ remote_node，部署到 31/32/33 三个计算节点与 34 存储/元信息节点
 - 数量模式：每线程 100 次，各节点均完成 200 次尝试，全部正常结束。
 - 再次续跑已完成的时间计划，直接跳过，没有重启集群。
 
-服务器结果位于 /root/hcy/Hybrid_Cloud_MP/result/timed_smoke_20261022 和
+服务器结果位于 result/timed_smoke_20261022 和
 count_smoke_20261022。以上为功能短测，不代表正式性能结论；本次未验证其他模式、负载、
 开启日志、等待锁策略或中途故障恢复。
 
 ### 2026-11-04 阿里云首次部署与短测
 
-Ali-hybrid运行控制脚本、storage_pool 和 remote_node；
-另外三台主机为计算节点。开发目录为 /data/workspace/Hybrid_Cloud_MP，
-部署目录为 /usr/local/exper/Hybrid_Cloud_MP。
+压测主机运行控制脚本、storage_pool 和 remote_node；
+另外三台主机为计算节点。开发目录为 $PROJECT_ROOT，
+部署目录为 $DEPLOY_ROOT。
 
-首次部署失败的原因是 scp 仅指定父目录，父目录不存在时源码落在 /usr/local/exper 本身，
-构建命令却进入 /usr/local/exper/Hybrid_Cloud_MP/build。脚本已修复为先创建父目录、
+首次部署失败的原因是 scp 仅指定父目录，父目录不存在时源码落在 $DEPLOY_PARENT 本身，
+构建命令却进入 $DEPLOY_ROOT/build。脚本已修复为先创建父目录、
 复制到完整项目路径，再用 cmake -S/-B 创建构建目录。构建输出先读取再等待退出，失败时保留输出尾部。
 开发节点已安装 python3-paramiko 和 sshpass；四台机器原有 BRPC 和编译工具可用。
 
-已通过脚本完成清理、复制、四节点编译、启动、采集全过程。结果保存在 Ali-hybrid：
-/data/workspace/Hybrid_Cloud_MP/result/benchmark_results_20261104_132649。
+已通过脚本完成清理、复制、四节点编译、启动、采集全过程。结果保存在 压测主机：
+result/benchmark_results_20261104_132649。
 YCSB、SmallBank 各运行 Lazy 和新基线 2PC，每节点 2 线程、20 秒，日志开启，
 cornus_prepare_commit=0。四次运行全部 complete，12 份节点结果齐全，计时覆盖率均为 100%。
 短测只验证环境、路径和统计，不作为正式性能结论；当前未验证优化版 2PC。
 
 ### 2026-11-04 四模式时间分解探索（半小时）
 
-本次在 Ali-hybrid 控制的 3 个计算节点上实跑。每节点 8 vCPU / 32 GB；统一 Debug / -O0 构建，日志开启，NO_WAIT，parallel_page_fetch=0，每次测量 20 秒，无预热。基础刷日志间隔 3 ms，批量触发 16、通知阈值 4；存储 group commit 默认等待 150 us。
+本次在 压测主机 控制的 3 个计算节点上实跑。每节点 8 vCPU / 32 GB；统一 Debug / -O0 构建，日志开启，NO_WAIT，parallel_page_fetch=0，每次测量 20 秒，无预热。基础刷日志间隔 3 ms，批量触发 16、通知阈值 4；存储 group commit 默认等待 150 us。
 
 模式定义：2pc 是已经前置完整 Prepare 写集、取消多写参与者 Commit 结束日志等待的新基线；2pc-cornus 使用相同 Prepare，但取消协调者 Backup 决议日志；2pc-cornus-opt 进一步使用存储 AllPrepared 通知。两种 Cornus 都是正常路径原型，没有补齐 LogOnce、故障恢复或接管。单写参与者路径不变。
 
@@ -583,7 +583,7 @@ cornus_prepare_commit=0。四次运行全部 complete，12 份节点结果齐全
 TPS 没有提高（4777.20 → 4686.45）。阶段平均值必须与回滚率、成功吞吐共同解释。
 敏感性组完成后，开发目录的原始 JSON 已原样恢复，基础刷日志间隔仍为 3 ms。
 
-服务器结果目录（均位于 /data/workspace/Hybrid_Cloud_MP/result）：
+服务器结果目录（均位于 $PROJECT_ROOT/result）：
 
 - `protocol_compare_20261104_t10`
 - `protocol_compare_20261104_t10_flush1`
@@ -643,7 +643,7 @@ TPS 没有提高（4777.20 → 4686.45）。阶段平均值必须与回滚率、
 
 下一步优先固定 AutoPL 环境，在 YCSB 10 线程 θ=0.6 上重复普通 Cornus 与通知版，分析 compute 端批次形成时间、storage RPC/落盘等待和 AllPrepared 后至最终 Commit 的等待。先解释合批差异，再决定是否修改协议；不要继续用单次吞吐差直接判断通知机制优劣。两种 Cornus 仍仅验证正常路径，故障恢复边界同上。
 
-结果保存在本地及 Ali-hybrid 的对应 result/ 目录：
+结果保存在本地及 压测主机 的对应 result/ 目录：
 
 - protocol_compare_autopl_20261104_t2：8 次低并发原始统计。
 - protocol_compare_autopl_20261104_t10：16 次高并发原始统计。
@@ -677,7 +677,7 @@ PostgreSQL 对照：
 - wal_writer_delay 是后台 WAL writer 的调度周期；commit_delay 是刷盘前主动合批的可选延迟，默认 0，设置为正时还受 commit_siblings 等条件约束。两个参数不能混用。
 - commit_delay=0 仍可以自然 group commit：一次 I/O 期间到达的其他请求可以被后续批次覆盖，或已经被同一次刷新覆盖，不必为每个事务单独执行一次 fsync。
 
-来源：[PG 16 WAL 参数](https://www.postgresql.org/docs/16/runtime-config-wal.html)、[PG 16 group commit 说明](https://www.postgresql.org/docs/16/wal-configuration.html)、[官方 XLogFlush 源码](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/access/transam/xlog.c)。本地源码：/Users/hcy/D/postgresql-16.2-fastlog/src/backend/access/transam/xlog.c:2555。
+来源：[PG 16 WAL 参数](https://www.postgresql.org/docs/16/runtime-config-wal.html)、[PG 16 group commit 说明](https://www.postgresql.org/docs/16/wal-configuration.html)、[官方 XLogFlush 源码](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/access/transam/xlog.c)。本地源码：postgresql-16.2-fastlog/src/backend/access/transam/xlog.c:2555。
 
 建议修改边界（尚未实施）：
 
@@ -706,7 +706,7 @@ PostgreSQL 对照：
 
 协议区别没有消除：Lazy 等待自己的结束记录；基础 2PC 保留 Prepare/Backup；Cornus 跳过 Backup；通知版仍走存储持久投票通知。Prepared Commit 的参与者结束日志仍沿用原有不等待方式，没有人为追加一个持久化阶段。共享的服务承诺是“等待的目标已真实持久化”，并不要求四种模式每事务产生同样条数、同样字节数或同样轮数的日志。
 
-真实服务器验证：Ali-hybrid 为 storage_pool + remote_node，另外三台主机为计算节点；沿用 AutoPL、Debug 构建、日志开启、NO_WAIT 和每节点单协程配置。
+真实服务器验证：压测主机 为 storage_pool + remote_node，另外三台主机为计算节点；沿用 AutoPL、Debug 构建、日志开启、NO_WAIT 和每节点单协程配置。
 
 - 四节点真实环境编译通过。常规矩阵 24/24 次运行完成：YCSB/SmallBank，2 线程 θ=0.6，以及 10 线程 θ=0.6/0.95，各自四模式、每节点 20 秒。三节点统计覆盖率均为 100%。
 - 每次运行后扫描存储端实际 LOG_FILE，跳过 16 字节文件头，校验记录边界、节点编号和每节点严格递增的 LSN。24 次合计 38,662,725 条日志全部通过；这是实际并发运行的检查，不等于对所有线程交错的形式证明。
@@ -841,7 +841,7 @@ PostgreSQL 对照：
 
 开发机运行 storage_pool 和 remote_node，另外三台主机分别运行 compute 0、1、2。四台主机均使用 eth0 管理、eth1（ERI）运行实验。
 
-四台均为 Ubuntu 22.04、ecs.g9i.2xlarge。新增 ERI 后，在 `/etc/netplan/60-hcmp-erdma.yaml` 为 eth1 启用 DHCP，并为另外三个实验 IP 配置走 eth1 的 /32 路由。辅助网卡不接管默认路由和 DNS。TCP 与 RDMA 对照均使用相同实验 IP；SSH 也可经这些私网地址访问，原 Ali-hybrid 管理入口继续可用。
+四台均为 Ubuntu 22.04、ecs.g9i.2xlarge。新增 ERI 后，在 `/etc/netplan/60-hcmp-erdma.yaml` 为 eth1 启用 DHCP，并为另外三个实验 IP 配置走 eth1 的 /32 路由。辅助网卡不接管默认路由和 DNS。TCP 与 RDMA 对照均使用相同实验 IP；SSH 也可经这些私网地址访问，原 压测主机 管理入口继续可用。
 
 运行条件：
 

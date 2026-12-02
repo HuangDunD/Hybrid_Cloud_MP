@@ -35,7 +35,7 @@
 
 #define LISTEN_PORT_BEGIN 9095
 
-// 供 run.cc 汇总输出锁等待统计（WAIT_DETECT）用的全局句柄
+// 供 run.cc 汇总输出运行统计用的全局句柄
 ComputeServer* g_compute_server = nullptr;
 std::atomic<uint64_t> tx_id_generator;
 
@@ -112,33 +112,6 @@ static void ResetBenchmarkStats(ComputeServer* server) {
   global_backup_log_count = 0;
 }
 
-static void LoadLockWaitConfig(const std::string& config_file) {
-  auto json_config = JsonConfig::load_file(config_file);
-  auto local_compute_node = json_config.get("local_compute_node");
-  auto lock_mode = local_compute_node.get("lock_mode");
-  if (lock_mode.exists() && lock_mode.is_int64()) {
-    int mode = (int)lock_mode.get_int64();
-    // 目前只支持两种：NO_WAIT + WAIT_DETECT
-    if (mode != NO_WAIT && mode != WAIT_DETECT) {
-      std::cerr << "[warn] unsupported lock_mode = " << mode << " in " << config_file
-                << ", fallback to WAIT_DETECT" << std::endl;
-      assert(false);
-    }
-    LOCK_MODE = mode;
-  }
-  auto wait_timeout = local_compute_node.get("lock_wait_timeout_ms");
-  if (wait_timeout.exists() && wait_timeout.is_int64()) {
-    LOCK_WAIT_TIMEOUT_MS = (int)wait_timeout.get_int64();
-  }
-  auto check_interval = local_compute_node.get("deadlock_check_interval_ms");
-  if (check_interval.exists() && check_interval.is_int64()) {
-    DEADLOCK_CHECK_INTERVAL_MS = (int)check_interval.get_int64();
-  }
-  std::cout << "LOCK_MODE = " << LOCK_MODE << " (0=NO_WAIT,1=WAIT_DETECT)"
-            << " , deadlock_check_interval_ms = " << DEADLOCK_CHECK_INTERVAL_MS
-            << " , lock_wait_timeout_ms(watchdog) = " << LOCK_WAIT_TIMEOUT_MS << std::endl;
-}
-
 void Handler::ConfigureComputeNodeRunSQL(){
   // 配置节点数量
   std::string config_file = "../../config/compute_node_config.json";
@@ -155,7 +128,6 @@ void Handler::ConfigureComputeNodeRunSQL(){
     PARALLEL_PAGE_FETCH = (int)parallel_page_fetch.get_int64();
   }
 
-  LoadLockWaitConfig(config_file);
   // 目前 SQL 模式只支持 lazy_release 策略
   SYSTEM_MODE = 1;
 }
@@ -232,7 +204,6 @@ void Handler::ConfigureComputeNodeRunBench(int argc, char* argv[]) {
   if (parallel_page_fetch.exists() && parallel_page_fetch.is_int64()) {
     PARALLEL_PAGE_FETCH = (int)parallel_page_fetch.get_int64();
   }
-  LoadLockWaitConfig(config_file);
 
   
   std::cout << "SYSTEM_MODE = " << SYSTEM_MODE << "\n";
@@ -378,9 +349,6 @@ void Handler::StartDatabaseSQL(node_id_t node_id , int thread_num, int sys_mode 
   }, compute_server);
   bvar::PassiveStatus<uint64_t> sql_heap_evictions("sql_heap_evictions", [](void* s) -> uint64_t {
       return static_cast<ComputeServer*>(s)->main_data_evictions_.load();
-  }, compute_server);
-  bvar::PassiveStatus<uint64_t> sql_writer_queue_depth_max("sql_writer_queue_depth_max", [](void* s) -> uint64_t {
-      return static_cast<ComputeServer*>(s)->lock_wait_mgr()->stat_wq_depth_max.load();
   }, compute_server);
   // The SQL mode has no benchmark warm-up phase. Make sure this node's RPC
   // server (used by create-table notifications and page-lock RPCs) is live
@@ -538,7 +506,6 @@ void Handler::StartInteractiveBench(node_id_t node_id , int thread_num , int sys
   if (parallel_page_fetch.exists() && parallel_page_fetch.is_int64()) {
     PARALLEL_PAGE_FETCH = (int)parallel_page_fetch.get_int64();
   }
-  LoadLockWaitConfig(config_filepath);   // 锁等待配置（与 benchmark/SQL 入口一致）
 
   assert(node_id >= 0 && node_id < machine_num);
   tx_id_generator = 0;
@@ -972,10 +939,10 @@ void Handler::GenThreads(std::string bench_name) {
   }
   if (is_shutdown_coordinator) {
     std::cout << "[Benchmark drain] Node " << machine_id
-              << ": waiting for storage to replay durable WAL and flush pages" << std::endl;
+              << ": all nodes finished, requesting storage shutdown" << std::endl;
     if (!compute_server->ShutdownStorageServer()) {
       LOG(ERROR) << "Fail to shutdown storage server";
-      std::abort(); // failed replay/drain cannot produce a successful experiment
+      std::abort();
     }
     std::cout << "[Benchmark drain] Node " << machine_id
               << ": storage shutdown complete, shutting down remote server" << std::endl;

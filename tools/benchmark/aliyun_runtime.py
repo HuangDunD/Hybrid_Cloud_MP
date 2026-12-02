@@ -1,16 +1,21 @@
-"""Run the benchmark from AliYun1 with a fresh database per case on the workspace disk."""
+"""Run a fresh database per case on the benchmark host's workspace disk."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import errno
 import fcntl
+import gzip
 import hashlib
 import logging
+import math
 import os
 from pathlib import Path
+import re
 import shlex
+import signal
 import shutil
 import subprocess
 import tempfile
+import threading
 
 
 # This fragment is also executed on the compute hosts. /proc/<pid>/exe identifies
@@ -66,12 +71,57 @@ def link_image(source, target):
         shutil.copy2(source, target)
 
 
+GIB = 1024**3
+# Leave room for undo/data growth at startup and for an orderly abort during a run.
+START_HEADROOM = 4 * GIB
+RUN_HEADROOM = 2 * GIB
+
+
+def wal_startup_bytes(settings):
+    config = settings['config']
+    nodes = len(config['compute_node_config.json']['remote_compute_nodes']['remote_compute_node_ips'])
+    size = config['storage_node_config.json']['local_storage_node'].get('wal_preallocate_size', '0MB')
+    match = re.fullmatch(r'\s*(.+?)\s*(kB|MB|GB)\s*', size)
+    if not match:
+        raise ValueError(f'Invalid wal_preallocate_size: {size!r}')
+    amount = float(match[1]) * {'kB': 1024, 'MB': 1024**2, 'GB': GIB}[match[2]]
+    if not math.isfinite(amount) or amount < 0:
+        raise ValueError(f'Invalid wal_preallocate_size: {size!r}')
+    segment = 16 * 1024**2
+    return nodes * max(2, ((int(amount) + segment - 1) // segment)) * segment
+
+
+def check_space(directory, required=RUN_HEADROOM):
+    free = shutil.disk_usage(directory).free
+    if free < required:
+        raise OSError(errno.ENOSPC, f'Benchmark paused: {free/GIB:.2f} GiB available, '
+                      f'{required/GIB:.2f} GiB required', str(directory))
+
+
+def compress_page_details(report):
+    for node in report.glob('node[0-9]*'):
+        for name in ('page_cost.tsv', 'page_cost_prewarm.tsv', 'page_hold.tsv', 'gplm_page_hold.tsv'):
+            source = node / name
+            if not source.is_file():
+                continue
+            archive = node / (name + '.gz')
+            pending = node / (name + '.gz.tmp')
+            try:
+                with source.open('rb') as raw, gzip.open(pending, 'wb', compresslevel=1) as out:
+                    shutil.copyfileobj(raw, out)
+                pending.replace(archive)
+                source.unlink()
+            finally:
+                pending.unlink(missing_ok=True)
+
+
 @contextmanager
-def wal_batch_trace(report, enabled):
+def wal_batch_trace(report, enabled, trace_root):
     if not enabled:
         yield None
         return
-    with tempfile.TemporaryDirectory(dir='/dev/shm', prefix='benchmark-wal.') as directory:
+    trace_root.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=trace_root) as directory:
         trace = Path(directory) / 'batches'
         yield trace
         archive = report / 'storage/wal-batches.trace.zst'
@@ -106,14 +156,63 @@ def execution(b, result_dir):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError('Another benchmark is using the AliYun1 cluster') from None
-        slot = Path(tempfile.mkdtemp(prefix='multi-node.', dir=scratch))
-        logging.info('Benchmark runtime %s, results %s', slot, result_dir)
-        # Explicit result locations outside the checkout's default result root
-        # keep their entire output at the requested location.
-        compute_hash = hashlib.sha256(compute.read_bytes()).hexdigest()
+            raise RuntimeError('Another benchmark is using this cluster') from None
+        # One private slot per result directory. A resume can reap its own orphan
+        # processes and WAL even after SIGKILL, without touching another plan.
+        result_dir = Path(result_dir).resolve()
+        key = hashlib.sha256(os.fsencode(result_dir)).hexdigest()[:32]
+        slot = scratch / ('plan-' + key)
+        trace_root = Path('/dev/shm') / ('hybrid-benchmark-' + key)
+        runtime = slot / 'case'
+        runtime_build = runtime / 'build'
+        binary = runtime_build / 'compute_server/compute_server'
         cached = slot / 'compute_server'
+        marker = slot / 'report'
+        logging.info('Benchmark runtime %s, results %s', slot, result_dir)
+        compute_hash = hashlib.sha256(compute.read_bytes()).hexdigest()
         q = shlex.quote
+
+        def stop_compute(client):
+            remote(client, shlex.join(['python3', '-c', _STOP_OWNED, str(binary)]))
+
+        def clear_node(node, target):
+            with closing(b.ssh_client(*node)) as client:
+                stop = shlex.join(['python3', '-c', _STOP_OWNED, str(binary)])
+                remote(client, f'if test -d {q(str(target))}; then {stop} && rm -rf -- {q(str(target))}; fi')
+
+        def clear_local(target):
+            if not target.exists():
+                return
+            report = None
+            if marker.is_file():
+                candidate = (result_dir / marker.read_text()).resolve()
+                if result_dir in candidate.parents:
+                    report = candidate
+            if runtime.exists():
+                subprocess.run(['python3', '-c', _STOP_OWNED,
+                                *(str(runtime_build/name) for name in servers)], check=True)
+            # Keep the boot logs open while unlinking the WAL and undo. Even a
+            # full filesystem can then write the diagnostics and failed status.
+            with ExitStack() as files:
+                logs = {}
+                if report:
+                    for service, log in [('storage_server', 'storage_boot.log'), ('remote_server', 'remote_boot.log')]:
+                        source = runtime_build / service / log
+                        if source.is_file():
+                            logs[log] = files.enter_context(source.open('rb'))
+                shutil.rmtree(target)
+                if logs:
+                    (report / 'storage').mkdir(parents=True, exist_ok=True)
+                    for name, source in logs.items():
+                        with (report / 'storage' / name).open('wb') as dest:
+                            shutil.copyfileobj(source, dest)
+            marker.unlink(missing_ok=True)
+
+        def clear(target):
+            try:
+                parallel(lambda node: clear_node(node, target), nodes)
+            finally:
+                clear_local(target)
 
         def stage(node):
             with closing(b.ssh_client(*node)) as client:
@@ -126,17 +225,14 @@ def execution(b, result_dir):
                     raise RuntimeError(f'Compute binary transfer failed on {node[0]}')
 
         def run_case(root, case, mode, settings, fingerprint):
-            runtime = Path(tempfile.mkdtemp(prefix=f"case-{case['case_id']:03d}.", dir=slot))
-            runtime_build = runtime / 'build'
-            binary = runtime_build / 'compute_server/compute_server'
-            report = Path(b.plan.result_path(root, case, mode))
+            report = Path(b.plan.result_path(root, case, mode)).resolve()
+            check_space(scratch, wal_startup_bytes(settings) + START_HEADROOM)
+            check_space(result_dir)
+            marker.write_text(str(report.relative_to(result_dir)))
             logging.info('Case runtime %s, report %s', runtime, report)
             b.remote_workspace = str(runtime)
             b.remote_build_dir = str(runtime_build)
             b.compute_server_build_dir = str(binary.parent)
-
-            def stop_compute(client):
-                remote(client, shlex.join(['python3', '-c', _STOP_OWNED, str(binary)]))
 
             def prepare(node):
                 with closing(b.ssh_client(*node)) as client:
@@ -153,59 +249,44 @@ def execution(b, result_dir):
                                 remote(client, f'mkdir -p {q(str(target.parent))}')
                                 sftp.put(str(source), str(target))
 
-            def stop_node(node):
-                with closing(b.ssh_client(*node)) as client:
-                    stop_compute(client)
-
-            active = subprocess.check_output(_ACTIVE, shell=True, text=True).strip()
-            if active:
-                raise RuntimeError(f'AliYun1 already running database services: {active}')
-            for name in servers:
-                link_image(build/name, runtime_build/name)
-            if case['workload'] == 'tpcc':
-                (runtime/'config').mkdir()
-                shutil.copy2(workspace/'config/tpcc_config.json', runtime/'config')
-                (runtime/'workload').symlink_to(workspace/'workload', target_is_directory=True)
-            parallel(prepare, nodes)
-            b.ensure_compute_killed = stop_compute
-            with wal_batch_trace(report, settings.get('trace_wal_batches', False)) as trace:
+            with wal_batch_trace(report, settings.get('trace_wal_batches', False), trace_root) as trace:
                 try:
-                    if trace is None:
-                        b.run_case_mode(root, case, mode, settings, fingerprint)
-                    else:
-                        b.run_case_mode(root, case, mode, settings, fingerprint, wal_batch_trace=trace)
-                    if not b.plan.complete(root, case, mode, fingerprint):
-                        raise RuntimeError(f'Incomplete results in {report}')
+                    active = subprocess.check_output(_ACTIVE, shell=True, text=True).strip()
+                    if active:
+                        raise RuntimeError(f'The benchmark host is already running database services: {active}')
+                    for name in servers:
+                        link_image(build/name, runtime_build/name)
+                    if case['workload'] == 'tpcc':
+                        (runtime/'config').mkdir()
+                        shutil.copy2(workspace/'config/tpcc_config.json', runtime/'config')
+                        (runtime/'workload').symlink_to(workspace/'workload', target_is_directory=True)
+                    parallel(prepare, nodes)
+                    b.ensure_compute_killed = stop_compute
+                    metadata = b.run_case_mode(root, case, mode, settings, fingerprint, wal_batch_trace=trace)
                 finally:
-                    try:
-                        parallel(stop_node, nodes)
-                    finally:
-                        subprocess.run(['python3', '-c', _STOP_OWNED,
-                                        *(str(runtime_build/name) for name in servers)], check=True)
-                        for name, log in [('storage_server','storage_boot.log'), ('remote_server','remote_boot.log')]:
-                            source = runtime_build / name / log
-                            if source.is_file():
-                                (report / 'storage').mkdir(parents=True, exist_ok=True)
-                                shutil.copy2(source, report / 'storage' / log)
-            # A successful workload has a verified report. Its WAL/undo workspace
-            # can be released before preallocation for the next workload starts.
-            def remove_case(node):
-                with closing(b.ssh_client(*node)) as client:
-                    remote(client, f'rm -rf -- {q(str(runtime))}')
-            parallel(remove_case, nodes)
-            shutil.rmtree(runtime)
+                    clear(runtime)
+            compress_page_details(report)
+            b.plan.atomic_json(report / 'metadata.json', metadata)
+            if not b.plan.complete(root, case, mode, fingerprint):
+                raise RuntimeError(f'Incomplete results in {report}')
 
         original = (b.remote_workspace, b.remote_build_dir, b.compute_server_build_dir,
                     b.ensure_compute_killed, b.isolated_runtime)
-        b.isolated_runtime = True
-        try:
+        with ExitStack() as cleanup:
+            if threading.current_thread() is threading.main_thread():
+                def terminate(signum, frame):
+                    raise SystemExit(128 + signum)
+                cleanup.callback(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, terminate))
+            def restore():
+                (b.remote_workspace, b.remote_build_dir, b.compute_server_build_dir,
+                 b.ensure_compute_killed, b.isolated_runtime) = original
+            cleanup.callback(restore)
+            b.isolated_runtime = True
+            clear(slot)
+            if trace_root.exists():
+                shutil.rmtree(trace_root)
+            slot.mkdir(mode=0o700)
+            cleanup.callback(lambda: trace_root.rmdir() if trace_root.exists() else None)
+            cleanup.callback(clear, slot)
             parallel(stage, nodes)
             yield run_case
-            def remove_slot(node):
-                with closing(b.ssh_client(*node)) as client:
-                    remote(client, f'rm -f -- {q(str(cached))} && rmdir -- {q(str(slot))}')
-            parallel(remove_slot, nodes)
-            slot.rmdir()
-        finally:
-            (b.remote_workspace, b.remote_build_dir, b.compute_server_build_dir,
-             b.ensure_compute_killed, b.isolated_runtime) = original

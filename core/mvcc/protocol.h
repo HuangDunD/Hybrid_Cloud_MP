@@ -36,7 +36,7 @@ struct Recovery {
         Timestamp first_commit_ts = 0;
     };
     using IdRanges = std::map<NodeId, std::vector<Range>>;
-    IdRanges committed;
+    IdRanges committed, aborted;
 };
 struct Context {
     TxnId id;
@@ -73,6 +73,8 @@ public:
     uint64_t PendingTitWaiters() const;
     Timestamp AllocateCommitTs(const Context& context);
     void CertifyRemoteCommit(const Context& context, Timestamp commit_ts);
+    // Publish a durable pre-commit abort while exported snapshots are still draining.
+    void CertifyAbort(const Context& context);
     std::optional<Status> ReadCreatorAt(const TxnId& creator, Timestamp snapshot) const;
     void CacheRemoteTerminal(const TxnId& creator, const Status& status) const;
     // Export pins home until RemoteFinished; one execution lifetime per participant.
@@ -105,7 +107,7 @@ private:
     std::optional<Status> LookupLocked(const TxnId& id) const;
     void Validate(const Context& context) const;
     const std::string epoch_;
-    const Recovery::IdRanges recovered_commits_;
+    const Recovery::IdRanges recovered_commits_, recovered_aborts_;
     const Timestamp recovery_floor_;
     Timestamp legacy_floor_ = 0;
     const NodeId self_;

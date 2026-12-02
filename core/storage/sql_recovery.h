@@ -25,7 +25,7 @@ private:
     struct Writer {
         uint64_t max_id = 0, max_lsn = 0;
         uint32_t max_page = 0;
-        std::set<uint64_t> holders;
+        std::set<uint64_t> holders, aborted;
         std::map<uint64_t, uint64_t> committed; // local id -> commit timestamp (0 for legacy WAL)
     };
     struct Changes {

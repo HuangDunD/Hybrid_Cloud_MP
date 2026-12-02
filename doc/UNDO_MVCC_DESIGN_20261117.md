@@ -1,8 +1,11 @@
 # Undo 与 MVCC 上层设计（上层方案已确认）
 
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
+
+
 上层设计确认日期：2026-11-17；实施状态同步：2026-11-19。原始源码基线为 `09fed8e`，实现位于该基线之上的未提交改动中。本文保留已确认语义、职责、流程和正确性条件；原系统现状及 C 类引用按基线理解，不能当成当前工作区仍未改造。实施状态集中说明如下，D1—D9 不变。
 
-实施拆分、阶段验收及用户要求的 assert/CHECK 编码风格见 [分阶段落地计划](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/doc/UNDO_MVCC_IMPLEMENTATION_PLAN_20261117.md)；接续工作的独立上下文见 [新窗口提示词](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/doc/UNDO_MVCC_NEW_CHAT_PROMPT_20261117.md)。这些文档不改变已确认语义。当前 P0/P1 基础、P2 存储、P3 单节点 Lazy、P4 两节点 Lazy、P5 2PC/mix/Cornus 正常运行路径及 P7 当前范围整体验收已有源码接入并在 AliYun1 实际运行。`mvcc_epoch` 现支持显式 16 字节或由 remote_server 启动时随机生成并共享，用户无需手动设置。P7 的矩阵、命令、性能和未验证项见 [P7 验收报告](UNDO_MVCC_P7_ACCEPTANCE.md)；实际状态以 [实施交接](UNDO_MVCC_IMPLEMENTATION_PROGRESS.md) 顶部为准。跨物理机、3+ 节点、HA 和完整故障恢复仍未验证。
+实施拆分、阶段验收及用户要求的 assert/CHECK 编码风格见 [分阶段落地计划](UNDO_MVCC_IMPLEMENTATION_PLAN_20261117.md)；接续工作的独立上下文见 [新窗口提示词](UNDO_MVCC_NEW_CHAT_PROMPT_20261117.md)。这些文档不改变已确认语义。当前 P0/P1 基础、P2 存储、P3 单节点 Lazy、P4 两节点 Lazy、P5 2PC/mix/Cornus 正常运行路径及 P7 当前范围整体验收已有源码接入并在验证主机实际运行。`mvcc_epoch` 现支持显式 16 字节或由 remote_server 启动时随机生成并共享，用户无需手动设置。P7 的矩阵、命令、性能和未验证项见 [P7 验收报告](UNDO_MVCC_P7_ACCEPTANCE.md)；实际状态以 [实施交接](UNDO_MVCC_IMPLEMENTATION_PROGRESS.md) 顶部为准。跨物理机、3+ 节点、HA 和完整故障恢复仍未验证。
 
 2026-11-19 范围调整：当前版本只追加、保留全部 undo 历史及可见性所需的事务终态，不执行 GC、链截断或 undo 页/槽复用。P5 后直接进入 P7 正确性验收，P7 当前范围已完成；原 P6 回收方案保留为以后可选的空间优化，不是本轮完成 MVCC 的条件。容量耗尽时必须明确拒绝新写并保留在途事务的完成/回滚资源，不能覆盖旧历史；长期保留会增加磁盘占用，可能影响历史读取和回放成本。第 11 节的回收规则仅供未来启用 GC 时使用。
 
@@ -10,7 +13,7 @@
 
 当前方案是：**主数据页原地保存当前版本，旧版本写入独立管理的 undo 页；事务开始时固定 snapshot_scn，按创建事务的提交状态及 commit_scn 沿链找到可见版本；undo redo 与主数据 redo 共用实际写节点的 WAL、批量刷新和持久化等待。** 写事务成功返回前满足所需日志持久化、全事务写入完成及 SCN 同步条件，已有事务的快照不随广播改变。
 
-Oracle RAC 调研后的结论：**全局一致性不要求每笔事务必须向中心单独取号。** 原来的“Begin 保存全局活跃事务集合”方案不再作为本轮可见性规则；集中服务的性能比较保留为研究背景。SCN 协同、提交传播和历史副本的依据及适用边界见 [RAC 调研](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/doc/ORACLE_RAC_MVCC_RESEARCH_20261117.md)。
+Oracle RAC 调研后的结论：**全局一致性不要求每笔事务必须向中心单独取号。** 原来的“Begin 保存全局活跃事务集合”方案不再作为本轮可见性规则；集中服务的性能比较保留为研究背景。SCN 协同、提交传播和历史副本的依据及适用边界见 [RAC 调研](ORACLE_RAC_MVCC_RESEARCH_20261117.md)。
 
 这里的“单版本”指主数据页只放一份当前行，逻辑上仍然存在多个可读版本。用户提出的方向成立，但需要把顺序明确为“先保存旧版本，再覆盖当前行”，并补上事务状态、跨节点可见性、回滚和历史回收四部分。
 
@@ -363,17 +366,17 @@ D1—D9 的上层选择均已确认，当前没有待用户拍板的选项。D5 
 
 以下链接用于解释现状和概念来源，不代表已经选定实现接口。
 
-- [C1：当前读路径与空的历史重建](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/dtx.cc:128)。[当前记录元信息](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/base/data_item.h:14)。
-- [C2：批量时间戳消费](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/dtx.cc:63)。[时间戳服务初始化与分配](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/remote_page_table/timestamp_rpc.h:17)。
-- [C3：Lazy 安装和 2PC 私有副本更新](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/dtx_exe.cc:532)。
-- [C4：Lazy 延迟清锁条件](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/dtx_exe.cc:736)。[内存事务状态](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/lock_wait.h:199)。
-- [C5：Commit/Abort 结束日志](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/dtx_log.cc:26)。[准备与结束记录的现有回放行为](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/storage/logreplay.cc:547)。
-- [C6：按节点保存 WAL 并同步](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/storage/log_manager.cc:19)。[按单页前驱回放](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/storage/logreplay.cc:915)。
-- [C7：参与者持久化 Prepare](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/twopc_server.cc:156)。[当前 Commit 安装、解锁及结束日志等待](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/twopc_server.cc:257)。
-- [C8：Cornus 存储通知正常路径及恢复边界](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/doc/CORNUS_STORAGE_NOTIFY_IMPLEMENTATION_NOTES.md:1)。
-- [C9：日志配置](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/config/compute_node_config.json:22)。[同步等待](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/server.h:1613)。[批量刷新](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/server.h:1866)。[后台唤醒](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/server.h:2150)。[Lazy 淘汰](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/server.h:1272)。[2PC 淘汰](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/server.h:1450)。
-- [C10：TPC-C 现有删除标记路径](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/workload/tpcc/tpcc_txn.cc:513)。[先前负载改造的范围记录](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/doc/TRANSACTION_MODEL_REFACTOR.md:76)。
-- [C11：存储回放写入普通数据页](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/storage/logreplay.cc:417)。[取页前等待目标页回放 LSN](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/storage/storage_rpc.cc:184)。[页面传送前的日志等待](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/server.cc:675)。
+- [C1：当前读路径与空的历史重建](../core/dtx/dtx.cc#L128)。[当前记录元信息](../core/base/data_item.h#L14)。
+- [C2：批量时间戳消费](../core/dtx/dtx.cc#L63)。[时间戳服务初始化与分配](../core/remote_page_table/timestamp_rpc.h#L17)。
+- [C3：Lazy 安装和 2PC 私有副本更新](../core/dtx/dtx_exe.cc#L532)。
+- [C4：Lazy 延迟清锁条件](../core/dtx/dtx_exe.cc#L736)。[内存事务状态](https://github.com/HuangDunD/Hybrid_Cloud_MP/blob/09fed8e0f4f9eb1820e7a856d95f2e4de466ea71/core/dtx/lock_wait.h#L199)。
+- [C5：Commit/Abort 结束日志](../core/dtx/dtx_log.cc#L26)。[准备与结束记录的现有回放行为](../core/storage/logreplay.cc#L547)。
+- [C6：按节点保存 WAL 并同步](../core/storage/log_manager.cc#L19)。[按单页前驱回放](../core/storage/logreplay.cc#L915)。
+- [C7：参与者持久化 Prepare](../compute_server/twopc_server.cc#L156)。[当前 Commit 安装、解锁及结束日志等待](../compute_server/twopc_server.cc#L257)。
+- [C8：Cornus 存储通知正常路径及恢复边界](CORNUS_STORAGE_NOTIFY_IMPLEMENTATION_NOTES.md#L1)。
+- [C9：日志配置](../config/compute_node_config.json#L22)。[同步等待](../compute_server/server.h#L1613)。[批量刷新](../compute_server/server.h#L1866)。[后台唤醒](../compute_server/server.h#L2150)。[Lazy 淘汰](../compute_server/server.h#L1272)。[2PC 淘汰](../compute_server/server.h#L1450)。
+- [C10：TPC-C 现有删除标记路径](../workload/tpcc/tpcc_txn.cc#L513)。[先前负载改造的范围记录](TRANSACTION_MODEL_REFACTOR.md#L76)。
+- [C11：存储回放写入普通数据页](../core/storage/logreplay.cc#L417)。[取页前等待目标页回放 LSN](../core/storage/storage_rpc.cc#L184)。[页面传送前的日志等待](../compute_server/server.cc#L675)。
 - [R1：PostgreSQL 官方文档——事务级快照与并发更新冲突](https://www.postgresql.org/docs/18/transaction-iso.html#XACT-REPEATABLE-READ)。仅用作隔离语义参考，本方案不照搬其主表版本存储方式。
 - [R2：PostgreSQL 官方文档——快照的边界、活跃集合及事务状态](https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-PG-SNAPSHOT)。仅保留为早期候选方案的背景参考，本轮已选择 SCN 路线。
 - [R3：MySQL 官方文档——以 undo 重建历史版本及保留历史的条件](https://dev.mysql.com/doc/refman/8.0/en/innodb-multi-versioning.html)。仅用作版本链与历史保留概念参考。

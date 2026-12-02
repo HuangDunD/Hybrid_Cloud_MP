@@ -338,7 +338,7 @@ bool DTX::TxCommit(){
     assert(false);
   }
   if (commit_status && !compute_server->IsMvccWorkload()) {
-    compute_server->lock_wait_mgr()->PublishTxnStatus(start_ts,
+    compute_server->txn_status()->PublishTxnStatus(start_ts,
         {compute_node_service::TXN_COMMITTED, commit_ts});
   }
   clock_gettime(CLOCK_REALTIME, &end_time);
@@ -381,7 +381,6 @@ bool DTX::TxCommitSingle() {
     assert(rid.page_no_ >= 0);
 
     struct timespec start_time1, end_time1;
-    PendingHandoff lw_handoff = PrepareTupleUnlock(data_item.item_ptr->table_id, rid);
     clock_gettime(CLOCK_REALTIME, &start_time1);
     Page* x_page = compute_server->FetchXPage(data_item.item_ptr->table_id, rid.page_no_, -1, benchmark_stats::Commit);
     char *data = x_page->get_data();
@@ -396,11 +395,7 @@ bool DTX::TxCommitSingle() {
     // 把元组的锁给释放，并标记版本号
     orginal_item->version = commit_ts;
     orginal_item->commitTimeStamp = commit_ts;
-    const bool lw_handed =
-        UnlockTupleWithHandoff(data_item.item_ptr->table_id, rid, orginal_item, start_ts, &lw_handoff);
-    if (!lw_handed) {
-      orginal_item->lock = UNLOCKED;
-    }
+    orginal_item->lock = UNLOCKED;
     // 把改过的信息给写回去
     if (!data_item.value_installed) {
       memcpy(reinterpret_cast<char*>(orginal_item) + sizeof(DataItem), data_item.item_ptr->value, data_item.item_ptr->value_size);
@@ -419,7 +414,6 @@ bool DTX::TxCommitSingle() {
     clock_gettime(CLOCK_REALTIME, &start_time2);
     compute_server->ReleaseXPage(data_item.item_ptr->table_id, rid.page_no_);
     clock_gettime(CLOCK_REALTIME, &end_time2);
-    if (lw_handed) DeliverHandoff(lw_handoff);
 
     if (k == unique_indices.size() - 1) {
       struct timespec log_start, log_end;
@@ -430,8 +424,8 @@ bool DTX::TxCommitSingle() {
     }
   }
 
-  // WAIT_DETECT：本事务锁已全部释放，唤醒等待本事务锁的本地/远程 waiter
-  compute_server->lock_wait_mgr()->FinishTx(start_ts);
+  // 本事务锁已全部释放，注销 TIT 中的活跃身份
+  compute_server->txn_status()->FinishTx(start_ts);
   tx_status = TXStatus::TX_COMMIT;
   return true;
 }
@@ -451,14 +445,12 @@ void DTX::TxAbortWorkLoad() {
     clock_gettime(CLOCK_REALTIME, &start_time);
   UndoWorkloadUpdates();
   if(SYSTEM_MODE == 0 || SYSTEM_MODE == 3){
-    // 按 (table_id, page_no, slot_no) 去重后再解锁。
-    // read_write_set 里同一个元组可能出现多条（例如 YCSB 一次抽 10 个 key 不去重，
-    // 同一个 key 被写位置抽中两次），而解锁会把锁【过户】给下一个等待者：第一次解锁
-    // 之后队列 owner 已经换成接手者，第二次再解同一个元组就会撞上
-    // PrepareHandoff 里的 assert(q.owner_holder_ts == holder_ts)。
+    // 按 (table_id, page_no, slot_no) 去重后再解锁：read_write_set 里同一个元组
+    // 可能出现多条（例如 YCSB 一次抽 10 个 key 不去重，同一个 key 被写位置抽中两次），
+    // 重复解锁会撞上 assert(item->lock == EXCLUSIVE_LOCKED)。
     // commit/2PC 路径一直用 UniqueRWIndices() 去重，这里之前漏了。
     auto unique_indices = UniqueRWIndices();
-    // [DEBUG 日志已关] 这里原来是 abort_begin 取证（rw_size/fetched/unique 统计 + LwTrace）。
+    // [DEBUG 日志已关] 这里原来是 abort_begin 取证（rw_size/fetched/unique 统计）。
     // 恢复调试：把下面这几行取消注释即可。
     // if (LOCK_WAIT_TRACE) {
     //   size_t lw_fetched = 0;
@@ -478,7 +470,6 @@ void DTX::TxAbortWorkLoad() {
 //                "table=", data_item.item_ptr->table_id, "page=", rid.page_no_,
 //                "slot=", rid.slot_no_);
         struct timespec start_time1, end_time1;
-        PendingHandoff lw_handoff = PrepareTupleUnlock(data_item.item_ptr->table_id, rid);
         clock_gettime(CLOCK_REALTIME, &start_time1);
         Page *x_page = compute_server->FetchXPage(data_item.item_ptr->table_id, rid.page_no_, -1, benchmark_stats::Abort);
         char *data = x_page->get_data();
@@ -490,11 +481,7 @@ void DTX::TxAbortWorkLoad() {
 
         // assert(orginal_item->key == data_item.item_ptr->key);
         // assert(orginal_item->lock == EXCLUSIVE_LOCKED);
-        const bool lw_handed =
-            UnlockTupleWithHandoff(data_item.item_ptr->table_id, rid, orginal_item, start_ts, &lw_handoff);
-        if (!lw_handed) {
-          orginal_item->lock = UNLOCKED;
-        }
+        orginal_item->lock = UNLOCKED;
         struct timespec start_time2, end_time2;
         clock_gettime(CLOCK_REALTIME, &start_time2);
 
@@ -503,11 +490,9 @@ void DTX::TxAbortWorkLoad() {
         LLSN page_new_lsn = compute_server->AddUpdateLog(tx_id , orginal_item , &item_key , rid , (char*)orginal_item + sizeof(DataItem) , (RmPageHdr*)data);
         ReleaseXPage(data_item.item_ptr->table_id, rid.page_no_);
         clock_gettime(CLOCK_REALTIME, &end_time2);
-        if (lw_handed) DeliverHandoff(lw_handoff);
       }
     }
-  // WAIT_DETECT：本事务锁已全部释放，唤醒等待本事务锁的本地/远程 waiter
-  compute_server->lock_wait_mgr()->FinishTx(start_ts);
+  compute_server->txn_status()->FinishTx(start_ts);
     struct timespec abort_log_start_time, abort_log_end_time;
     clock_gettime(CLOCK_REALTIME, &abort_log_start_time);
     TxAbortOver();
@@ -528,7 +513,7 @@ void DTX::TxAbortWorkLoad() {
   }else {
     assert(false);
   }
-  compute_server->lock_wait_mgr()->PublishTxnStatus(start_ts,
+  compute_server->txn_status()->PublishTxnStatus(start_ts,
       {compute_node_service::TXN_ABORTED, 0});
   tx_status = TXStatus::TX_ABORT;
   clock_gettime(CLOCK_REALTIME, &end_time);
@@ -627,7 +612,6 @@ void DTX::Tx2PCCommitLocal(){
     assert(node_id == compute_server->get_node()->getNodeID());
 
     struct timespec start_time1, end_time1;
-    PendingHandoff lw_handoff = PrepareTupleUnlock(data_item.item_ptr->table_id, rid);
     clock_gettime(CLOCK_REALTIME, &start_time1);
     Page* page = nullptr;
     if (SYSTEM_MODE == 2){
@@ -656,11 +640,7 @@ void DTX::Tx2PCCommitLocal(){
 
     memcpy(tuple + sizeof(itemkey_t) + sizeof(DataItem) , data_item.item_ptr->value , data_item.item_ptr->value_size);
     item->commitTimeStamp = commit_ts;
-    const bool lw_handed =
-        UnlockTupleWithHandoff(data_item.item_ptr->table_id, rid, item, start_ts, &lw_handoff);
-    if (!lw_handed) {
-      item->lock = UNLOCKED; // unlock the data
-    }
+    item->lock = UNLOCKED; // unlock the data
 
     item->value = (uint8_t*)reinterpret_cast<char*>(item) + sizeof(DataItem);
     page->set_dirty(true);
@@ -673,15 +653,13 @@ void DTX::Tx2PCCommitLocal(){
     }else {
       compute_server->rpc_lazy_release_x_page(data_item.item_ptr->table_id , rid.page_no_);
     }
-    if (lw_handed) DeliverHandoff(lw_handoff);
 
     if (k == unique_indices.size() - 1){
       // 刷一个事务结束的日志下去，同时等待这个事务相关的日志全部落盘
       TxCommitOver();
     }
   }
-  // WAIT_DETECT：本事务锁已全部释放，唤醒等待本事务锁的本地/远程 waiter
-  compute_server->lock_wait_mgr()->FinishTx(start_ts);
+  compute_server->txn_status()->FinishTx(start_ts);
 }
 
 void DTX::Tx2PCCommitAll(){
@@ -705,8 +683,8 @@ void DTX::Tx2PCCommitAll(){
   // 同步提交
   two_latency_c = compute_server->Commit_2pc(node_data_map, tx_id, commit_ts, true);
 #endif
-  // WAIT_DETECT：本事务锁已全部释放，唤醒等待本事务锁的本地/远程 waiter
-  compute_server->lock_wait_mgr()->FinishTx(start_ts);
+  // 本事务锁已全部释放，注销 TIT 中的活跃身份
+  compute_server->txn_status()->FinishTx(start_ts);
   return;
 }
 
@@ -718,7 +696,6 @@ void DTX::Tx2PCAbortLocal(){
     Rid rid = RidForUnlock(data_item.item_ptr->table_id , item_key);
     node_id_t node_id = compute_server->get_node_id_by_page_id(data_item.item_ptr->table_id , rid.page_no_);
 
-    PendingHandoff lw_handoff = PrepareTupleUnlock(data_item.item_ptr->table_id, rid);
     Page* page = nullptr;
     if (SYSTEM_MODE == 2){
       assert(node_id == compute_server->get_node()->getNodeID());
@@ -741,11 +718,7 @@ void DTX::Tx2PCAbortLocal(){
     item->value = (uint8_t*)reinterpret_cast<char*>(item) + sizeof(DataItem);
     assert(item->lock == EXCLUSIVE_LOCKED);
     // don't write the data
-    const bool lw_handed =
-        UnlockTupleWithHandoff(data_item.item_ptr->table_id, rid, item, start_ts, &lw_handoff);
-    if (!lw_handed) {
-      item->lock = UNLOCKED; // unlock the data
-    }
+    item->lock = UNLOCKED; // unlock the data
 
     page->set_dirty(true);
     LLSN page_new_lsn = compute_server->AddUpdateLog(tx_id , item , &item_key , rid , (char*)item + sizeof(DataItem) , (RmPageHdr*)(data));
@@ -755,11 +728,9 @@ void DTX::Tx2PCAbortLocal(){
     }else {
       compute_server->rpc_lazy_release_x_page(data_item.item_ptr->table_id, rid.page_no_);
     }
-    if (lw_handed) DeliverHandoff(lw_handoff);
   }
 
-  // WAIT_DETECT：本事务锁已全部释放，唤醒等待本事务锁的本地/远程 waiter
-  compute_server->lock_wait_mgr()->FinishTx(start_ts);
+  compute_server->txn_status()->FinishTx(start_ts);
   TxAbortOver();
 }
 
@@ -780,7 +751,7 @@ void DTX::Tx2PCAbortAll(){
   // 同步abort
   compute_server->Abort_2pc(node_data_map, tx_id, true);
 #endif
-  // WAIT_DETECT：本事务锁已全部释放，唤醒等待本事务锁的本地/远程 waiter
-  compute_server->lock_wait_mgr()->FinishTx(start_ts);
+  // 本事务锁已全部释放，注销 TIT 中的活跃身份
+  compute_server->txn_status()->FinishTx(start_ts);
   return;
 }

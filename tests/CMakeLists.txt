@@ -18,24 +18,6 @@ target_link_libraries(cache_consistency_test
     readline
 )
 
-# 元组锁等待 / 死锁检测（WAIT_DETECT）单元测试：组件级 + 进程内端到端
-add_executable(lock_wait_test
-    test_cases/lock_wait_test/lock_wait_test_main.cc
-)
-
-target_link_libraries(lock_wait_test
-    global
-    core
-    ${BRPC_LIB}
-    ${DYNAMIC_LIB}
-    z
-)
-
-find_program(GOLD_LINKER NAMES ld.gold)
-if(GOLD_LINKER)
-    target_link_options(lock_wait_test PRIVATE "LINKER:-fuse-ld=gold")
-endif()
-
 add_executable(fsm_layout_test test_cases/fsm_layout_test.cc)
 target_link_libraries(fsm_layout_test storage load_table core global ${BRPC_LIB} ${DYNAMIC_LIB})
 
@@ -96,4 +78,7 @@ add_executable(mvcc_cluster_test test_cases/mvcc_cluster_test.cc)
 target_link_libraries(mvcc_cluster_test lazy_mvcc mvcc_publication ${BRPC_LIB} ${DYNAMIC_LIB})
 
 add_executable(sql_mvcc_replay_check test_cases/sql_mvcc_replay_check.cc)
-target_link_libraries(sql_mvcc_replay_check lazy_mvcc mvcc_publication ${BRPC_LIB} ${DYNAMIC_LIB})
+target_link_libraries(sql_mvcc_replay_check lazy_mvcc mvcc_publication storage ${BRPC_LIB} ${DYNAMIC_LIB})
+
+add_executable(lazy_page_queue_test test_cases/lazy_page_queue_test.cc)
+target_link_libraries(lazy_page_queue_test global core ${BRPC_LIB} ${DYNAMIC_LIB})

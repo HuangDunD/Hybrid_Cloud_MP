@@ -160,7 +160,7 @@ void TwoPCServiceImpl::GetDataItem(::google::protobuf::RpcController* controller
             // 若在检查锁之前登记，冲突路径（未拿锁就 abort）会让 active_txs_ 永久泄漏，
             // 而协调者的 Abort 只遍历 is_fetched 的写项，永远不会来 FinishTx。
             // 登记必须放在 ReleaseXPage 之前：等待方只有拿到页所有权后才能读到锁。
-            server->lock_wait_mgr()->OnTxnBegin(start_ts);
+            server->txn_status()->OnTxnBegin(start_ts);
             page->set_dirty(true);
             response->set_data(data, PAGE_SIZE);
 
@@ -207,11 +207,7 @@ void TwoPCServiceImpl::WriteDataItem(::google::protobuf::RpcController* controll
     assert(request->data().size() == file_hdr->record_size_);
     char* write_remote_data = (char*)request->data().c_str();
 
-    PendingHandoff lw_handoff;
-    Page* page = server->FetchXPageForUnlock(
-        table_id, Rid{page_id, slot_id}, &lw_handoff,
-        [&] { return server->local_fetch_x_page(table_id, page_id); },
-        [&] { server->local_release_x_page(table_id, page_id); });
+    Page* page = server->local_fetch_x_page(table_id, page_id);
     char* data = page->get_data();
     char *bitmap = data + sizeof(RmPageHdr) + OFFSET_PAGE_HDR;
     char *slots = bitmap + file_hdr->bitmap_size_;
@@ -220,15 +216,8 @@ void TwoPCServiceImpl::WriteDataItem(::google::protobuf::RpcController* controll
     assert(item->lock == EXCLUSIVE_LOCKED);
     // Fix: Use correct pointer arithmetic and offsets. Skip header.
     memcpy((char*)item + sizeof(DataItem), write_remote_data + sizeof(DataItem), file_hdr->record_size_ - sizeof(DataItem));
-    // 方案B：解锁必须走过户，否则等待队列排不空（holder_ts 取元组里的锁 owner ts）
-    const uint64_t lw_holder_ts = item->timeStamp;
-    const bool lw_handed = server->UnlockTupleWithHandoff2PC(
-        table_id, {.page_no_ = page_id, .slot_no_ = slot_id}, item, lw_holder_ts, &lw_handoff);
-    if (!lw_handed) {
-        item->lock = UNLOCKED;
-    }
+    item->lock = UNLOCKED;
     server->local_release_x_page(table_id, page_id);
-    if (lw_handed) server->DeliverHandoff2PC(lw_handoff);
 
     // 添加模拟延迟
     if (NetworkLatency != 0)  usleep(NetworkLatency);
@@ -432,14 +421,10 @@ void TwoPCServiceImpl::Commit(::google::protobuf::RpcController* controller,
         const char* write_remote_data = prepared ? context->request.writes(i).value().data()
                                                  : request->data(i).data();
 
-        PendingHandoff lw_handoff;
         CHECK(SYSTEM_MODE == 2 || SYSTEM_MODE == 4);
-        Page* page = server->FetchXPageForUnlock(
-            table_id, Rid{page_id, slot_id}, &lw_handoff,
-            [&] { return SYSTEM_MODE == 2 ? server->local_fetch_x_page(table_id, page_id)
-                                         : server->rpc_lazy_fetch_x_page(table_id, page_id, benchmark_stats::Commit); },
-            [&] { if (SYSTEM_MODE == 2) server->local_release_x_page(table_id, page_id);
-                  else server->rpc_lazy_release_x_page(table_id, page_id); });
+        Page* page = SYSTEM_MODE == 2
+            ? server->local_fetch_x_page(table_id, page_id)
+            : server->rpc_lazy_fetch_x_page(table_id, page_id, benchmark_stats::Commit);
 
         char* data = page->get_data();
         char *bitmap = data + sizeof(RmPageHdr) + OFFSET_PAGE_HDR;
@@ -461,14 +446,8 @@ void TwoPCServiceImpl::Commit(::google::protobuf::RpcController* controller,
 
         // memcpy(item->value, write_remote_data, file_hdr->record_size_);
         item->commitTimeStamp = commit_ts;
-        // 方案B：解锁必须走过户，否则等待队列排不空（holder_ts 取元组里的锁 owner ts）
-        const uint64_t lw_holder_ts = item->timeStamp;
-        tx_holder_ts = lw_holder_ts;
-        const bool lw_handed = server->UnlockTupleWithHandoff2PC(
-            table_id, {.page_no_ = page_id, .slot_no_ = slot_id}, item, lw_holder_ts, &lw_handoff);
-        if (!lw_handed) {
-            item->lock = UNLOCKED;
-        }
+        tx_holder_ts = item->timeStamp;
+        item->lock = UNLOCKED;
 
         // 同样的，这里也需要刷一个日志到存储层
         item->value = (uint8_t*)reinterpret_cast<char*>(item) + sizeof(DataItem);
@@ -480,11 +459,9 @@ void TwoPCServiceImpl::Commit(::google::protobuf::RpcController* controller,
         }else {
             server->rpc_lazy_release_x_page(table_id , page_id);
         }
-        if (lw_handed) server->DeliverHandoff2PC(lw_handoff);
     }
-    // 【修复】本事务在本参与者的锁已全部过户/释放，注销它的活跃身份；
-    // FinishTx 会体检"还有没有挂在我名下的等待队列"，有就 assert 暴露
-    if (tx_holder_ts != 0) server->lock_wait_mgr()->FinishTx(tx_holder_ts);
+    // 本事务在本参与者的锁已全部释放，注销它的活跃身份（TIT）。
+    if (tx_holder_ts != 0) server->txn_status()->FinishTx(tx_holder_ts);
 
     auto* commit_log = new BatchEndLogRecord(tx_id, server->get_node()->getNodeID(), tx_id);
     const int cost_phase = sample ? static_cast<int>(page_cost::LogPhase::Commit) : -1;
@@ -547,14 +524,10 @@ void TwoPCServiceImpl::Abort(::google::protobuf::RpcController* controller,
         int slot_id = request->item_id(i).slot_id();
 
 
-        PendingHandoff lw_handoff;
         CHECK(SYSTEM_MODE == 2 || SYSTEM_MODE == 4);
-        Page* page = server->FetchXPageForUnlock(
-            table_id, Rid{page_id, slot_id}, &lw_handoff,
-            [&] { return SYSTEM_MODE == 2 ? server->local_fetch_x_page(table_id, page_id)
-                                         : server->rpc_lazy_fetch_x_page(table_id, page_id, benchmark_stats::Abort); },
-            [&] { if (SYSTEM_MODE == 2) server->local_release_x_page(table_id, page_id);
-                  else server->rpc_lazy_release_x_page(table_id, page_id); });
+        Page* page = SYSTEM_MODE == 2
+            ? server->local_fetch_x_page(table_id, page_id)
+            : server->rpc_lazy_fetch_x_page(table_id, page_id, benchmark_stats::Abort);
 
         char* data = page->get_data();
         char *bitmap = data + sizeof(RmPageHdr) + OFFSET_PAGE_HDR;
@@ -564,14 +537,8 @@ void TwoPCServiceImpl::Abort(::google::protobuf::RpcController* controller,
         char* tuple = slots + slot_id * (file_hdr->record_size_ + sizeof(itemkey_t));
         DataItem* item =  reinterpret_cast<DataItem*>(tuple + sizeof(itemkey_t));
         assert(item->lock == EXCLUSIVE_LOCKED);
-        // 方案B：解锁必须走过户，否则等待队列排不空（holder_ts 取元组里的锁 owner ts）
-        const uint64_t lw_holder_ts = item->timeStamp;
-        tx_holder_ts = lw_holder_ts;
-        const bool lw_handed = server->UnlockTupleWithHandoff2PC(
-            table_id, {.page_no_ = page_id, .slot_no_ = slot_id}, item, lw_holder_ts, &lw_handoff);
-        if (!lw_handed) {
-            item->lock = UNLOCKED;
-        }
+        tx_holder_ts = item->timeStamp;
+        item->lock = UNLOCKED;
 
         itemkey_t key = *reinterpret_cast<itemkey_t*>(tuple);
         item->value = (uint8_t*)reinterpret_cast<char*>(item) + sizeof(DataItem);
@@ -584,10 +551,9 @@ void TwoPCServiceImpl::Abort(::google::protobuf::RpcController* controller,
         }else {
             server->rpc_lazy_release_x_page(table_id , page_id);
         }
-        if (lw_handed) server->DeliverHandoff2PC(lw_handoff);
     }
-    // 【修复】abort 同样要在本参与者注销该事务的活跃身份
-    if (tx_holder_ts != 0) server->lock_wait_mgr()->FinishTx(tx_holder_ts);
+    // abort 同样要在本参与者注销该事务的活跃身份（TIT）
+    if (tx_holder_ts != 0) server->txn_status()->FinishTx(tx_holder_ts);
 
     // 将日志写入共享log_records
     BatchEndLogRecord* abort_log = new BatchEndLogRecord(tx_id, server->get_node()->getNodeID(), tx_id);
@@ -677,7 +643,7 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
             reinterpret_cast<RmPageHdr*>(page->get_data()), start_ts, requester, self);
         if (SYSTEM_MODE == 2)
             node_->getLocalPageLockTables(table_id)->GetLock(rid.page_no_)->set_newest_lsn(lsn);
-        lock_wait_mgr()->OnTxnBegin(start_ts);
+        txn_status()->OnTxnBegin(start_ts);
     } else if (!(item->lock == EXCLUSIVE_LOCKED && item->timeStamp == start_ts &&
                  item->txn_home_node == requester)) {
         if (holder_ts != nullptr) *holder_ts = item->timeStamp;
@@ -942,6 +908,7 @@ void ComputeServer::HandleMvccRelease(const twopc_service::ReleaseRequest* reque
     if (request->transaction_id() != context.id.local ||
         request->start_ts() != ((context.id.local << 8) | context.id.home) ||
         request->has_identity() != request->prepared() ||
+        (request->aborted() && (!finish_only || request->commit_ts() || request->deferred_unlock())) ||
         (request->deferred_unlock() && SYSTEM_MODE != 4) ||
         (finish_only && (request->prepared() || (!request->deferred_unlock() && request->commit_ts() != 0)))) {
         response->set_ok(false);
@@ -972,32 +939,33 @@ void ComputeServer::HandleMvccRelease(const twopc_service::ReleaseRequest* reque
             return;
         }
         const auto hdr = get_file_hdr_cached(table_id);
-        PendingHandoff handoff;
-        lock_wait_mgr()->PrepareHandoff(TupleWaitKey{table_id, rid.page_no_, rid.slot_no_},
-            request->start_ts(), participant, nodes_channel, nullptr, nullptr, &handoff);
         // Release cleans existing locks; it is not a page-reuse demand sample.
-        Page* page = twopc_service::FetchPage(*this, table_id, rid.page_no_, true, benchmark_stats::Commit);
+        const auto phase = request->aborted() ? benchmark_stats::Abort : benchmark_stats::Commit;
+        Page* page = twopc_service::FetchPage(*this, table_id, rid.page_no_, true, phase);
         auto* item = twopc_service::ItemAt(page->get_data(), *hdr, rid.slot_no_);
         const bool still_ours = item->lock == EXCLUSIVE_LOCKED &&
             item->timeStamp == request->start_ts() &&
             item->txn_home_node == context.id.home &&
             item->lock_wait_record_node == participant;
-        CHECK(still_ours) << "explicit Release lost its tuple before handoff";
+        if (!still_ours && request->aborted()) {
+            // A successor may have cleaned this lock after the home published ABORTED.
+            twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
+            return;
+        }
+        CHECK(still_ours) << "explicit Release lost its tuple";
         const bool installed = !item->mvcc.initial && item->mvcc.creator_home == context.id.home &&
                                item->mvcc.creator_local == context.id.local;
         const auto row_commit_ts = installed && !finish_only ? request->commit_ts() : 0;
         if (SYSTEM_MODE == 4 && row_commit_ts) item->version = item->commitTimeStamp = row_commit_ts;
-        bool handed = UnlockTupleWithHandoff2PC(table_id, rid, item, request->start_ts(), &handoff);
-        if (!handed) item->lock = UNLOCKED;
+        item->lock = UNLOCKED;
         auto key_bytes = twopc_service::KeyAt(page->get_data(), *hdr, rid.slot_no_);
         item->value = reinterpret_cast<uint8_t*>(item) + sizeof(DataItem);
         page->set_dirty(true);
-        const auto lsn = AddUnlockLog(request->transaction_id(), *item, key_bytes, rid,
+        const auto lsn = AddUnlockLog(request->aborted() ? 0 : request->transaction_id(), *item, key_bytes, rid,
             reinterpret_cast<RmPageHdr*>(page->get_data()), request->start_ts(), row_commit_ts,
             SYSTEM_MODE == 4 && row_commit_ts != 0);
         twopc_service::RecordPageLsn(*this, table_id, rid.page_no_, lsn);
         twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
-        if (handed) DeliverHandoff2PC(handoff);
     };
     if (UsesKeyRouting()) {
         CHECK(request->item_id().empty());
@@ -1011,10 +979,7 @@ void ComputeServer::HandleMvccRelease(const twopc_service::ReleaseRequest* reque
             unlock(id.table_id(), Rid{id.page_no(), id.slot_id()}, id.key());
     }
     if (participant != context.id.home && released_rows) {
-        if (request->deferred_unlock())
-            lock_wait_mgr()->FinishDeferredTxn(request->start_ts(), std::nullopt, participant, nodes_channel);
-        else
-            lock_wait_mgr()->FinishTx(request->start_ts());
+        txn_status()->FinishTx(request->start_ts());
     }
     // The coordinator seals its own undo segment after the final acknowledgement.
     if (participant != context.id.home) Mvcc().FinishParticipant(context);

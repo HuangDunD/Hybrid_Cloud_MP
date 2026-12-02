@@ -559,12 +559,13 @@ public:
                             it = request_queue.erase(it); // 并返回下一个元素的迭代器
                             get_lock_cnt++;
                         } else {
-                            ++it; // 继续遍历下一个元素
+                            if (lazy_fifo_recall) break;
+                            ++it;
                         }
                     }
                 }
                 is_pending = false;
-                assert(s_request_num==0);
+                assert(lazy_fifo_recall || s_request_num==0);
             }
         } else{
             // 走到这里说明上一轮持锁的还没全部释放完，先等着吧

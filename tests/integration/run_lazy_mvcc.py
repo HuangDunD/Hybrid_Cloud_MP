@@ -32,7 +32,7 @@ cfg.update(mvcc_epoch=hashlib.sha256(str(a.output).encode()).hexdigest()[:16],
            undo_buffer_pool_size_pages=1, buffer_pool_size='64kB',
            use_rdma=False, push_page_with_scheduler=0)
 cfg['local_compute_node'].update(machine_id=0, thread_num_per_machine=2, coroutine_num=1,
-    txn_system=1, generate_log=1, lock_mode=1 if a.workload else 0,
+    txn_system=1, generate_log=1,
     benchmark_run_mode='count', batch_size=16)
 cfg['remote_compute_nodes'] = dict(remote_compute_node_ips=['127.0.0.1'], remote_compute_node_port=[compute])
 cfg['remote_server_nodes'] = dict(remote_server_node_ips=['127.0.0.1'], remote_server_node_port=[remote], remote_server_node_meta_port=[remote_meta])

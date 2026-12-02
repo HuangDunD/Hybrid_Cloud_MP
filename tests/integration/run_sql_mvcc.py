@@ -26,7 +26,6 @@ parser.add_argument('--regressions', action='store_true')
 scenario = parser.add_mutually_exclusive_group()
 scenario.add_argument('--short-query-bench', action='store_true', help='measure end-to-end point-read latency and throughput')
 scenario.add_argument('--capacity', action='store_true', help='limit new-writer admission after bootstrap')
-scenario.add_argument('--wait-writers', action='store_true', help='exercise WAIT_DETECT writer handoff')
 scenario.add_argument('--restart', choices=['storage', 'cluster'],
                       help='restore retained SQL WAL and verify committed rows after a process restart')
 args = parser.parse_args()
@@ -96,7 +95,7 @@ def configure():
                    partition_size_per_table=4, push_page_with_scheduler=0, log_flush_interval_ms=3)
         if args.capacity:
             cfg['undo_capacity_pages'] = 1
-        cfg['local_compute_node'].update(generate_log=1, lock_mode=int(args.wait_writers), machine_id=0)
+        cfg['local_compute_node'].update(generate_log=1, machine_id=0)
         cfg['remote_compute_nodes'] = dict(remote_compute_node_ips=['127.0.0.1'] * args.nodes,
                                            remote_compute_node_port=rpc)
         cfg['remote_server_nodes'] = dict(remote_server_node_ips=['127.0.0.1'],
@@ -512,6 +511,12 @@ def restart_sql(base, rpc, ready):
         fence.change('update ycsb_user_table set magic = 80 where id = 0')
         fence.begin()
         fence.change('update ycsb_user_table set magic = 703 where id = 2')
+        if args.nodes == 2 and args.restart == 'cluster' and not args.upgrade_from:
+            # This S fetch removes the writer's exclusive page permission.
+            # Leave the aborted version in the heap for cold recovery to undo.
+            peer = Client(base)
+            stack.callback(peer.sock.close)
+            peer.rows('select magic from ycsb_user_table where id = 2', (125,))
         fence.rollback()
         fence.change('update ycsb_user_table set magic = 704 where id = 3')
 
@@ -558,11 +563,14 @@ def restart_sql(base, rpc, ready):
                       headers={'Content-Type': 'application/json'})
         with build_opener(ProxyHandler({})).open(req, timeout=90) as response:
             assert b'ycsb_user_table' in [base64.b64decode(name) for name in json.load(response)['table_names']]
+    if expected_timestamps is not None:
+        checker.insert(1, '--audit-aborts')
     restored = subprocess.check_output(checker, cwd=db_dir, text=True)
     print(restored, end='')
     if expected_timestamps is not None:
         assert restored == expected_timestamps, (expected_timestamps, restored)
         checks.append('each node retained both exact pre-crash commit timestamps')
+        checks.append('both the durable WAL and every restarted TIT confirm the terminal abort')
     checks.append('WAL restored a stale heap page and both undo references after restart')
     with ExitStack() as stack:
         w, r = Client(base), Client(base + args.nodes - 1)
@@ -628,23 +636,7 @@ def run():
         writer = connect(0)
         reader = connect(args.nodes - 1)
         other = connect(args.nodes - 1)
-        if args.wait_writers:
-            read = 'select magic from ycsb_user_table where id = 0'
-            update = 'update ycsb_user_table set magic = 80 where id = 0'
-            writer.begin()
-            reader.begin()
-            writer.change(update)
-            writer.rows(read, (80,))
-            name = 'sql_writer_queue_depth_max'
-            assert counters(rpc[0], [name])[name] == 0
-            with ThreadPoolExecutor(1) as pool:
-                blocked = pool.submit(reader.expect, update, 'Abort: SI write conflict')
-                wait_for(lambda: counters(rpc[0], [name])[name] == 1, 'registered row writer')
-                other.rows(read, (125,))
-                writer.commit()
-                blocked.result(timeout=20)
-            reader.rows(read, (80,))
-        elif args.capacity:
+        if args.capacity:
             before = counters(rpc[0])
             writer.expect('update ycsb_user_table set magic = 0 where id = 1', 'Abort: undo capacity exhausted')
             writer.expect("insert into ycsb_user_table values (2000, 0," + ",".join(["'x'"] * 10) + ")",

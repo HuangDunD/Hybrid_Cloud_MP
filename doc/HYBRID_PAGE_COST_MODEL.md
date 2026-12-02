@@ -357,7 +357,7 @@ Prepare/Commit 的日志等待、coordinator Backup、全部 Commit RPC 的同�
 没有启用 AsyncCommit2pc，没有额外 RPC、远程部署、长实验或修改既有实验结果。
 
 在线更新只能改善提交成本估计；未增加行锁等待/回滚概率/重试链模型，也未统一
-各模式的锁等待策略。建议首先以 `lock_mode=0` 对比 enabled=0、固定成本、在线成本，
+各模式的锁冲突处理策略（统一为冲突即回滚）。建议首先对比 enabled=0、固定成本、在线成本，
 并观察 cold_or_stale_fallback、实际 used_commit_delta_ms 与 2PC 选择比例。
 
 本次在线版实际验证：

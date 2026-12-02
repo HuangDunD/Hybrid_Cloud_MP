@@ -6,6 +6,7 @@
 #include "common.h"
 #include "base/data_item.h"
 #include "storage/blink_tree/blink_tree.h"
+#include <cstdlib>
 #include <fstream>
 #include <unistd.h>
 
@@ -19,8 +20,10 @@ namespace storage_service{
         };
 
     StoragePoolImpl::~StoragePoolImpl(){
-        prepare_notifier_.Drain();
-        DumpStorageStatsToFile();
+        std::call_once(shutdown_stats_, [this] {
+            prepare_notifier_.Drain();
+            DumpStorageStatsToFile();
+        });
     };
 
     bool StoragePoolImpl::DatabaseReady(google::protobuf::RpcController* controller) const {
@@ -79,7 +82,7 @@ namespace storage_service{
         return "storage_timing_stats.txt";
     }
 
-    void StoragePoolImpl::DumpStorageStatsToFile() const {
+    void StoragePoolImpl::DumpStorageStatsToFile(const char* final_replay, uint64_t final_replay_ns) const {
         const double storage_runtime_sec = GetStorageRunTimeSec();
         const double lseek_time_sec = static_cast<double>(log_manager_->get_lseek_time_ns()) / 1000000000.0;
         const double write_time_sec = static_cast<double>(log_manager_->get_write_time_ns()) / 1000000000.0;
@@ -95,6 +98,10 @@ namespace storage_service{
         std::ofstream out(GetStatsOutputPath(), std::ios::out | std::ios::trunc);
         if (!out.is_open()) {
             return;
+        }
+        if (final_replay) {
+            out << "storage_final_replay_policy=" << final_replay << '\n'
+                << "storage_final_replay_wait_ns=" << final_replay_ns << '\n';
         }
         prepare_notifier_.DumpTiming(out);
         out << "storage_runtime_sec=" << storage_runtime_sec << std::endl;
@@ -538,9 +545,19 @@ namespace storage_service{
                        ::storage_service::ShutdownStorageResponse* response,
                        ::google::protobuf::Closure* done){
         brpc::ClosureGuard done_guard(done);
-        prepare_notifier_.Drain();
-        if (log_manager_->log_replay_) log_manager_->log_replay_->Drain(true);
-        DumpStorageStatsToFile();
+        std::call_once(shutdown_stats_, [this] {
+            prepare_notifier_.Drain();
+            const char* setting = std::getenv("HYBRID_BENCHMARK_SKIP_FINAL_REPLAY");
+            const bool snapshot = sql_writer_count_ == 0 && setting && std::string(setting) == "1";
+            const auto start = std::chrono::steady_clock::now();
+            if (auto* replay = log_manager_->log_replay_) {
+                if (snapshot) replay->StopBackgroundReplay();
+                else replay->Drain(true);
+            }
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            DumpStorageStatsToFile(snapshot ? "snapshot" : "drain",
+                                   std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+        });
         response->set_ok(true);
         brpc::AskToQuit();
         return;

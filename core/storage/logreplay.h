@@ -30,6 +30,8 @@ public:
     LogReplay(DiskManager* disk, SmManager* sm, const std::string mode,
               std::unordered_map<table_id_t, std::string> table_names = {});
     ~LogReplay();
+    // Finish the active replay pass and join the worker without consuming the remaining WAL.
+    void StopBackgroundReplay();
     void RecoverAndStart(bool collect_sql_outcomes = false);
     std::map<int, uint64_t> DurableOffsets() const;
     static std::string LogFilePath(node_id_t node);

@@ -1,6 +1,6 @@
 # P3：单节点 Lazy 当前实现
 
-更新：2026-11-18。D1—D9 不变；依据本地 `09fed8e` 之上的未提交源码同步。单节点 Lazy 的真实 DTX 入口已经接到 SCN 与 undo，之后又统一了 Lazy 分支、简化回放并替换了 undo 页面访问实现。**P4 已在 AliYun1 重新构建并运行本文件的单节点测试；两节点 Lazy 也已通过，详见 [实施交接](UNDO_MVCC_IMPLEMENTATION_PROGRESS.md)。** 本文件仍描述 P3 的单节点契约，P4 的成员/发布/跨节点页路径不在此重复。
+更新：2026-11-18。D1—D9 不变；依据本地 `09fed8e` 之上的未提交源码同步。单节点 Lazy 的真实 DTX 入口已经接到 SCN 与 undo，之后又统一了 Lazy 分支、简化回放并替换了 undo 页面访问实现。**P4 已在验证主机重新构建并运行本文件的单节点测试；两节点 Lazy 也已通过，详见 [实施交接](UNDO_MVCC_IMPLEMENTATION_PROGRESS.md)。** 本文件仍描述 P3 的单节点契约，P4 的成员/发布/跨节点页路径不在此重复。
 
 ## 启动和数据边界
 
@@ -40,7 +40,7 @@ Unknown creator、错误 epoch/RID/代次、断链明确失败；正常页面权
 
 ## 更新、提交和 Abort 的顺序
 
-1. FetchMvccWrite 在页保护内取得行写锁。普通锁冲突按 NO_WAIT / WAIT_DETECT 处理；取得锁后，如果其他创建者已在本快照之后提交，返回正常 SI 冲突并标记事务失败。`TxExe(false)` 只延后执行 Abort，不把失败事务重新变成可提交状态。
+1. FetchMvccWrite 在页保护内取得行写锁。普通锁冲突直接返回失败并回滚本事务；取得锁后，如果其他创建者已在本快照之后提交，返回正常 SI 冲突并标记事务失败。`TxExe(false)` 只延后执行 Abort，不把失败事务重新变成可提交状态。
 2. 回调在 ExecuteLazy 中执行并经 InstallMvcc 安装；无回调的私有副本修改在 CommitLazy 按读写集顺序经同一入口安装。私有副本可以被后续回调读取、再安装；安装后同步当前及更早条目的基准，避免旧副本在提交时覆盖后续结果。
 3. InstallMvcc 复制旧主行后释放页保护，保留行写锁；Append 保存完整旧值并先入队 undo redo；重新取主页 X，重检锁和旧逻辑行，再一致安装新值/creator/deleted/Ref，并入队同 writer 的主行 redo。`main_lsn > undo_append_lsn`。每次实际变化独立追加；仅加锁或最终逻辑值不变时不制造新版本。
 4. CommitLazy 补齐未安装修改后 Finish 封口。若取得过行锁，入队 BatchEnd 并等待此前 undo/主行/锁日志所需的 WAL 前缀持久化。实际修改过业务行才调用协调点 Reserve/Decide/Installed/WalDurable；本地单成员 Stage/Advance ACK 全部完成后才结束快照、通知后继写者并尝试延迟清锁。只读或只加锁不占提交 SCN。

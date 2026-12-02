@@ -147,7 +147,17 @@ void Scheduler::setThis() {
     t_scheduler = this;
 }
 
+void Scheduler::WakeWorkerNoLock(int thread) {
+    auto it = thread == -1 ? sleepers_.begin() : sleepers_.find(thread);
+    if (it != sleepers_.end()) {
+        it->second->notify_one();
+        sleepers_.erase(it);
+    }
+}
+
 void Scheduler::tickle() {
+    MutexType::Lock lock(m_mutex);
+    while (!sleepers_.empty()) WakeWorkerNoLock(-1);
 }
 
 bool Scheduler::stopping() {
@@ -286,181 +296,59 @@ void Scheduler::push_page_run(){
     }
 }
 
-// run 函数太杂了，这里重新写个简化版本的，取 SQL 任务做
-void Scheduler::sql_run(){
-    setThis();
-    if (getThreadID() != m_rootThread){
-        t_scheduler_fiber = Fiber::GetThis().get();
-    }
-    // 对于那些 cb，需要用一个协程把它包起来，cb_fiber 就是干这个的
-    Fiber::ptr cb_fiber;
-    FiberAndThread ft;
-    while(true){
-        if (t_job_finished){
-            break;
-        }
-        ft.reset();
-        bool is_active = false;
-        {
-            MutexType::Lock lock(m_mutex);
-            auto it = m_fibers.begin();
-            while (it != m_fibers.end()){
-                // 如果这个任务不是指定我执行的，那我就跳过
-                if(it->thread != -1 && it->thread != getThreadID()) {
-                    ++it;
-                    // tickle_me = true;
-                    continue;
-                }
-                assert(it->fiber || it->thread);
-                
-                // 如果这个协程已经有别的线程在跑了
-                if (it->fiber && it->fiber->getState() == Fiber::State::EXEC){
-                    ++it;
-                    continue;
-                }
-                // 就绪时间存在 fiber 自己身上（唤醒方可直接拨到 0）；cb 任务仍用 delay_us
-                if (it->fiber){
-                    uint64_t ready_at = it->fiber->readyAtUs();
-                    if (ready_at != 0) {
-                        uint64_t current_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::high_resolution_clock::now().time_since_epoch()
-                        ).count();
-                        if (current_time_us <= ready_at) { ++it; continue; }
-                        it->fiber->setReadyAtUs(0);
-                    }
-                } else if (it->delay_us != 0){
-                    uint64_t current_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::high_resolution_clock::now().time_since_epoch()
-                    ).count();
-                    if (current_time_us <= it->delay_us) { ++it; continue; }
-                    it->delay_us = 0;
-                }
-
-                ft = *it;
-                m_fibers.erase(it++);
-                m_queueSize.fetch_sub(1, std::memory_order_relaxed);
-                if (ft.fiber) ft.fiber->ClearQueued();   // 出队 = 释放"已排队"权
-                ++m_activeThreadCount;
-                is_active = true;
-                break;
-            }
-        }
-
-        if (ft.fiber && (ft.fiber->getState() != Fiber::State::TERM
-                    && ft.fiber->getState() != Fiber::State::EXCEPT)){
-            ft.fiber->swapIn();
-
-            --m_activeThreadCount;
-            if (ft.fiber->getState() == Fiber::State::READY){
-                schedule(ft.fiber, getThreadID());
-            } else if(ft.fiber->getState() != Fiber::TERM
-                && ft.fiber->getState() != Fiber::EXCEPT) {
-                ft.fiber->m_state = Fiber::HOLD;
-            }
-            ft.reset();
-        }else if (ft.cb){
-            if(cb_fiber) {
-                cb_fiber->reset(ft.cb);
-            } else {
-                cb_fiber.reset(new Fiber(ft.cb));
-            }
-            ft.reset();
-            cb_fiber->swapIn();
-            --m_activeThreadCount;
-            if(cb_fiber->getState() == Fiber::READY) {
-                schedule(cb_fiber, getThreadID());
-                cb_fiber.reset();
-            } else if(cb_fiber->getState() == Fiber::EXCEPT
-                    || cb_fiber->getState() == Fiber::TERM) {
-                cb_fiber->reset(nullptr);
-            } else {//if(cb_fiber->getState() != Fiber::TERM) {
-                cb_fiber->m_state = Fiber::HOLD;
-                cb_fiber.reset();
-            }
-        }else {
-            if(is_active) {
-                --m_activeThreadCount;
+bool Scheduler::TakeReady(FiberAndThread& task, int thread) {
+    using Clock = std::chrono::high_resolution_clock;
+    using Micros = std::chrono::microseconds;
+    std::unique_lock<MutexType> guard(m_mutex);
+    for (;;) {
+        auto deadline = Clock::time_point::max();
+        for (auto it = m_fibers.begin(); it != m_fibers.end(); ++it) {
+            if (it->thread != -1 && it->thread != thread) continue;
+            // switchTo() may enqueue a migrating fiber shortly before swapOut.
+            if (it->fiber && it->fiber->getState() == Fiber::EXEC) {
+                deadline = std::min(deadline, Clock::now() + Micros(10));
                 continue;
             }
-            usleep(10);
+            const auto us = it->fiber ? it->fiber->readyAtUs() : it->delay_us;
+            if (us) {
+                const Clock::time_point ready{Micros(us)};
+                if (Clock::now() < ready) {
+                    deadline = std::min(deadline, ready);
+                    continue;
+                }
+            }
+            task = std::move(*it);
+            m_fibers.erase(it);
+            m_queueSize.fetch_sub(1, std::memory_order_relaxed);
+            if (task.fiber) {
+                task.fiber->setReadyAtUs(0);
+                task.fiber->ClearQueued();
+            }
+            ++m_activeThreadCount;
+            return true;
         }
+        if (m_autoStop && m_stopping && m_fibers.empty() && !m_activeThreadCount && !m_parkedEvents) return false;
+        // Publication of an idle worker and the wait are atomic with enqueue.
+        static thread_local std::condition_variable_any wake;
+        sleepers_[thread] = &wake;
+        if (deadline == Clock::time_point::max()) wake.wait(guard);
+        else wake.wait_until(guard, deadline);
+        sleepers_.erase(thread);
     }
-    std::cout << "Thread : " << getThreadID() << " Quit\n";
 }
 
-void Scheduler::run(){
+void Scheduler::sql_run() { run(); }
+
+void Scheduler::run() {
     setThis();
-    if (getThreadID() != m_rootThread){
-        t_scheduler_fiber = Fiber::GetThis().get();
-    }
-
-    // Fiber::ptr idle_fiber(new Fiber(std::bind(&Scheduler::idle, this)));
-    // 对于那些 cb，需要用一个协程把它包起来，cb_fiber 就是干这个的
+    const int thread = getThreadID();
+    if (thread != m_rootThread) t_scheduler_fiber = Fiber::GetThis().get();
     Fiber::ptr cb_fiber;
-
     FiberAndThread ft;
-    while(true){
-        ft.reset();
-        // bool tickle_me = false;
-        bool is_active = false;
-
-        // 首先检查是否有新的任务，或者超时的任务需要去完成，优先去跑这些任务
-        {
-            MutexType::Lock lock(m_mutex);
-            auto it = m_fibers.begin();
-            while (it != m_fibers.end()){
-                // 如果这个任务不是指定我执行的，那我就跳过
-                if(it->thread != -1 && it->thread != getThreadID()) {
-                    ++it;
-                    // tickle_me = true;
-                    continue;
-                }
-                assert(it->fiber || it->thread);
-                
-                // 如果这个协程已经有别的线程在跑了
-                if (it->fiber && it->fiber->getState() == Fiber::State::EXEC){
-                    ++it;
-                    continue;
-                }
-                // 就绪时间存在 fiber 自己身上（唤醒方可直接拨到 0）；cb 任务仍用 delay_us
-                if (it->fiber){
-                    uint64_t ready_at = it->fiber->readyAtUs();
-                    if (ready_at != 0) {
-                        uint64_t current_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::high_resolution_clock::now().time_since_epoch()
-                        ).count();
-                        if (current_time_us <= ready_at) { ++it; continue; }
-                        it->fiber->setReadyAtUs(0);
-                    }
-                } else if (it->delay_us != 0){
-                    uint64_t current_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::high_resolution_clock::now().time_since_epoch()
-                    ).count();
-                    if (current_time_us <= it->delay_us) { ++it; continue; }
-                    it->delay_us = 0;
-                }
-
-                ft = *it;
-                m_fibers.erase(it++);
-                m_queueSize.fetch_sub(1, std::memory_order_relaxed);
-                if (ft.fiber) ft.fiber->ClearQueued();   // 出队 = 释放"已排队"权
-                ++m_activeThreadCount;
-                is_active = true;
-                break;
-            }
-        }
-
-        assert(m_activeThreadCount <= m_threadCount);
-
+    while (!t_job_finished && TakeReady(ft, thread)) {
         if (ft.fiber && (ft.fiber->getState() != Fiber::State::TERM
                     && ft.fiber->getState() != Fiber::State::EXCEPT)){
-            
-            // auto start_time = std::chrono::high_resolution_clock::now();
             ft.fiber->swapIn();
-            // auto end_time = std::chrono::high_resolution_clock::now();
-            // auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
-            // auto ms = duration.count() / 1000;
-            // auto us = duration.count() % 1000;
 
             --m_activeThreadCount;
             if (ft.fiber->getState() == Fiber::State::READY){
@@ -489,26 +377,10 @@ void Scheduler::run(){
                 cb_fiber->m_state = Fiber::HOLD;
                 cb_fiber.reset();
             }
-        }else {
-            if(is_active) {
-                --m_activeThreadCount;
-                continue;
-            }
-            // 走到这里，说明没任务给他做了，不要一直跑，会占用锁的
-            usleep(10);
-            // if(idle_fiber->getState() == Fiber::TERM) {
-            //     // std::cout << "FIBER TERM\n";
-            //     break;
-            // }
-
-            // ++m_idleThreadCount;
-            // // 进入到 idle_fiber 之后，立刻回来
-            // idle_fiber->swapIn();
-            // --m_idleThreadCount;
-            // if(idle_fiber->getState() != Fiber::TERM
-            //         && idle_fiber->getState() != Fiber::EXCEPT) {
-            //     idle_fiber->m_state = Fiber::HOLD;
-            // }
+        } else {
+            --m_activeThreadCount;
         }
+        ft.reset();
+        if (m_autoStop && !m_activeThreadCount) tickle();
     }
 }

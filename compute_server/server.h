@@ -64,7 +64,7 @@
 #include "util/bitmap.h"
 #include "util/json_config.h"
 #include "error_library.h"
-#include "dtx/lock_wait.h"
+#include "dtx/txn_status.h"
 
 extern double ReadOperationRatio; // for workload generator
 extern std::atomic<int64_t> global_wait_log_flush_time_ns;
@@ -162,37 +162,10 @@ class ComputeNodeServiceImpl : public ComputeNodeService {
                        ::compute_node_service::TransferHotLocateResponse* response,
                        ::google::protobuf::Closure* done);
 
-    virtual void RegisterTupleWait(::google::protobuf::RpcController* controller,
-                       const ::compute_node_service::RegisterTupleWaitRequest* request,
-                       ::compute_node_service::RegisterTupleWaitResponse* response,
-                       ::google::protobuf::Closure* done);
-
     void QueryTxnStatus(::google::protobuf::RpcController*,
                         const compute_node_service::QueryTxnStatusRequest*,
                         compute_node_service::QueryTxnStatusResponse*,
                         ::google::protobuf::Closure*) override;
-    void NotifyTxnFinished(::google::protobuf::RpcController*,
-                           const compute_node_service::NotifyTxnFinishedRequest*,
-                           compute_node_service::NotifyTxnFinishedResponse*,
-                           ::google::protobuf::Closure*) override;
-
-    // 分布式死锁检测的单跳：告知询问方「某事务当前在等谁」
-    virtual void QueryWaiterHolder(::google::protobuf::RpcController* controller,
-                       const ::compute_node_service::QueryWaiterHolderRequest* request,
-                       ::compute_node_service::QueryWaiterHolderResponse* response,
-                       ::google::protobuf::Closure* done);
-
-    // 锁过户：同步确认接手者还在等待 -> 接受（装队列 + 唤醒）或回 accepted=false
-    virtual void HandoffQueue(::google::protobuf::RpcController* controller,
-                       const ::compute_node_service::HandoffQueueRequest* request,
-                       ::compute_node_service::HandoffQueueResponse* response,
-                       ::google::protobuf::Closure* done);
-
-    // 过户落地后同步队尾等待者的「我在等谁」（死锁检测的链要跟着锁一起走）
-    virtual void UpdateWaiterHolder(::google::protobuf::RpcController* controller,
-                       const ::compute_node_service::UpdateWaiterHolderRequest* request,
-                       ::compute_node_service::UpdateWaiterHolderResponse* response,
-                       ::google::protobuf::Closure* done);
 
     private:
     ComputeServer* server;
@@ -301,6 +274,7 @@ public:
         CHECK(rid.page_no_ == INVALID_PAGE_ID || is_partitioned_page(table, rid.page_no_, getNodeID()));
         return rid;
     }
+    bool UsesDeferredAbort() const { return SYSTEM_MODE == 1; }
     bool IsLazyWorkload() const { return SYSTEM_MODE == 1 && WORKLOAD_MODE != 4; }
     // Benchmark dispatch selects its own execution strategy. SQL shares the
     // Lazy runtime but discovers rows through its dynamic catalog and executors.
@@ -441,6 +415,8 @@ public:
                 auto& ranges = recovery.committed[writer.home()];
                 for (const auto& run : writer.committed())
                     ranges.push_back({run.first(), run.last(), run.first_commit_ts()});
+                for (const auto& run : writer.aborted())
+                    recovery.aborted[writer.home()].push_back({run.first(), run.last(), 0});
             }
             CHECK(generate_log_) << "MVCC requires its undo and main-row redo in the WAL";
             CHECK(node_->getNodeID() >= 0 && node_->getNodeID() < ComputeNodeCount);
@@ -1283,6 +1259,8 @@ public:
     // ****************** for lazy release *********************
     Page* rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount);
     Page* rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount, bool create_undo = false);
+    void CompleteLazyRecall(table_id_t table, page_id_t page, LRLocalPageLock* local,
+                            bool use_push_scheduler);
     void rpc_lazy_release_s_page(table_id_t table_id, page_id_t page_id);
     void rpc_lazy_release_x_page(table_id_t table_id, page_id_t page_id);
     // ****************** lazy release end ********************
@@ -1543,7 +1521,7 @@ public:
     void ReleaseMvcc_2pc(const mvcc::Context& context, uint64_t start_ts, uint64_t commit_ts,
                          const std::map<node_id_t, std::vector<twopc_service::ItemID>>& locked,
                          const std::set<node_id_t>& nodes, const std::set<mvcc::NodeId>& writers,
-                         bool deferred_unlock, std::function<void()> finished,
+                         mvcc::State outcome, std::function<void()> finished,
                          const prepared_2pc::Requests* prepared = nullptr);
     void AbortMvcc_2pc(const mvcc::Context& context, uint64_t start_ts,
                        const std::map<node_id_t, std::vector<std::pair<table_id_t, Rid>>>& items,
@@ -1758,7 +1736,14 @@ public:
     inline ComputeNode* get_node(){ return node_; }
 
     // Minimal home-node TIT and deferred record cleanup for Lazy / Mix writers.
-    TxnStatus QueryTxnStatus(node_id_t home, uint64_t start_ts);
+    TxnStatus QueryTxnStatus(node_id_t home, uint64_t start_ts, const RowSlotKey* key = nullptr,
+                             std::optional<undo::RowImage>* before = nullptr);
+    std::optional<undo::RowImage> CachedAbortImage(uint64_t start_ts, const RowSlotKey& key);
+    void TryRollbackLocalRow(undo::RowImage before, uint64_t start_ts);
+    void TryUnlockAbortedRow(const undo::RowId& id, uint64_t start_ts);
+    void VisitLocalLazyRow(const undo::RowId& id, const std::function<void(Page&, DataItem&)>& visit);
+    undo::RowImage BeforeAbortedWriter(undo::RowImage row, const mvcc::TxnId& owner);
+    void ApplyAbortUnlock(Page& page, DataItem& row, const undo::RowId& id);
     // Returns with page X held, including on failure. May release/re-fetch only
     // when a foreign record lock requires a home-node status query.
     bool ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_id_t tx_id,
@@ -1767,49 +1752,8 @@ public:
                                  tx_id_t tx_id, uint64_t start_ts, uint64_t commit_ts,
                                  std::optional<node_id_t> participant_txn_home = std::nullopt);
 
-    // 元组锁等待管理器（WAIT_DETECT 模式）：事务注册/等待/唤醒的节点级入口
-    LockWaitManager* lock_wait_mgr(){ return &lock_wait_mgr_; }
-
-    // Legacy participant requests do not always carry start_ts. Read the owner
-    // under page X first. Empty queues need no RPC/refetch; contested queues
-    // release the untouched page before reserving and refetch before writing.
-    template <typename Fetch, typename Release>
-    Page* FetchXPageForUnlock(table_id_t table_id, const Rid& rid,
-                              PendingHandoff* handoff, Fetch fetch, Release release) {
-      const TupleWaitKey key{table_id, rid.page_no_, rid.slot_no_};
-      const auto hdr = get_file_hdr_cached(table_id);
-      auto tuple_at = [&](Page* page) -> DataItem* {
-        char* slots = page->get_data() + sizeof(RmPageHdr) + OFFSET_PAGE_HDR + hdr->bitmap_size_;
-        return reinterpret_cast<DataItem*>(slots + rid.slot_no_ *
-                   (hdr->record_size_ + sizeof(itemkey_t)) + sizeof(itemkey_t));
-      };
-      return lock_wait_mgr_.FetchForUnlock(
-          key, (node_id_t)node_->getNodeID(), nodes_channel, handoff, fetch, release,
-          [&](Page* page) -> uint64_t {
-            auto* item = tuple_at(page);
-            CHECK(item->lock == EXCLUSIVE_LOCKED);
-            return item->timeStamp;
-          });
-    }
-
-    // In-page phase: pure memory update. All network work is outside page X.
-    ALWAYS_INLINE
-    bool UnlockTupleWithHandoff2PC(table_id_t table_id, const Rid& rid, DataItem* item,
-                                  uint64_t holder_ts, PendingHandoff* handoff) {
-      const TupleWaitKey key{table_id, rid.page_no_, rid.slot_no_};
-      CHECK(handoff->prepared && handoff->key == key && handoff->source_holder_ts == holder_ts);
-      CHECK(item->lock == EXCLUSIVE_LOCKED && item->timeStamp == holder_ts);
-      if (handoff->new_holder_ts == 0) return false;
-      item->timeStamp = handoff->new_holder_ts;
-      item->txn_home_node = (uint8_t)handoff->new_txn_home_node;
-      item->lock_wait_record_node = (uint8_t)handoff->new_txn_home_node;
-      return true;
-    }
-
-    ALWAYS_INLINE
-    void DeliverHandoff2PC(const PendingHandoff& ph) {
-      lock_wait_mgr_.DeliverHandoff(ph, (node_id_t)node_->getNodeID(), nodes_channel);
-    }
+    // 本节点的 TIT：事务注册/状态发布/查询（Lazy/MIX 记录锁清理的正确性依赖）
+    TxnStatusTable* txn_status(){ return &txn_status_; }
 
     std::mutex update_m;
     double tx_update_time = 0;
@@ -2314,6 +2258,15 @@ public:
     }
 
 private:
+    // A hint for the next writer of a migrated row. Fixed-size and replaceable:
+    // eviction (and restart) always fall back to the persistent row undo chain.
+    struct AbortImageSlot {
+        uint64_t owner = 0;
+        undo::RowImage before;
+    };
+    std::array<AbortImageSlot, 4096> abort_images_;
+    std::array<std::mutex, 64> abort_image_mutexes_;
+
     bthread::ConditionVariable log_flush_trigger_cond;
     LLSN requested_flush_lsn_{0}; // protected by persist_lsn_mtx
     bool log_flush_batch_ready_{false};
@@ -2340,7 +2293,7 @@ private:
     brpc::Channel* nodes_channel; //与其他计算节点通信的channel
     page_table_service::PageTableServiceImpl* page_table_service_impl_; // 保存在类中，以便本地调用
 
-    LockWaitManager lock_wait_mgr_; // 元组锁等待管理器（WAIT_DETECT 模式）
+    TxnStatusTable txn_status_; // 最小 TIT：活跃事务 + 已结束事务结果
 
     // 当前已经完成的协程计数
     std::atomic<int> alive_fiber_cnt;

@@ -1,8 +1,11 @@
 # Undo / MVCC 分阶段落地计划
 
-计划制定：2026-11-17；状态同步：2026-11-19。核对基线/实际 HEAD：`09fed8e`，实现位于未提交改动中。P0/P1 基础、P2 存储、P3 单节点 Lazy、P4 两节点 Lazy、P5 2PC/mix/Cornus 正常运行路径及 P7 当前范围验收已有源码接入；P7 已在 AliYun1 重新构建并运行组件、单节点、两节点、19 组负载矩阵、Cornus 和受控性能观察。本文保留阶段任务与退出标准，实际完成情况以 [实施交接](UNDO_MVCC_IMPLEMENTATION_PROGRESS.md) 顶部为准。
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
 
-上层约束以 [已确认设计](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/doc/UNDO_MVCC_DESIGN_20261117.md) 为准；本文规定实施顺序、任务边界和验收要求。[新窗口完整提示词](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/doc/UNDO_MVCC_NEW_CHAT_PROMPT_20261117.md) 可以脱离当前聊天使用。Oracle 调研仅为背景，不覆盖已经确认的项目设计。
+
+计划制定：2026-11-17；状态同步：2026-11-19。核对基线/实际 HEAD：`09fed8e`，实现位于未提交改动中。P0/P1 基础、P2 存储、P3 单节点 Lazy、P4 两节点 Lazy、P5 2PC/mix/Cornus 正常运行路径及 P7 当前范围验收已有源码接入；P7 已在验证主机重新构建并运行组件、单节点、两节点、19 组负载矩阵、Cornus 和受控性能观察。本文保留阶段任务与退出标准，实际完成情况以 [实施交接](UNDO_MVCC_IMPLEMENTATION_PROGRESS.md) 顶部为准。
+
+上层约束以 [已确认设计](UNDO_MVCC_DESIGN_20261117.md) 为准；本文规定实施顺序、任务边界和验收要求。[新窗口完整提示词](UNDO_MVCC_NEW_CHAT_PROMPT_20261117.md) 可以脱离当前聊天使用。Oracle 调研仅为背景，不覆盖已经确认的项目设计。
 
 ## 1. 两条主线及其交汇点
 
@@ -49,7 +52,7 @@
 | 分配与配置 | 一次一张 4 KiB 页，writer 交错编号；独立帧预算默认 10000，锁表初始容量默认 10000、越界按需建立，无 sparse_ 开关 |
 | 回放边界 | 当前 P3 用同流顺序和 CheckHistory，不再维护主行历史等待队列；GetUndoPage 等页回放保留；跨流主页面前驱队列保留 |
 | 原型范围 | LogWrite 禁自动重试，不做断线重发/完整故障恢复/HA 验收；保留 WAL 同步、redo 重建/幂等及完整前缀机制 |
-| 当前验收状态 | P3 单节点和 P4 两节点 Lazy 已在 AliYun1 重新运行；跨物理机、3+ 节点、2PC/mix、GC 和故障恢复未验收 |
+| 当前验收状态 | P3 单节点和 P4 两节点 Lazy 已在验证主机重新运行；跨物理机、3+ 节点、2PC/mix、GC 和故障恢复未验收 |
 
 ## 3. P0：协议与共享约定
 
@@ -125,7 +128,7 @@
 
 ## 6. P3：单节点 Lazy 的真实闭环
 
-当前接入说明见 [LAZY_MVCC_P3.md](LAZY_MVCC_P3.md)。业务 Lazy 已统一新路径；P3 单节点已在 AliYun1 重新验证，P4 两节点见实施交接。下面列的是 P3 退出要求。
+当前接入说明见 [LAZY_MVCC_P3.md](LAZY_MVCC_P3.md)。业务 Lazy 已统一新路径；P3 单节点已在验证主机重新验证，P4 两节点见实施交接。下面列的是 P3 退出要求。
 
 ### 任务
 
@@ -212,7 +215,7 @@
 
 ## 11. 编码风格：用断言约束内部不变量
 
-这是用户明确要求。项目已经在 [bufferPool](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/bufferpool.h:185)、[锁等待与交接](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/lock_wait.h:343)、[2PC 参与者](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/twopc_server.cc:312) 大量使用 assert/CHECK。新实现延续这个风格：**内部假设不成立就尽早失败，把出错现场留住，避免层层空值判断、默认值和静默兜底。**
+这是用户明确要求。项目已经在 [bufferPool](../core/bufferpool.h#L185)、[锁等待与交接](https://github.com/HuangDunD/Hybrid_Cloud_MP/blob/09fed8e0f4f9eb1820e7a856d95f2e4de466ea71/core/dtx/lock_wait.h#L343)、[2PC 参与者](../compute_server/twopc_server.cc#L312) 大量使用 assert/CHECK。新实现延续这个风格：**内部假设不成立就尽早失败，把出错现场留住，避免层层空值判断、默认值和静默兜底。**
 
 | 位置 | 应明确断言的条件 |
 |---|---|
@@ -238,13 +241,13 @@
 
 | 入口 | 核对内容 |
 |---|---|
-| [dtx.h](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/dtx.h:466)、[dtx.cc](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/dtx.cc:69)、[timestamp_rpc.h](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/remote_page_table/timestamp_rpc.h:17) | Begin、批量时间戳、只读入口与 `UndoDataItem` 空实现 |
-| [data_item.h](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/base/data_item.h:14)、[lock_wait.h](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/lock_wait.h:199) | 行布局、锁 owner 与创建者、事务状态和延迟清锁 |
-| [dtx_exe.cc](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/dtx/dtx_exe.cc:532)、[tpcc_txn.cc](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/workload/tpcc/tpcc_txn.cc:513) | 回调安装、旧写回、内存回滚、提交捷径、TPCC 删除标记 |
-| [twopc_server.cc](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/twopc_server.cc:156)、[twopc_fetch_server.cc](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/twopc_fetch_server.cc)、[prepared_txn.h](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/compute_node/prepared_txn.h) | Prepare 持久化、Commit 安装与提前解锁、远端读、准备上下文 |
-| [bufferpool.h](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/bufferpool.h)、[server.h](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/server.h:1272)、[server.cc](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/compute_server/server.cc:675) | 页路由、淘汰与转移；当前 `table_id >= 10000` 分支不能直接供 undo 使用，否则可能跳过 WAL 等待 |
-| [log_record.h](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/storage/log_record.h)、[log_manager.cc](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/storage/log_manager.cc)、[logreplay.cc](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/storage/logreplay.cc:417)、[storage_rpc.cc](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/core/storage/storage_rpc.cc:184) | 日志格式、按节点 WAL、存储回放、取页等待；裸 LSN 不表达跨流全序 |
-| [compute_node_config.json](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/config/compute_node_config.json)、[tests/CMakeLists.txt](/Users/noctis/Documents/项目/Hybrid_Cloud_MP/tests/CMakeLists.txt) | undo 独立预算、新测试入口及已有回归目标 |
+| [dtx.h](../core/dtx/dtx.h#L466)、[dtx.cc](../core/dtx/dtx.cc#L69)、[timestamp_rpc.h](../core/remote_page_table/timestamp_rpc.h#L17) | Begin、批量时间戳、只读入口与 `UndoDataItem` 空实现 |
+| [data_item.h](../core/base/data_item.h#L14)、[lock_wait.h](https://github.com/HuangDunD/Hybrid_Cloud_MP/blob/09fed8e0f4f9eb1820e7a856d95f2e4de466ea71/core/dtx/lock_wait.h#L199) | 行布局、锁 owner 与创建者、事务状态和延迟清锁 |
+| [dtx_exe.cc](../core/dtx/dtx_exe.cc#L532)、[tpcc_txn.cc](../workload/tpcc/tpcc_txn.cc#L513) | 回调安装、旧写回、内存回滚、提交捷径、TPCC 删除标记 |
+| [twopc_server.cc](../compute_server/twopc_server.cc#L156)、[twopc_fetch_server.cc](../compute_server/twopc_fetch_server.cc)、[prepared_txn.h](../core/compute_node/prepared_txn.h) | Prepare 持久化、Commit 安装与提前解锁、远端读、准备上下文 |
+| [bufferpool.h](../core/bufferpool.h)、[server.h](../compute_server/server.h#L1272)、[server.cc](../compute_server/server.cc#L675) | 页路由、淘汰与转移；当前 `table_id >= 10000` 分支不能直接供 undo 使用，否则可能跳过 WAL 等待 |
+| [log_record.h](../core/storage/log_record.h)、[log_manager.cc](../core/storage/log_manager.cc)、[logreplay.cc](../core/storage/logreplay.cc#L417)、[storage_rpc.cc](../core/storage/storage_rpc.cc#L184) | 日志格式、按节点 WAL、存储回放、取页等待；裸 LSN 不表达跨流全序 |
+| [compute_node_config.json](../config/compute_node_config.json)、[tests/CMakeLists.txt](../tests/CMakeLists.txt) | undo 独立预算、新测试入口及已有回归目标 |
 
 现有测试里有 `sizeof(DataItem)` 的布局断言。扩展版本元信息后要同时核对序列化、页中记录大小、负载初始化和相关测试；不要只把断言数字改到能编译就结束。使用新生成的测试数据，并对不支持的磁盘格式明确拒绝，不默默解析成新布局。
 
@@ -254,7 +257,7 @@
 
 已有构建目标包括 `lock_wait_test`、`prepared_2pc_test`、`prepare_notification_test`、`page_cost_model_test`、`online_commit_cost_test`。按本阶段改动选择相关目标；修改模式选择/成本估计时再跑后两项。新增测试名称由实现者决定，不能在报告里把计划中的名字当成已经存在的目标。现有 `tests/CMakeLists.txt` 未注册 `add_test`，不能只运行 `ctest` 就声称这些二进制测试通过。
 
-先在本地修改代码，再通过实际可用的 `ssh AliYun1` 登录远程机器；SSH 别名区分大小写。将源码改动同步到远端原 Git 工作区 `/data/workspace/Hybrid_Cloud_MP`，使该目录的 `git status` 能显示改动；部署、构建和验证可使用 `/data/workspace/` 下的独立副本，先核对实际目录、依赖和已有构建目录。根 CMake 会调用 protoc 并可能在源码目录生成文件，配置和构建后检查 diff。缺少依赖时如实记录，不假造通过结果。远端测试使用独立临时数据与端口，避免覆盖已有实验数据。
+先在本地修改代码，再通过实际可用的 `ssh "$BENCH_HOST"` 登录远程机器；SSH 别名区分大小写。将源码改动同步到远端原 Git 工作区 `$PROJECT_ROOT`，使该目录的 `git status` 能显示改动；部署、构建和验证可使用 `$BENCH_WORKDIR/` 下的独立副本，先核对实际目录、依赖和已有构建目录。根 CMake 会调用 protoc 并可能在源码目录生成文件，配置和构建后检查 diff。缺少依赖时如实记录，不假造通过结果。远端测试使用独立临时数据与端口，避免覆盖已有实验数据。
 
 P4—P7 的每轮提示词沿用这一同步要求：同步到远端原 Git 工作区并核对 `git status --short`；独立验证副本不代替原工作区同步。
 

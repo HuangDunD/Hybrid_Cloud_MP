@@ -45,7 +45,7 @@ def craft(root):
                partition_size_per_table=a.partition, log_flush_interval_ms=3,
                log_flush_batch_trigger=16)
     cfg['local_compute_node'].update(thread_num_per_machine=2, coroutine_num=1,
-        txn_system=system_mode, generate_log=1, lock_mode=1, benchmark_run_mode='count',
+        txn_system=system_mode, generate_log=1, benchmark_run_mode='count',
         benchmark_run_seconds=30, benchmark_prewarm_seconds=a.prewarm_seconds, batch_size=16, two_pc_variant=a.variant,
         cornus_prepare_commit=0)
     cfg.setdefault('hybrid_cost_model', {})['enabled'] = 0

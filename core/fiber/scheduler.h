@@ -6,6 +6,7 @@
 #include <deque>
 #include <iostream>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -37,51 +38,24 @@ public:
 
     template<class FiberOrCb>
     void schedule(FiberOrCb fc , int thread = -1 , bool can_push_page = true , LLSN wait_lsn = 0){
-        bool need_tickle = false;
-        {
-            MutexType::Lock lock(m_mutex);
-            need_tickle = scheduleNoLock(fc , thread , can_push_page , wait_lsn);
-        }
-        if (need_tickle){
-            tickle();
-        }
+        MutexType::Lock lock(m_mutex);
+        scheduleNoLock(fc, thread, can_push_page, wait_lsn);
     }
 
     template<class InputIterator>
     void schedule(InputIterator begin, InputIterator end) {
-        bool need_tickle = false;
-        {
-            MutexType::Lock lock(m_mutex);
-            while(begin != end) {
-                need_tickle = scheduleNoLock(&*begin, -1, true, 0) || need_tickle;
-                ++begin;
-            }
-        }
-        if(need_tickle) {
-            tickle();
+        MutexType::Lock lock(m_mutex);
+        while (begin != end) {
+            scheduleNoLock(&*begin++, -1, true, 0);
         }
     }
-
 
     int getActiveThreadCount(){
         return m_activeThreadCount;
     }
 
     void YieldWithTime(uint64_t sleep_us){
-        Fiber::ptr cur = Fiber::GetThis();
-        // 获取当前时间（微秒）并加上超时时间
-        uint64_t current_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::high_resolution_clock::now().time_since_epoch()
-        ).count();
-        uint64_t dead_line = current_time_us + sleep_us;
-        // 将微秒转换为毫秒存储到 delay_ms
-        FiberAndThread ft(cur, -1, dead_line);
-
-        {
-            MutexType::Lock lock(m_mutex);
-            m_fibers.emplace_front(ft);
-        }
-        Fiber::YieldToHold();
+        YieldWithTimeOnThread(sleep_us, -1);
     }
 
     size_t getFibersSize() {
@@ -101,14 +75,29 @@ public:
         uint64_t current_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::high_resolution_clock::now().time_since_epoch()
         ).count();
-        // 检查下，任务队列里是否已经有我自己的任务，如果已经有了，那就不管了
-        if (cur->TryMarkQueued()) {
-            cur->setReadyAtUs(current_time_us + sleep_us);
+        {
             MutexType::Lock lock(m_mutex);
-            m_fibers.push_back(FiberAndThread(cur, thread_id));
-            m_queueSize.fetch_add(1, std::memory_order_relaxed);
+            if (cur->TryMarkQueued()) {
+                cur->setReadyAtUs(current_time_us + sleep_us);
+                m_fibers.emplace_back(cur, thread_id);
+                m_queueSize.fetch_add(1, std::memory_order_relaxed);
+                WakeWorkerNoLock(thread_id);
+            }
         }
         Fiber::YieldToHold();
+    }
+
+    // The caller publishes its pinned fiber before releasing the predicate lock.
+    // A signal racing with swapOut can only execute on this worker after the yield.
+    template<class Guard, class Predicate>
+    void ParkUntil(Guard& guard, Predicate ready) {
+        m_parkedEvents.fetch_add(1, std::memory_order_relaxed);
+        while (!ready()) {
+            guard.unlock();
+            Fiber::YieldToHold();
+            guard.lock();
+        }
+        m_parkedEvents.fetch_sub(1, std::memory_order_relaxed);
     }
 
     void switchTo(int thread = -1);
@@ -141,8 +130,7 @@ protected:
 private:
     // 无锁启动调度器协程
     template<class FiberOrCb>
-    bool scheduleNoLock(FiberOrCb fc, int thread , bool can_push_page , LLSN wait_lsn) {
-        bool need_tickle = m_fibers.empty();
+    void scheduleNoLock(FiberOrCb fc, int thread , bool can_push_page , LLSN wait_lsn) {
         FiberAndThread ft(fc, thread);
         LLSN ready_lsn = m_push_ready_lsn.load(std::memory_order_relaxed);
         ft.can_push_page = can_push_page || wait_lsn == 0 || wait_lsn <= ready_lsn;
@@ -150,13 +138,16 @@ private:
         // 如果队列里已经有这个任务了，那就立刻把这个任务的时间给设置成 0
         if (ft.fiber) {
             ft.fiber->setReadyAtUs(0);
-            if (!ft.fiber->TryMarkQueued()) return false;
+            if (!ft.fiber->TryMarkQueued()) {
+                WakeWorkerNoLock(thread);
+                return;
+            }
         }
         if(ft.fiber || ft.cb) {
             m_fibers.push_back(ft);
             m_queueSize.fetch_add(1, std::memory_order_relaxed);
         }
-        return need_tickle;
+        WakeWorkerNoLock(thread);
     }
 
     struct FiberAndThread {
@@ -213,6 +204,10 @@ private:
     };
 
 private:
+    void WakeWorkerNoLock(int thread);
+    bool TakeReady(FiberAndThread& task, int thread);
+    std::map<int, std::condition_variable_any*> sleepers_;
+    std::atomic<unsigned> m_parkedEvents{0};
     MutexType m_mutex;
     std::vector<Thread::ptr> m_threads;
     std::list<FiberAndThread> m_fibers;
@@ -228,8 +223,8 @@ protected:
     size_t m_threadCount = 0;
     std::atomic<size_t> m_activeThreadCount = {0};
     std::atomic<size_t> m_idleThreadCount = {0};
-    bool m_stopping = true;
-    bool m_autoStop = false;
+    std::atomic<bool> m_stopping{true};
+    std::atomic<bool> m_autoStop{false};
     int m_rootThread = 0;
 
     std::atomic<LLSN> m_push_ready_lsn{0};

@@ -233,10 +233,15 @@ void Exercise(Fixture& f, const std::string& bench) {
     f.server->Mvcc().Undo().ClearCache();
     f.EvictMain(key);
     aborting->TxAbortWorkLoad();
+    auto helper = f.Begin();
+    for (const auto k : {key, key2})
+        helper->AddToReadWriteSet(std::make_shared<DataItem>(f.primary), k);
+    CHECK(helper->TxExe()); // Existing-slot write admission repairs evicted aborted versions.
+    f.Commit(*helper);
     CHECK(undo::EncodeRow(f.Current(key)) == undo::EncodeRow(before_abort));
     CHECK(undo::EncodeRow(f.Current(key2)) == undo::EncodeRow(before_abort2));
     CHECK(f.server->UndoEvictions() > 0);
-    std::cout << "PASS real DTX: 40 overwrites, small undo LRU, main eviction/refetch, reverse abort\n";
+    std::cout << "PASS real DTX: 40 overwrites, small undo LRU, evicted abort, writer restores both version chains\n";
     f.Commit(*old100);
 
     const table_id_t tomb_table = bench == "tpcc" ? 4 : 0;

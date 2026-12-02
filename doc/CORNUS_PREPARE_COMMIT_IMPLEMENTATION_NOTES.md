@@ -1,5 +1,8 @@
 # 持久化 Prepare 提交优化：实现与验证记录
 
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
+
+
 日期：2026-10-23。
 
 更新：2026-10-25，开启开关时已进一步改为存储汇总持久化 YES 并直接通知协调者，详见 [存储通知实现记录](CORNUS_STORAGE_NOTIFY_IMPLEMENTATION_NOTES.md)。下文保留基础版本的实施与验证记录；当前版本不再等待全部 Prepare RPC 返回才发起 Commit。

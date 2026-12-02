@@ -48,6 +48,7 @@ message SqlRecovery {
             uint64 first_commit_ts = 3; // zero for unstamped legacy WAL; a range groups consecutive timestamps and local IDs
         }
         repeated Range committed = 2;
+        repeated Range aborted = 3; // Explicit durable Abort records, grouped by consecutive local IDs.
     }
     repeated Writer writers = 6;
 }

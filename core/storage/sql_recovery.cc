@@ -76,12 +76,17 @@ void SqlRecovery::Observe(const LogRecord& log) {
         const auto it = changes_.find(id);
         const bool stamped = log.log_type_ == LogType::MVCC_COMMIT;
         CHECK(!stamped || it != changes_.end()) << "commit timestamp without a writer version";
+        if (log.log_type_ == LogType::ABORT) {
+            CHECK(!writer.committed.count(tid) && writer.aborted.insert(tid).second);
+            // Rows left on other nodes may still name this creator at cold boot.
+            if (it != changes_.end()) CHECK(it->second.sealed == it->second.pages);
+            return;
+        }
         if (it == changes_.end()) return;  // locking without a version install
         const auto& c = it->second;
         const size_t owned = std::count_if(c.rows.begin(), c.rows.end(),
                                             [](const auto& row) { return row.second; });
         CHECK(c.sealed == c.pages && (owned == 0 || owned == c.rows.size()));
-        CHECK(log.log_type_ != LogType::ABORT || owned == 0);
         CHECK((!stamped && log.log_type_ != LogType::COMMIT) || owned == c.rows.size());
         CHECK(!stamped || owned > 0);
         if (owned) {
@@ -102,7 +107,10 @@ void SqlRecovery::ObserveBenchmark(const LogRecord& log) {
     const auto tid = uint64_t(log.log_tid_);
     auto& writer = writers_[producer];
     writer.max_lsn = std::max(writer.max_lsn, uint64_t(log.lsn_));
-    if (log.log_type_ == LogType::UNDO_PAGE) {
+    if (log.log_type_ == LogType::ABORT) {
+        CHECK(tid && tid < (UINT64_MAX >> 8) && writer.aborted.insert(tid).second);
+        writer.max_id = std::max(writer.max_id, tid);
+    } else if (log.log_type_ == LogType::UNDO_PAGE) {
         const auto& redo = static_cast<const undo::Redo&>(log);
         if (epoch_.empty()) epoch_ = redo.segment.epoch;
         CHECK(redo.segment.epoch == epoch_ && redo.page.writer == producer && redo.segment.local == tid);
@@ -247,10 +255,19 @@ bool SqlRecovery::Join(const storage_service::OpendbRequest& req, storage_servic
     out->set_undo_pages(local.max_page);
     out->set_writer_lsn(local.max_lsn);
     for (const auto& [home, writer] : writers_) {
-        if (writer.committed.empty()) continue;
+        if (writer.committed.empty() && writer.aborted.empty()) continue;
         auto* list = out->add_writers();
         list->set_home(home);
         storage_service::SqlRecovery::Writer::Range* run = nullptr;
+        for (const auto tid : writer.aborted) {
+            CHECK(!writer.committed.count(tid));
+            if (!run || tid != run->last() + 1) {
+                run = list->add_aborted();
+                run->set_first(tid);
+            }
+            run->set_last(tid);
+        }
+        run = nullptr;
         for (const auto& [tid, ts] : writer.committed) {
             const bool consecutive = run && tid == run->last() + 1 &&
                 (ts ? run->first_commit_ts() && ts == run->first_commit_ts() + (tid - run->first())
@@ -282,7 +299,7 @@ bool SqlRecovery::RecoverRow(DataItem& item, const undo::RowId& id, undo::Store&
         if (writers_.at(creator.home).committed.count(creator.local)) break;
         const Id owner{creator.home, creator.local};
         CHECK(benchmark_ ? benchmark_installs_.count({creator.home, creator.local, ref.page.writer})
-                         : changes_.count(owner) && !ended_.count(owner))
+                         : changes_.count(owner) && (!ended_.count(owner) || writers_.at(creator.home).aborted.count(creator.local)))
             << "unproven uncommitted version";
         CHECK(visited.emplace(ref.page, ref.slot).second);
         const undo::RowImage row{id, {creator, false, !item.valid}, ref, std::string(value)};

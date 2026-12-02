@@ -42,7 +42,7 @@ cfg.update(mvcc_epoch=hashlib.sha256(str(OUT).encode()).hexdigest()[:16],
            buffer_pool_size='64kB', use_rdma=False, push_page_with_scheduler=0,
            log_flush_interval_ms=3, log_flush_batch_trigger=16)
 cfg['local_compute_node'].update(machine_id=0, thread_num_per_machine=2, coroutine_num=1,
-    txn_system=1, generate_log=1, lock_mode=1, benchmark_run_mode='count', batch_size=16)
+    txn_system=1, generate_log=1, benchmark_run_mode='count', batch_size=16)
 cfg['remote_compute_nodes'] = dict(remote_compute_node_ips=['127.0.0.1', '127.0.0.1'],
                                    remote_compute_node_port=compute_ports)
 cfg['remote_server_nodes'] = dict(remote_server_node_ips=['127.0.0.1'],
@@ -266,7 +266,7 @@ try:
     check(int(n0.cmd('MAIN_X_COUNT')) == fetches + 1, 'inline overwrite of a private alias uses one FetchX')
     check(read(n1, reader, T, key0) == 90, 'remote snapshot follows undo to the physical pre-image')
     abort(n0, writer)
-    check(read(n1, reader, T, key0) == 90, 'abort restores the physical pre-image')
+    check(read(n1, reader, T, key0) == 90, 'reader sees the pre-image after abort')
     commit(n1, reader)
 
     b_high_old = check_tso_tit_order(n0, n1, T, key0, key1)
@@ -282,13 +282,77 @@ try:
     check(read(n1, b_high_old, T, key0) == 80, 'old snapshot reads history of uncommitted migrated row')
     n0.cmd('CLEAR_UNDO'); n1.cmd('CLEAR_UNDO')
     n1.cmd(f'EVICT_MAIN {T} {key0}'); n0.cmd(f'EVICT_MAIN {T} {key0}')
+    # Keep a second, changed row exclusively local to the aborting node.
+    write(n0, a, T, key1, 61)
+    assert n0.cmd(f'LOCAL_X_ROW {T} {key1}').startswith('LOCKED')
+    fetches = int(n0.cmd('MAIN_X_COUNT'))
     abort(n0, a)
+    check(int(n0.cmd('MAIN_X_COUNT')) == fetches, 'abort issued no demand X fetch for either main page')
+    check(n0.cmd(f'LOCAL_X_ROW {T} {key1}') == 'FREE' and
+          n0.cmd(f'CURRENT {T} {key1}').startswith('OK 60 '), 'local row restored and unlocked at abort')
     check(read(n1, b_high_old, T, key0) == 80, 'old snapshot still reads old value after abort')
     current = n1.cmd(f'CURRENT {T} {key0}')
-    check(current.startswith('OK 70 '), 'abort restored the migrated main page')
+    check(current.startswith('OK 50 '), 'evicted row still physically contains the aborted creator')
+    helper = begin(n1)
+    check(read(n1, helper, T, key0) == 70, 'fresh reader skips the aborted head without changing the page')
+    steps = parse_kv(n1.cmd('STATS'))['rollback_steps']
+    write(n1, helper, T, key0, 75)
+    check(parse_kv(n1.cmd('STATS'))['rollback_steps'] == steps,
+          'TIT reply supplies the pre-image without a remote undo walk')
+    abort(n1, helper)
+    check(n1.cmd(f'CURRENT {T} {key0}').startswith('OK 70 '), 'helper abort restores 70, never the aborted 50')
     check(n1.cmd(f"QUERY_STATUS 0 {a['local']}") == 'FOUND ABORTED 0',
           'aborted creator is explicitly ABORTED, not unknown/committed')
     commit(n1, b_high_old)
+
+    # Discard the optional home hint after abort. The next writer must unwind
+    # both installs, retaining the complete pre-transaction version and link.
+    original = n1.cmd(f'CURRENT {T} {key0}')
+    doomed = begin(n0)
+    write(n0, doomed, T, key0, 48)
+    write(n0, doomed, T, key0, 49)
+    n1.cmd(f'FETCH_X_MAIN {T} {key0}')
+    abort(n0, doomed)
+    n0.cmd('CLEAR_UNDO')
+    replacement = begin(n1)
+    steps = parse_kv(n1.cmd('STATS'))['rollback_steps']
+    write(n1, replacement, T, key0, 76)
+    check(parse_kv(n1.cmd('STATS'))['rollback_steps'] == steps + 2,
+          'cache miss unwinds both installs from persistent undo')
+    abort(n1, replacement)
+    check(n1.cmd(f'CURRENT {T} {key0}') == original,
+          'second abort restores the original bytes, creator and history link')
+
+    # With no changed row the only record added by abort is its decision.
+    # Observe the append while storage flushing is paused on the home node.
+    lock_only = begin(n0)
+    write(n0, lock_only, T, key1, 60)
+    contender = begin(n1)
+    n0.cmd('PAUSE_FLUSH')
+    try:
+        n0.cmd('FLUSH')
+        prior = parse_kv(n0.cmd('STATS'))['current_lsn']
+        result_id = int(n0.cmd(f"ABORT_ASYNC {lock_only['handle']}").split()[1])
+        deadline = time.monotonic() + 10
+        while parse_kv(n0.cmd('STATS'))['current_lsn'] == prior:
+            assert time.monotonic() < deadline, 'abort did not append a WAL record'
+            time.sleep(0.005)
+        check(n0.cmd(f'TRY_RESULT {result_id}') == 'PENDING' and
+              n1.cmd(f"QUERY_STATUS 0 {lock_only['local']}") == 'FOUND ACTIVE 0' and
+              n0.cmd(f'LOCAL_X_ROW {T} {key1}').startswith('LOCKED'),
+              'undurable abort retains the record lock and home TIT stays active')
+        check(n1.cmd(f"WRITE {contender['handle']} {T} {key1} 62") == 'ABORTING' and
+              n0.cmd(f'TRY_RESULT {result_id}') == 'PENDING',
+              'NO_WAIT contender aborts while the old owner is waiting for durable WAL')
+    finally:
+        n0.cmd('RESUME_FLUSH')
+    check(n0.cmd(f'RESULT {result_id}') == 'OK 0' and
+          n1.cmd(f"QUERY_STATUS 0 {lock_only['local']}") == 'FOUND ABORTED 0',
+          'durable lock-only abort publishes the terminal decision')
+    retry = begin(n1)
+    write(n1, retry, T, key1, 62)
+    abort(n1, retry)
+    check(n1.cmd(f'CURRENT {T} {key1}').startswith('OK 60 '), 'retry after durable abort restores its original value')
 
     # 5. Commit after main-page migration and eviction.
     a = begin(n0); write(n0, a, T, key0, 40); n0.cmd('FLUSH')
@@ -334,6 +398,12 @@ try:
     b_now = begin(n1); check(read(n1, b_now, T, key0) == 30, 'new snapshot reads latest after eviction')
     commit(n1, hist); commit(n1, b_now)
     check(n1.cmd(f'QUERY_STATUS 0 999999999').startswith('UNKNOWN'), 'unknown creator is explicit, never treated as committed')
+    empty = begin(n0)
+    previous_lsn = parse_kv(n0.cmd('STATS'))['current_lsn']
+    abort(n0, empty)
+    check(parse_kv(n0.cmd('STATS'))['persisted_lsn'] == previous_lsn + 1 and
+          n1.cmd(f"QUERY_STATUS 0 {empty['local']}") == 'FOUND ABORTED 0',
+          'abort with no locks or installed writes persists exactly one decision record')
 
     # Shutdown both compute nodes together: the remote meta barrier needs both.
     shutdown = {}

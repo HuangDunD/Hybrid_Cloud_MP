@@ -9,6 +9,11 @@
 在 **lazy** 模式下，采用 **日志回放** 机制来确保页面的正确性,
 **SQL** 模式目前仅支持 **lazy** 模式运行，其它模式暂不支持
 
+Lazy 页锁在发生冲突时按页排队。释放写锁只唤醒队首写者，连续的队首读者可以同时获得读锁。
+所有计算节点的 `config/compute_node_config.json` 使用相同的顶层选项 `lazy_fifo_recall`。
+默认值为 `true`。远程回收抵达时，本地先服务已经排队且当前权限可以满足的请求，随后归还权限。
+设为 `false` 可对照测试远程回收优先和原有的全局读合批策略。两种设置都使用本地定向唤醒。
+
 > **注意**：启动时，需确保存储层、元信息层和计算层的启动模式保持一致（例如均为 `sql` 或均为 `ycsb`）。
 
 ---
@@ -143,10 +148,12 @@ TPC-C 的仓库从 1 编号，节点号为 `(warehouse_id - 1) % ComputeNodeCoun
 - **数据规模** 需要让每个计算节点都有可采样的业务 key。页分区模式中的 sysbench 本地事务还要求每个节点都拥有容得下完整范围的连续 ID 区间。
 - **结果** 每个节点的 `result.txt` 包含逐类型的尝试和提交数。`oltp_all_local_attempts` 统计全本地尝试。纯 2PC 的 sysbench 按每次尝试实际访问的行节点统计，读取远端范围行也计为跨节点。`oltp_zero_writer_attempts`、`oltp_single_writer_attempts` 和 `oltp_multi_writer_attempts` 按计划写入的节点数计数。`oltp_business_misses` 是 TATP 因缺行、条件未命中或重复插入而回滚的尝试，已包含在总回滚数中。这些计数均排除预热。
 
-在 AliYun1 编译 `storage_pool`、`remote_node` 和 `compute_server` 后，可以运行三节点正确性验收。结果目录使用尚未创建的路径。
+性能压测默认在各计算节点完成事务和最终提交屏障后停止后台回放，并保存此时的存储统计。每轮的 `stats.log` 在 `storage_shutdown` 中记录收尾策略、耗时、未读取的 WAL 和等待前驱的记录数。需要校验最终数据页时，新建计划请加 `--drain-storage-replay`，等待 WAL 全量回放并同步数据页和 undo。断点续跑沿用计划中记录的策略。
+
+在压测主机编译 `storage_pool`、`remote_node` 和 `compute_server` 后，可以运行三节点正确性验收。用 `HYBRID_BENCHMARK_WORKSPACE` 指定使用隔离运行目录的仓库，也可以在该机的 `~/.config/hybrid-cloud-mp/aliyun-ssh.json` 中设置 `ISOLATED_WORKSPACE`。结果目录使用尚未创建的路径。
 
 ```bash
-python3 tests/integration/run_native_oltp.py --result-dir result_oltp/check_01
+HYBRID_BENCHMARK_WORKSPACE="$PWD" python3 tests/integration/run_native_oltp.py --result-dir result_oltp/check_01
 ```
 
 验收通过 `test_multi_node.py` 执行 18 组实验。每组结束时，在临时存储目录回收之前检查 WAL 回放后的数据，并将校验结果写入该组的 `data_verification.txt`。正确性测试使用 32 MB 的每流 WAL 预分配。

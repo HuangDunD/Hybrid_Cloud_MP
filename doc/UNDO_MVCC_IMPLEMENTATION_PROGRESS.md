@@ -1,8 +1,11 @@
 # Undo / MVCC 实施交接
 
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
+
+
 ## SQL Lazy 快照隔离验收（2026-11-19）
 
-**本轮 SQL MVCC 退出条件已达到。** AliYun1 同机单计算节点的真实 SQL 多连接验收通过 172 项，双计算节点通过 203 项（含原有 SQL 回归）。另有双节点写者等待 8 项、单节点受控容量 4 项通过。四个测试驱动均退出 0。下文 P7 及更早章节保留原阶段的范围与结果。
+**本轮 SQL MVCC 退出条件已达到。** 验证主机同机单计算节点的真实 SQL 多连接验收通过 172 项，双计算节点通过 203 项（含原有 SQL 回归）。另有双节点写者等待 8 项、单节点受控容量 4 项通过。四个测试驱动均退出 0。下文 P7 及更早章节保留原阶段的范围与结果。
 
 ### SQL 已接通的路径与行为
 
@@ -13,18 +16,19 @@
 - 首次 INSERT 在页保护下占位，并为主键建立唯一索引入口。版本链起点是初始墓碑，首次可见值带真实 creator 和指向该墓碑的 undo。可见墓碑表示无行，其余非初始版本必须有有效前驱。提交 DELETE、插入后回滚、插入再删除都保留已占用的 bitmap 槽及对应 BLink 入口，FSM 不返还该空间。同键重插沿原 RID 的链追加新版本。无主键行以物理页号和槽号组成内部键。
 - CREATE/DROP 使用独立自动提交命令。各计算节点按成员顺序取得 DDL 互斥保护。任一节点有活跃 SQL 事务（包括仅执行过 BEGIN）就向 DDL 客户端返回 busy。显式事务内执行 DDL 返回错误并回滚。DROP 在清缓存、关闭文件、复用表名或 ID 前排空旧表 WAL 回放，清除旧的文件描述符和页进度。节点收到建表通知时核对目录中的表身份。
 
-### AliYun1 隔离部署与复核命令
+### 验证主机的隔离部署与复核命令
 
-本地工作树及远端原项目 `/data/workspace/Hybrid_Cloud_MP` 的基线均为 `09fed8e`。本轮在本地既有暂存和未暂存改动上实施。SSH 配置使用区分大小写的别名 `AliYun1`。原项目仅查询路径及 HEAD。独立副本是 `/data/workspace/sql-mvcc-20261119.zoQkyD`，使用系统 brpc。各次运行新建自己的 `validation/<运行名>/run/storage/sql_mvcc_db` 和配置，测试脚本拒绝覆盖已存在的输出目录。
+本地工作树及远端原项目 `$PROJECT_ROOT` 的基线均为 `09fed8e`。本轮在本地既有暂存和未暂存改动上实施。原项目仅查询路径及 HEAD。独立副本是 `$BENCH_WORKDIR/sql-mvcc-20261119.zoQkyD`，使用系统 brpc。各次运行新建自己的 `validation/<运行名>/run/storage/sql_mvcc_db` 和配置，测试脚本拒绝覆盖已存在的输出目录。
 
 ```bash
-# 本地仓库根目录执行。下面是本次已创建的远端目录。
-ssh AliYun1 'ls -d /data/workspace/Hybrid_Cloud_MP && git -C /data/workspace/Hybrid_Cloud_MP rev-parse HEAD'
+# 在本地仓库根目录执行。BENCH_HOST 指向 SSH 主机，BENCH_WORKDIR 指向远端验证目录的父目录。
+# 远端环境的 PROJECT_ROOT 指向原仓库。
+ssh "$BENCH_HOST" 'ls -d "$PROJECT_ROOT" && git -C "$PROJECT_ROOT" rev-parse HEAD'
 rsync -az --exclude=.git --exclude=.DS_Store --exclude=thirdparty/brpc/ \
-  --exclude='*.pb.cc' --exclude='*.pb.h' ./ AliYun1:/data/workspace/sql-mvcc-20261119.zoQkyD/
+  --exclude='*.pb.cc' --exclude='*.pb.h' ./ "$BENCH_HOST:$BENCH_WORKDIR/sql-mvcc-20261119.zoQkyD/"
 
-# 以下在 AliYun1 的独立副本执行。再次运行测试时给 --output 新目录名。
-cd /data/workspace/sql-mvcc-20261119.zoQkyD
+# 以下在验证主机的独立副本执行。再次运行测试时给 --output 新目录名。
+cd "$BENCH_WORKDIR/sql-mvcc-20261119.zoQkyD"
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-g1
 cmake --build build -j8
 sha256sum -c proto.after
@@ -96,15 +100,15 @@ done
 
 ## 本轮基线、工作方式和远端目录（P5）
 
-- 本地仓库 `/Users/noctis/Documents/项目/Hybrid_Cloud_MP`，实际 HEAD 仍为 `09fed8e`；实现位于未提交的工作区/暂存区，未 reset、未回退、未 commit。检查了仓库及祖先 AGENTS.md，没有适用文件。
-- 先重新读设计、阶段计划、SCN 协议、P3 说明和 P4 交接，再按源码核实 P1 可见性、P2 undo/redo、P3 单节点 Lazy、P4 两节点 Lazy。**在改动前先用 P4 既有产物 `/data/workspace/mvcc-p4-final-20261118.EGBTUI` 重跑两节点 Lazy 集成测试，退出码 0**，确认前置能力可用：
+- 本地仓库 `$PROJECT_ROOT`，实际 HEAD 仍为 `09fed8e`；实现位于未提交的工作区/暂存区，未 reset、未回退、未 commit。检查了仓库及祖先 AGENTS.md，没有适用文件。
+- 先重新读设计、阶段计划、SCN 协议、P3 说明和 P4 交接，再按源码核实 P1 可见性、P2 undo/redo、P3 单节点 Lazy、P4 两节点 Lazy。**在改动前先用 P4 既有产物 `$BENCH_WORKDIR/mvcc-p4-final-20261118.EGBTUI` 重跑两节点 Lazy 集成测试，退出码 0**，确认前置能力可用：
 
 ```bash
-cd /data/workspace/mvcc-p4-final-20261118.EGBTUI
+cd "$BENCH_WORKDIR/mvcc-p4-final-20261118.EGBTUI"
 rm -rf /tmp/p4-baseline-check && mkdir -p /tmp/p4-baseline-check
 python3 tests/integration/run_lazy_mvcc_cluster.py --source .   --output /tmp/p4-baseline-check/multinode
 ```
-- 远端原项目 `/data/workspace/Hybrid_Cloud_MP`（HEAD 同为本提交）先同步全部源码，`git status` 能显示改动；构建与验证使用独立副本 **`/data/workspace/mvcc-p5-20261119.ObCEe1`**，从空 `build/` 全量构建。没有复用旧实验数据。
+- 远端原项目 `$PROJECT_ROOT`（HEAD 同为本提交）先同步全部源码，`git status` 能显示改动；构建与验证使用独立副本 **`$BENCH_WORKDIR/mvcc-p5-20261119.ObCEe1`**，从空 `build/` 全量构建。没有复用旧实验数据。
 - 远端环境：GCC 11.4.0、CMake 3.22.1、protoc 3.12.4、`/usr/local` brpc 1.9.0。所有测试使用 `127.0.0.1`、新 epoch、新数据目录与随机端口；没有覆盖已有实验数据。
 - **根 CMake 在 configure 阶段调用 protoc**。修改 `core/**/*.proto` 后必须重新执行 `cmake -S . -B build`，否则生成的 `.pb.*` 仍是旧协议；本轮 2PC 协议改动期间实际踩到过这一点，已通过重新 configure 解决。
 
@@ -141,12 +145,12 @@ python3 tests/integration/run_lazy_mvcc_cluster.py --source .   --output /tmp/p4
 6. **幂等**：重复 Prepare 返回同一 durable 前缀；相同 commit_scn 的重复 Commit 返回原 installed/durable；不同 commit_scn 或不同写集显式失败；Release 和 finish-only drain 均记录身份并幂等。2PC 位置分配/证据提交重复也按同一 Plan/Resolution 核对。
 7. **模式覆盖**：SYSTEM_MODE 2 的普通 `2pc`、`2pc-cornus`、`2pc-cornus-opt`，以及 SYSTEM_MODE 4 mix 的强制 Lazy 与分布式 2PC 分支；零写、单本地写、单远端写、多写参与者路径均验证。
 
-## P5 在 Aliyun1 的部署、构建与验证
+## P5 在验证主机的部署、构建与验证
 
-远端验证副本：`/data/workspace/mvcc-p5-20261119.ObCEe1`；原工作区 `/data/workspace/Hybrid_Cloud_MP` 同步同一份源码并核对 `git status --short`。构建：
+远端验证副本：`$BENCH_WORKDIR/mvcc-p5-20261119.ObCEe1`；原工作区 `$PROJECT_ROOT` 同步同一份源码并核对 `git status --short`。构建：
 
 ```bash
-cd /data/workspace/mvcc-p5-20261119.ObCEe1
+cd "$BENCH_WORKDIR/mvcc-p5-20261119.ObCEe1"
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j8
 ```
@@ -258,15 +262,15 @@ python3 tests/integration/run_mvcc_multinode_workload.py --source . \
 
 ## P5 退出条件结论
 
-计划要求“所有参与者统一可见，覆盖 Prepare / Commit 和零、单、多写参与者路径”。本轮已在 Aliyun1 用真实两计算进程验证：普通 2PC、两个 Cornus 分支、mix 的 Lazy/分布式分支；零写、单本地写、单远端写、多写；自读、远端历史、SI 冲突、允许 Abort 阶段的回滚、延迟清锁/发布后取得、页面迁移相关历史读取、undo 缓存淘汰、少一个 WAL/安装/ACK 时不提前成功。**P5 的正常运行路径退出条件已达到**；完整崩溃决议、GC、页复用、空间压力和 HA 明确留给 P6/P7，本轮不宣称这些能力。
+计划要求“所有参与者统一可见，覆盖 Prepare / Commit 和零、单、多写参与者路径”。本轮已在验证主机用真实两计算进程验证：普通 2PC、两个 Cornus 分支、mix 的 Lazy/分布式分支；零写、单本地写、单远端写、多写；自读、远端历史、SI 冲突、允许 Abort 阶段的回滚、延迟清锁/发布后取得、页面迁移相关历史读取、undo 缓存淘汰、少一个 WAL/安装/ACK 时不提前成功。**P5 的正常运行路径退出条件已达到**；完整崩溃决议、GC、页复用、空间压力和 HA 明确留给 P6/P7，本轮不宣称这些能力。
 
 # P4 历史交接记录（2026-11-18，保留原结果）
 
 ## 本轮基线、工作方式和远端目录
 
-- 本地目录 `/Users/noctis/Documents/项目/Hybrid_Cloud_MP`，实际 HEAD 为 `09fed8e`，实现仍在工作区/暂存区。检查了仓库及祖先 AGENTS.md，没有适用文件；未回退、未 reset、未 commit，保留已有暂存/未暂存/未跟踪文件。
+- 本地目录 `$PROJECT_ROOT`，实际 HEAD 为 `09fed8e`，实现仍在工作区/暂存区。检查了仓库及祖先 AGENTS.md，没有适用文件；未回退、未 reset、未 commit，保留已有暂存/未暂存/未跟踪文件。
 - 先读取设计、阶段计划、SCN 协议、P3 说明和本交接的旧内容，再按源码核实 P3。**P3 的原有测试入口在修复一个真实缺陷后通过**，不是直接引用历史结果。
-- 远端实际原项目为 `/data/workspace/Hybrid_Cloud_MP`，HEAD 同为 `09fed8e`。所有本地修改先完成，再同步到远端原 Git 工作区；实际构建/验证使用独立副本 `/data/workspace/mvcc-p4-20261118.aYPrVM`；最终又建立全新副本 **`/data/workspace/mvcc-p4-final-20261118.EGBTUI`**，从空 `build/` 全量构建并重跑全部测试。原工作区只同步源码，不覆盖实验数据。
+- 远端实际原项目为 `$PROJECT_ROOT`，HEAD 同为 `09fed8e`。所有本地修改先完成，再同步到远端原 Git 工作区；实际构建/验证使用独立副本 `$BENCH_WORKDIR/mvcc-p4-20261118.aYPrVM`；最终又建立全新副本 **`$BENCH_WORKDIR/mvcc-p4-final-20261118.EGBTUI`**，从空 `build/` 全量构建并重跑全部测试。原工作区只同步源码，不覆盖实验数据。
 - 远端环境：GCC 11.4.0、CMake 3.22.1、protoc 3.12.4、`/usr/local` brpc 1.9.0。验证全部使用 `127.0.0.1`、新 epoch、新数据目录和随机端口；没有复用旧实验数据。
 
 ## 相比 P3，本轮代码改了什么
@@ -297,9 +301,9 @@ python3 tests/integration/run_mvcc_multinode_workload.py --source . \
 7. **快照保留**：Begin 在返回 Context 前登记；结束/提交后 `End`。P4 未实现 GC，但长快照跨多次提交、迁移、淘汰、并发追加仍保持可读；没有“快照已使用但尚未登记”的窗口。
 8. **发布失败语义**：Commit RPC 只返回 committed+slot；缺 ACK、RPC 失败、未知状态都失败，不伪造成功。Stage 后、Advance 前节点本地状态虽已 COMMITTED，但 safe_scn 不推进；测试用 held Stage ACK 验证了这一点。
 
-## Aliyun1 实际部署、构建与测试命令
+## 验证主机实际部署、构建与测试命令
 
-最终工作目录为 `/data/workspace/mvcc-p4-final-20261118.EGBTUI`（全新独立副本，空 build）。以下命令和退出状态来自该副本；原 Git 工作区 `/data/workspace/Hybrid_Cloud_MP` 已同步，`git status --short` 显示 51 项改动/未跟踪源码。
+最终工作目录为 `$BENCH_WORKDIR/mvcc-p4-final-20261118.EGBTUI`（全新独立副本，空 build）。以下命令和退出状态来自该副本；原 Git 工作区 `$PROJECT_ROOT` 已同步，`git status --short` 显示 51 项改动/未跟踪源码。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
@@ -352,7 +356,7 @@ P4 两节点测试的关键观测（`validation/multinode/result.json`、`contro
 
 ## 尚未验证的条件及原因
 
-- 只在同一台 Aliyun1 上用两个 loopback 计算进程验证，未跨物理机、未经过真实网络延迟/丢包/RDMA；两台以上、三成员及以上未测。
+- 只在同一台验证主机上用两个 loopback 计算进程验证，未跨物理机、未经过真实网络延迟/丢包/RDMA；两台以上、三成员及以上未测。
 - 协调点固定为节点 0，未实现协调点故障切换、重启恢复、ACK 丢失重试或成员增删；RPC 失败当前按项目约定直接失败。
 - 没有 P6 GC/页槽复用/磁盘配额；长快照保留只依赖不回收，不能证明真实复用下的代次安全。
 - 未验证“封口 undo 页同时被两个以上节点作为只读副本”的专门断言；已有跨节点 S 读取和权限转移统计，但多读者缓存是后续专项。
@@ -374,9 +378,9 @@ P4 两节点测试的关键观测（`validation/multinode/result.json`、`contro
 
 ## P3 基线与部署
 
-- 本地 `/Users/noctis/Documents/项目/Hybrid_Cloud_MP`，HEAD `09fed8e0f4f9eb1820e7a856d95f2e4de466ea71`。检查了仓库状态、目录及祖先 AGENTS.md（无适用文件），按要求读取设计、计划、SCN 协议和 P2 进度；依据源码和重新执行的测试核实 P1/P2。未回退、未创建 commit，保留用户已有改动及暂存状态。D1—D9 不变。
-- 所有修改先在本地进行，再通过实际 SSH 别名 `AliYun1` 同步。原项目核实为 `/data/workspace/Hybrid_Cloud_MP`，HEAD 同上；原 Git 工作区已同步本轮源码，`git status` 可见修改。收尾时原目录已经出现本轮中间版本的同步内容，逐文件比较后只补齐本轮后续改动；同步前后按 SHA-256 检查，没有覆盖其他内容。
-- 独立构建/验证目录：**`/data/workspace/mvcc-p3-20261118.klAcLX`**。旧实验数据不参与本轮；每个测试用 `tests/integration/run_lazy_mvcc.py` 创建全新目录、配置、epoch、数据和五个独立端口。未在原 Git 工作区重建已有实验数据。
+- 本地 `$PROJECT_ROOT`，HEAD `09fed8e0f4f9eb1820e7a856d95f2e4de466ea71`。检查了仓库状态、目录及祖先 AGENTS.md（无适用文件），按要求读取设计、计划、SCN 协议和 P2 进度；依据源码和重新执行的测试核实 P1/P2。未回退、未创建 commit，保留用户已有改动及暂存状态。D1—D9 不变。
+- 所有修改先在本地进行，再通过 SSH 同步到验证主机。原项目核实为 `$PROJECT_ROOT`，HEAD 同上；原 Git 工作区已同步本轮源码，`git status` 可见修改。收尾时原目录已经出现本轮中间版本的同步内容，逐文件比较后只补齐本轮后续改动；同步前后按 SHA-256 检查，没有覆盖其他内容。
+- 独立构建/验证目录：**`$BENCH_WORKDIR/mvcc-p3-20261118.klAcLX`**。旧实验数据不参与本轮；每个测试用 `tests/integration/run_lazy_mvcc.py` 创建全新目录、配置、epoch、数据和五个独立端口。未在原 Git 工作区重建已有实验数据。
 - 本地没有 protoc/brpc 开发依赖，未声称本地 C++ 编译通过。远端使用 GCC 11.4.0 / CMake 3.22.1 / protoc 3.12.4 及既有 `/usr/local` brpc，Debug 全量构建成功。源文件散列清单用于比较本地、验证副本及原 Git 工作区；构建生成的 protobuf 文件单独检查。
 
 ## P3 实际改动与路径
@@ -410,7 +414,7 @@ P4 两节点测试的关键观测（`validation/multinode/result.json`、`contro
 
 ## P3 实际验证命令和结果
 
-以下命令在 `/data/workspace/mvcc-p3-20261118.klAcLX` 执行，均实际 exit=0；最终汇总在 `validation/verified-exits.json`。
+以下命令在 `$BENCH_WORKDIR/mvcc-p3-20261118.klAcLX` 执行，均实际 exit=0；最终汇总在 `validation/verified-exits.json`。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
@@ -470,11 +474,11 @@ python3 tests/integration/run_lazy_mvcc.py --source . --output validation/tpcc-w
 
 ## 基线与本轮工作方式
 
-- 本地目录：`/Users/noctis/Documents/项目/Hybrid_Cloud_MP`。设计基线和实际 HEAD 均为 `09fed8e0f4f9eb1820e7a856d95f2e4de466ea71`；未回退、未提交 Git commit。
+- 本地目录：`$PROJECT_ROOT`。设计基线和实际 HEAD 均为 `09fed8e0f4f9eb1820e7a856d95f2e4de466ea71`；未回退、未提交 Git commit。
 - 开始时有上一轮 P0/P1 的未提交代码、协议/进度文档，以及用户提供的四份原始文档。本轮逐项读取设计、计划、SCN 协议和交接，再核对实际源码；未覆盖已有工作，未修改 D1—D9 或四份原文。没有适用的 AGENTS.md。未创建新聊天，未委派代理。
-- 所有编辑均先在本地完成，再将源码同步到远端。SSH 配置实际别名为 **`AliYun1`**，所以使用 `ssh AliYun1`；用户给的大小写 `Aliyun1` 在此配置下不匹配。
-- 远端实际原项目为 `/data/workspace/Hybrid_Cloud_MP`，已核对 HEAD 同基线、工作区干净。为保留原项目和数据，本轮部署到独立目录 **`/data/workspace/undo-p2-20261118.XHovCV`**。原项目未部署覆盖。
-- 上轮副本 `/data/workspace/mvcc-p0p1-20261117.cDsqYr` 保留；实际检查其 build-final.log，确认上轮全量构建已完成。但上轮部分测试结论存在下述问题，本轮以重新验证结果为准。
+- 所有编辑均先在本地完成，再将源码同步到远端。通过本机 SSH 配置连接验证主机。
+- 远端实际原项目为 `$PROJECT_ROOT`，已核对 HEAD 同基线、工作区干净。为保留原项目和数据，本轮部署到独立目录 **`$BENCH_WORKDIR/undo-p2-20261118.XHovCV`**。原项目未部署覆盖。
+- 上轮副本 `$BENCH_WORKDIR/mvcc-p0p1-20261117.cDsqYr` 保留；实际检查其 build-final.log，确认上轮全量构建已完成。但上轮部分测试结论存在下述问题，本轮以重新验证结果为准。
 
 ## P0/P1 实际交付及必要修正
 
@@ -524,11 +528,11 @@ P0 协议和源码入口清单继续见 `SCN_MVCC_PROTOCOL.md`。P2 的具体格
 
 ## 实际构建、部署和验证
 
-本地没有可用的 protoc/brpc 开发依赖，本轮未声称本地 C++ 编译通过。所有代码、测试、文档和格式化在本地完成；执行 `git diff --check`，随后在 AliYun1 使用既有依赖构建。远端环境为 GCC 11.4.0、CMake 3.22.1、protoc 3.12.4、`/usr/local/include/brpc` 和 `/usr/local/lib/libbrpc.so`。
+本地没有可用的 protoc/brpc 开发依赖，本轮未声称本地 C++ 编译通过。所有代码、测试、文档和格式化在本地完成；执行 `git diff --check`，随后在验证主机使用既有依赖构建。远端环境为 GCC 11.4.0、CMake 3.22.1、protoc 3.12.4、`/usr/local/include/brpc` 和 `/usr/local/lib/libbrpc.so`。
 
-部署使用 `git ls-files --cached --others --exclude-standard` 的实际源码清单生成 tar.gz 和每文件 SHA-256。先核对原目录，再用 `mktemp -d /data/workspace/undo-p2-20261118.XXXXXX` 建立独立副本。修订都先改本地，再 scp/tar 覆盖这个验证副本。
+部署使用 `git ls-files --cached --others --exclude-standard` 的实际源码清单生成 tar.gz 和每文件 SHA-256。先核对原目录，再用 `mktemp -d $BENCH_WORKDIR/undo-p2-20261118.XXXXXX` 建立独立副本。修订都先改本地，再 scp/tar 覆盖这个验证副本。
 
-实际运行命令（工作目录为 `/data/workspace/undo-p2-20261118.XHovCV`）：
+实际运行命令（工作目录为 `$BENCH_WORKDIR/undo-p2-20261118.XHovCV`）：
 
 ```sh
 cmake -S . -B build > configure.log 2>&1
@@ -564,7 +568,7 @@ timeout 90s build/tests/undo_storage_ndebug_test > validation/undo_storage_ndebu
 
 所有 P2 并发证据使用显式事件：目录请求到达后 S 阻止 X；缓存淘汰到达 WAL 等待屏障后帧尚未替换；WAL 已 fdatasync、主行已回放后 GetUndoPage 进入等待，人工发布 undo 回放前缀后才完成。没有用 sleep 证明这些条件。实际 LogWrite/fsync 批次数少于入队记录数。
 
-新测试使用 `/tmp/undo-p2-test-XXXXXX` 独立数据目录，结束时只清理自己的目录。所有新 brpc 服务绑定 `127.0.0.1:0`；既有 lock_wait 的 43800–43802 端口在运行前实际 bind 检查空闲。无旧实验数据被改写。RPC 验证在 AliYun1 的同进程多个 loopback 服务间执行，不是多台主机验收。
+新测试使用 `/tmp/undo-p2-test-XXXXXX` 独立数据目录，结束时只清理自己的目录。所有新 brpc 服务绑定 `127.0.0.1:0`；既有 lock_wait 的 43800–43802 端口在运行前实际 bind 检查空闲。无旧实验数据被改写。RPC 验证在验证主机的同进程多个 loopback 服务间执行，不是多台主机验收。
 
 日志保存在验证副本的 `configure.log`、`build-p2.log`、`build-final.log`、`validation/*.log`、`validation/results.tsv`。死亡测试 FATAL 来自预期反例，父进程确认 SIGABRT；最终日志没有父进程“断言未拒绝”的失败。根 CMake 会生成被忽略的 protobuf 文件；最终源码清单核对记录在 `SOURCE.sha256`、`source-check-final.log`，生成物清单见 `generated-protobuf.txt`。
 

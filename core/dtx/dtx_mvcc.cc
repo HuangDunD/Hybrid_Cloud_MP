@@ -131,7 +131,7 @@ bool DTX::ExecuteLazy(bool fail_abort) {
 }
 
 // 为这一行取得写权限，并检查它是否已被别人在本事务快照之后提交过。
-// 正常锁冲突按 WAIT_DETECT 配置等待或返回 false；SI 冲突也返回 false，已拿到的锁由 Abort 释放。
+// 行锁冲突直接返回 false；SI 冲突也返回 false，已拿到的锁由 Abort 释放。
 // 有更新回调就立即执行并安装到主行；没有回调则先交出私有副本，后续修改在提交时写回。
 bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
     auto& item = read_write_set[index].second;
@@ -163,7 +163,7 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
                                            reinterpret_cast<RmPageHdr*>(page->get_data()), start_ts, home, home);
             }
             RecordLockedRid(table, key, rid);
-            const auto before = mvcc::CopyRow(page->get_data(), *hdr, id);
+            auto before = mvcc::CopyRow(page->get_data(), *hdr, id);
             if (!compute_server->Mvcc().WriteAllowed(*mvcc_snapshot_, before)) {
                 mvcc_write_conflict = true;
                 return false;
@@ -185,18 +185,8 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
             return InstallLockedMvcc(item, rid, before, *page, *disk);
         }
         CHECK(disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp > 0);
-        const auto holder = disk->timeStamp;
-        const auto home = disk->txn_home_node;
-        const auto queue = disk->lock_wait_record_node;
         ReleaseXPage(table, rid.page_no_);
-        if (LOCK_MODE != WAIT_DETECT) return false;
-        // A capped writer must still fail fast rather than queue behind a lock
-        // when no undo admission is available. Uncontended no-ops need none.
-        if (compute_server->Mvcc().Undo().HasPageBudget() && !AdmitLazyUndo()) return false;
-        auto result = compute_server->lock_wait_mgr()->WaitForLock(
-            start_ts, compute_server->getNodeID(), holder, home, queue,
-            compute_server->get_compute_channel(), table, rid.page_no_, rid.slot_no_, key);
-        if (result != LockWaitResult::GRANTED_RETRY) return false;
+        return false;   // 行锁冲突：本事务立即失败，由调用方回滚
     }
 }
 
@@ -213,7 +203,7 @@ bool DTX::InstallMvcc(DataSetItem& item, itemkey_t key, const Rid& rid) {
     auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
     CHECK(disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp == start_ts &&
           disk->txn_home_node == compute_server->getNodeID());
-    const auto before = mvcc::CopyRow(page->get_data(), *hdr, id);
+    auto before = mvcc::CopyRow(page->get_data(), *hdr, id);
     CHECK(compute_server->Mvcc().WriteAllowed(*mvcc_snapshot_, before));
     return InstallLockedMvcc(item, rid, before, *page, *disk);
 }
@@ -227,7 +217,7 @@ bool DTX::AdmitLazyUndo() {
     return !mvcc_undo_full;
 }
 
-bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, const undo::RowImage& before,
+bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& before,
                             Page& page, DataItem& disk) {
     itemkey_t key = before.id.key;
     const auto table = item.item_ptr->table_id;
@@ -266,7 +256,7 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, const undo::RowIm
         reinterpret_cast<RmPageHdr*>(page.get_data()), false);
     CHECK(ref.page.writer == uint32_t(compute_server->getNodeID()) && lsn > ref.lsn)
         << "same-writer WAL order: undo redo must precede the main-row redo";
-    // 只登记已经安装到主行的覆盖，Abort 从这里沿事务链逐条退回。
+    // 事务链覆盖所有已安装的写入；纯 Lazy 另保留每行第一次覆盖前的镜像。
     mvcc_tail_ = ref;
     ++mvcc_writes_;
     if (SYSTEM_MODE == 4) {
@@ -276,11 +266,14 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, const undo::RowIm
         route.install_lsn = lsn;
     }
     synchronize(after);
+    if (compute_server->UsesDeferredAbort() && (before.version.initial || !(before.version.creator == after.version.creator)))
+        lazy_before_.push_back(std::move(before));
     return true;
 }
 
 // All row versions must name this creator before a new snapshot can include C.
 LLSN DTX::CommitMvccWriter(const mvcc::Context& context) {
+    mvcc_commit_started_ = true;
     commit_ts = compute_server->Mvcc().AllocateCommitTs(context);
     compute_server->RunMvccGate(context.id, context.id.home, "tso_reserved");
     auto* end = new MvccCommitLogRecord(context.id.home, context.id.local, commit_ts);
@@ -325,8 +318,9 @@ bool DTX::CommitLazy() {
     runtime.End(*mvcc_snapshot_, commit_ts ? mvcc::State::Committed : mvcc::State::ReadOnlyFinished);
     mvcc_snapshot_.reset();
     // 事务已经完成发布，后续写者此后才能接手这些行。
-    compute_server->lock_wait_mgr()->FinishDeferredTxn(
-        start_ts, commit_ts, compute_server->getNodeID(), compute_server->get_compute_channel(), SYSTEM_MODE == 4);
+    // participant_commit 标记 MIX 事务也锁过不归自己写的行。
+    compute_server->txn_status()->FinishTx(
+        start_ts, TxnStatus{compute_node_service::TXN_COMMITTED, commit_ts, SYSTEM_MODE == 4});
     for (const auto& entry : locked_locks_)
         compute_server->TryCleanCommittedRecord(entry.first.table_id, entry.second, entry.first.key, tx_id,
                                                 start_ts, commit_ts, SYSTEM_MODE == 4
@@ -362,46 +356,51 @@ void DTX::RollbackLazyWrites() {
     }
     CHECK(ref.empty());
     if (mvcc_undo_requested_) runtime.Undo().Finish(mvcc_snapshot_->context().id);
-    if (!locked_locks_.empty()) {
-        LogRecord* end = WORKLOAD_MODE == 4
-            ? static_cast<LogRecord*>(new AbortLogRecord(0, compute_server->getNodeID(), tx_id))
-            : new BatchEndLogRecord(0, compute_server->getNodeID(), tx_id);
-        compute_server->AppendLogAndWait(end, benchmark_stats::AbortLog);
-    }
 }
 
-// 按实际覆盖的逆序回滚：每次从 undo 取旧行，重新取得主页面，恢复业务值和版本信息。
-// 同一行改过多次也要逐次退回；页面即使已被淘汰，也通过正常取页路径恢复，不依赖旧内存副本。
-// 只改了私有副本、尚未安装的内容不在这条链上，无需对主行做回滚。
-// 回滚日志落盘并公布 ABORTED 后，才释放或交接行锁，最后清理锁等待关系和事务统计。
+void DTX::PersistMvccAbort(const mvcc::Context& context) {
+    CHECK(!mvcc_commit_started_ && context.id.home == compute_server->getNodeID());
+    const auto lsn = compute_server->AppendLogAndWait(
+        new AbortLogRecord(0, context.id.home, context.id.local), benchmark_stats::AbortLog);
+    CHECK_GT(lsn, 0);
+    compute_server->RunMvccGate(context.id, context.id.home, "abort_durable");
+}
+
+// Lazy / NO_WAIT 只就地恢复有本地 X 权限的空闲行。已迁走的行由后续写者依据 TIT 恢复。
+// 先完成本事务的行 redo 和 undo 封口，最后追加 Abort。只有它持久化后才发布结果、清理行锁。
 void DTX::AbortLazy() {
     if (tx_status == TXStatus::TX_ABORT) return;
-    CHECK(mvcc_snapshot_);
+    CHECK(mvcc_snapshot_ && !mvcc_commit_started_);
     const auto began = benchmark_stats::NowNs();
-    RollbackLazyWrites();
-    auto& runtime = compute_server->Mvcc();
-    runtime.End(*mvcc_snapshot_, mvcc::State::Aborted);
+    const auto context = mvcc_snapshot_->context();
+    if (compute_server->UsesDeferredAbort()) {
+        for (auto& before : lazy_before_)
+            compute_server->TryRollbackLocalRow(std::move(before), start_ts);
+        lazy_before_.clear();
+        if (mvcc_undo_requested_) compute_server->Mvcc().Undo().Finish(context.id);
+    } else {
+        RollbackLazyWrites();
+    }
+    PersistMvccAbort(context);
+    compute_server->Mvcc().End(*mvcc_snapshot_, mvcc::State::Aborted);
     mvcc_snapshot_.reset();
+    compute_server->txn_status()->FinishTx(start_ts, TxnStatus{compute_node_service::TXN_ABORTED, 0});
     for (const auto& entry : locked_locks_) {
         const auto table = entry.first.table_id;
         const auto rid = entry.second;
         const auto id = MvccIdentity(table, rid, entry.first.key);
-        auto handoff = PrepareTupleUnlock(table, rid);
+        if (compute_server->UsesDeferredAbort()) {
+            compute_server->TryUnlockAbortedRow(id, start_ts);
+            continue;
+        }
         const auto hdr = compute_server->get_file_hdr_cached(table);
         Page* page = compute_server->FetchXPage(table, rid.page_no_, -1, benchmark_stats::Abort);
         auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
-        CHECK(disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp == start_ts &&
-              disk->txn_home_node == compute_server->getNodeID());
-        const bool handed = UnlockTupleWithHandoff(table, rid, disk, start_ts, &handoff);
-        if (!handed) disk->lock = UNLOCKED;
-        page->set_dirty(true);
-        compute_server->AddLockLog(tx_id, table, rid, disk->lock,
-                                   reinterpret_cast<RmPageHdr*>(page->get_data()), disk->timeStamp,
-                                   disk->txn_home_node, disk->lock_wait_record_node);
+        if (disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp == start_ts &&
+            disk->txn_home_node == context.id.home)
+            compute_server->ApplyAbortUnlock(*page, *disk, id);
         ReleaseXPage(table, rid.page_no_);
-        if (handed) DeliverHandoff(handoff);
     }
-    compute_server->lock_wait_mgr()->FinishTx(start_ts, TxnStatus{compute_node_service::TXN_ABORTED, 0});
     Abort();
     stats_attempt.Add(benchmark_stats::Abort, began);
     stats_attempt.Finish(stats_totals, SYSTEM_MODE, stats_attempt.remote_row_fetch, false);

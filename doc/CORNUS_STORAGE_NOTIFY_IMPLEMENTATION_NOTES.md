@@ -1,5 +1,8 @@
 # 存储端汇总持久化 Prepare 并通知协调者
 
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
+
+
 日期：2026-10-25。
 
 本次是在持久化 Prepare 正常路径上的进一步优化。未实现 LogOnce、故障恢复、失败重试或多存储服务间的投票汇总。

@@ -381,153 +381,51 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
     return page;
 }
 
-void ComputeServer::rpc_lazy_release_s_page(table_id_t table_id, page_id_t page_id) {
-    if (table_id < 10000){
-      // LOG(INFO) << "Release S , table_id = " << table_id << " page_id = " << page_id;
-    }
-    LRLocalPageLock *lr_lock = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id);
-    auto [unlock_remote, need_unpin] = lr_lock->tryUnlockShared();
-
-    // 对于 S 锁来说，这里无论是否 immediate release，都需要去检查 DestNodeIDNoBlock 并推送
-    // 比如我现在本地两个 s 锁，放掉一个的时候，判断还不能立刻释放，但是可以推送页面了
-    if (lr_lock->getDestNodeIDNoBlock() != INVALID_NODE_ID){
-        if (table_id < 10000){
-            PushPageToOther(table_id , page_id , lr_lock->getDestNodeIDNoBlock() , true , false , 1);
-        }else {
-            PushPageToOther(table_id , page_id , lr_lock->getDestNodeIDNoBlock() , true , false , 0);
-        }
-        // 用完记得重新设置为 -1，防止下一轮误判了
-        lr_lock->setDestNodeIDNoBlock(INVALID_NODE_ID);
-    }
-
-    if (unlock_remote == 0) {
-        // 在这里 unpin，如果在后面 unpin 有 bug，可能 lock 减为 0 的时候会被 Replacer 锁定
-        if (need_unpin){
-            node_->getBufferPool(table_id)->unpin_page({table_id, page_id});
-        }
-        lr_lock->UnlockShared();
-        lr_lock->UnlockMtx();
-        if (table_id < 10000){
-            // LOG(INFO) << "Lazy Release S page , table_id = " << table_id << " page_id = " << page_id;
-        }
-        return;
-    }
-    
-    lr_lock->UnlockShared();
-    // 如果需要推送数据，先把数据页给推出去
-    
-    // rpc release page 
-    // page_table_service::PageTableService_Stub pagetable_stub(get_pagetable_channel());
+void ComputeServer::CompleteLazyRecall(table_id_t table, page_id_t page,
+                                       LRLocalPageLock* local, bool use_push_scheduler) {
     page_table_service::PAnyUnLockRequest request;
-    page_table_service::PAnyUnLockResponse* response = new page_table_service::PAnyUnLockResponse();
-    page_table_service::PageID* page_id_pb = new page_table_service::PageID();
-    page_id_pb->set_page_no(page_id);
-    page_id_pb->set_table_id(table_id);
-    request.set_allocated_page_id(page_id_pb);
-    request.set_node_id(node_->node_id);
-    if (table_id < 10000 && page_id > 0)
-        *request.mutable_hold_stats() = lr_lock->HoldStatsNoLock();
-
-    node_id_t page_belong_node = get_node_id_by_page_id(table_id , page_id);
-    if( page_belong_node == node_->node_id) {
-        // 如果是本地节点, 则直接调用
-        this->page_table_service_impl_->LRPAnyUnLock_Localcall(&request, response);
+    // BeginHandoff releases the mutex. A new grant may start another hold before this RPC returns.
+    if (table < 10000 && page > 0)
+        *request.mutable_hold_stats() = local->HoldStatsNoLock();
+    const auto dest = local->BeginHandoff();
+    if (dest != INVALID_NODE_ID) {
+        PushPageToOther(table, page, dest, true, false, use_push_scheduler);
     }
-    else{
-        // 如果是远程节点, 则通过RPC调用    
-        brpc::Channel* page_table_channel =  this->nodes_channel + page_belong_node;
-        page_table_service::PageTableService_Stub pagetable_stub(page_table_channel);
-        brpc::Controller cntl;
-        pagetable_stub.LRPAnyUnLock(&cntl, &request, response, NULL);
-        if(cntl.Failed()){
-                LOG(ERROR) << "RPC Error: " << cntl.ErrorText();
-            LOG(ERROR) << "Fail to unlock page " << page_id << " in remote page table";
-        }
+    // Retire this frame before GPLM can grant a new acquisition and push back
+    // another image for the same page. WAL-gated push work owns its snapshot.
+    node_->getBufferPool(table)->releaseBufferPage(table, page);
+    page_table_service::PAnyUnLockResponse response;
+    request.mutable_page_id()->set_page_no(page);
+    request.mutable_page_id()->set_table_id(table);
+    request.set_node_id(node_->getNodeID());
+    const auto manager = get_node_id_by_page_id(table, page);
+    if (manager == node_->getNodeID()) {
+        page_table_service_impl_->LRPAnyUnLock_Localcall(&request, &response);
+    } else {
+        brpc::Controller controller;
+        page_table_service::PageTableService_Stub stub(nodes_channel + manager);
+        stub.LRPAnyUnLock(&controller, &request, &response, nullptr);
+        CHECK(!controller.Failed()) << controller.ErrorText();
     }
-
-    if (table_id < 10000) {
-        // LOG(INFO) << "Immediate Release S page , table_id = " << table_id << " page_id = " << page_id << " node_id = " << node_->getNodeID();
-    }
-    node_->getBufferPool(table_id)->releaseBufferPage(table_id , page_id);
-    lr_lock->UnlockRemoteOK();
-    delete response;
+    local->FinishHandoff();
 }
 
-void ComputeServer::rpc_lazy_release_x_page(table_id_t table_id, page_id_t page_id) {
-    if (table_id < 10000){
-        // LOG(INFO) << "Release X Page , table_id = " << table_id << " page_id = " << page_id;
-    }
-    int unlock_remote = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->tryUnlockExclusive();
-    LRLocalPageLock *lr_lock = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id);
-    if (unlock_remote == 0){
-        // 对于x 锁来说，由于同一时间单节点只能持有一个，因此放锁的时候，如果不需要等待，dest_node_id 一定是 -1
-        assert(lr_lock->getDestNodeIDNoBlock() == INVALID_PAGE_ID);
-        assert(lr_lock->getLock() == EXCLUSIVE_LOCKED);
-        // 对于写锁来说，一定是需要 unpin 的
-        node_->getBufferPool(table_id)->unpin_page({table_id, page_id});
-        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->UnlockExclusive();
-        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->UnlockMtx();
+void ComputeServer::rpc_lazy_release_s_page(table_id_t table, page_id_t page) {
+    auto* local = node_->getLazyPageLockTable(table)->GetLock(page);
+    const auto [release, unpin] = local->tryUnlockShared();
+    if (unpin) node_->getBufferPool(table)->unpin_page({table, page});
+    local->UnlockShared();
+    if (release) CompleteLazyRecall(table, page, local, table < 10000);
+    else local->UnlockMtx();
+}
 
-        if (table_id < 10000){
-            // LOG(INFO) << "Lazy Release X Page , table_id = " << table_id << " page_id = " << page_id;
-        }
-        return ;   
-    }
-
-    if (lr_lock->getDestNodeIDNoBlock() != INVALID_NODE_ID){
-        // 释放 X 锁，需要把页面给刷下去
-        // B+ 树不需要等待
-        if (table_id < 10000){
-            PushPageToOther(table_id , page_id , lr_lock->getDestNodeIDNoBlock() , true , false , 1);
-        }else {
-            PushPageToOther(table_id , page_id , lr_lock->getDestNodeIDNoBlock() , true , false , 0);
-        }
-        lr_lock->setDestNodeIDNoBlock(INVALID_NODE_ID);
-    }
-
-    lr_lock->UnlockExclusive();
-
-    assert(unlock_remote == 2); 
-    // page_table_service::PageTableService_Stub pagetable_stub(get_pagetable_channel());
-    page_table_service::PAnyUnLockRequest unlock_request;
-    page_table_service::PAnyUnLockResponse* unlock_response = new page_table_service::PAnyUnLockResponse();
-    page_table_service::PageID* page_id_pb = new page_table_service::PageID();
-    page_id_pb->set_page_no(page_id);
-    page_id_pb->set_table_id(table_id);
-    unlock_request.set_allocated_page_id(page_id_pb);
-    unlock_request.set_node_id(node_->node_id);
-    if (table_id < 10000 && page_id > 0)
-        *unlock_request.mutable_hold_stats() = lr_lock->HoldStatsNoLock();
-
-    node_id_t page_belong_node = get_node_id_by_page_id(table_id , page_id);
-    if( page_belong_node == node_->node_id) {
-        // 如果是本地节点, 则直接调用
-        this->page_table_service_impl_->LRPAnyUnLock_Localcall(&unlock_request, unlock_response);
-    }
-    else{
-        // 如果是远程节点, 则通过RPC调用
-        brpc::Channel* page_table_channel =  this->nodes_channel + page_belong_node;
-        page_table_service::PageTableService_Stub pagetable_stub(page_table_channel);
-        brpc::Controller cntl;
-        pagetable_stub.LRPAnyUnLock(&cntl, &unlock_request, unlock_response, NULL);
-        if(cntl.Failed()){
-                LOG(ERROR) << "RPC Error: " << cntl.ErrorText();
-            LOG(ERROR) << "Fail to unlock page " << page_id << " in remote page table";
-        }
-    }
-
-    // 不需要写回到存储层，能到这里的，说明页面肯定会发给别人
-    // 释放掉自己的缓冲区
-    if (table_id < 10000){
-        // LOG(INFO) << "Immediate Release X Page , table_id = " << table_id << " page_id = " << page_id << " node_id = " << node_->getNodeID();
-    }
-    node_->getBufferPool(table_id)->releaseBufferPage(table_id , page_id);
-    lr_lock->UnlockRemoteOK();
-
-    // delete response;
-    delete unlock_response;
-
-    return;
+void ComputeServer::rpc_lazy_release_x_page(table_id_t table, page_id_t page) {
+    auto* local = node_->getLazyPageLockTable(table)->GetLock(page);
+    const int release = local->tryUnlockExclusive();
+    if (!release) node_->getBufferPool(table)->unpin_page({table, page});
+    local->UnlockExclusive();
+    if (release) CompleteLazyRecall(table, page, local, table < 10000);
+    else local->UnlockMtx();
 }
 
 // 这里用异步的方法实现释放所有数据页

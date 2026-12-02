@@ -30,6 +30,7 @@ void CheckVersion(const Snapshot& reader, const Version& v) {
 SnapshotNode::SnapshotNode(std::string epoch, NodeId self, std::set<NodeId> members,
                            RemoteTso remote_tso, const Recovery& recovery)
     : remote_tso_(std::move(remote_tso)), epoch_(std::move(epoch)), recovered_commits_(recovery.committed),
+      recovered_aborts_(recovery.aborted),
       recovery_floor_(recovery.max_commit_ts), self_(self), members_(std::move(members)) {
     CHECK(remote_tso_.snapshot && remote_tso_.commit);
     ValidEpoch(epoch_);
@@ -130,6 +131,16 @@ void SnapshotNode::RemoteFinished(const Context& c, NodeId participant) {
     auto peer = it->second.exports.find(participant);
     CHECK(peer != it->second.exports.end());
     peer->second = true;
+}
+void SnapshotNode::CertifyAbort(const Context& c) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    Validate(c);
+    const auto registration = registrations_.find(c.id);
+    CHECK(c.id.home == self_ && registration != registrations_.end() &&
+          registration->second.context == c && !registration->second.ended);
+    CHECK(!committing_.count(c.id));
+    const auto known = outcomes_.emplace(c.id, Status{State::Aborted, 0});
+    CHECK(known.first->second.state == State::Aborted);
 }
 void SnapshotNode::End(const Snapshot& snapshot, State outcome) {
     std::lock_guard<std::mutex> guard(mutex_);
@@ -264,6 +275,13 @@ std::optional<Status> SnapshotNode::LookupLocked(const TxnId& id) const {
             [](const auto& range, uint64_t local) { return range.last < local; });
         if (it != ranges.end() && it->first <= id.local)
             return Status{State::Committed, it->first_commit_ts ? it->first_commit_ts + (id.local - it->first) : legacy_floor_};
+    }
+    const auto aborted = recovered_aborts_.find(id.home);
+    if (aborted != recovered_aborts_.end()) {
+        const auto& ranges = aborted->second;
+        auto it = std::lower_bound(ranges.begin(), ranges.end(), id.local,
+            [](const auto& range, uint64_t local) { return range.last < local; });
+        if (it != ranges.end() && it->first <= id.local) return Status{State::Aborted, 0};
     }
     return std::nullopt; // unknown requires authoritative resolution, never history fallback
 }

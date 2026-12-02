@@ -190,6 +190,8 @@ struct ClusterNode {
             << " undo_remote_fetches=" << server->undo_remote_fetches_.load()
             << " undo_wal_waits=" << server->undo_wal_waits_.load()
             << " history_steps=" << server->Mvcc().HistorySteps()
+            << " rollback_steps=" << benchmark_stats::undo_rollback_step.count.load()
+            << " current_lsn=" << server->CurrentLsn()
             << " si_conflicts=" << server->Mvcc().SiConflicts()
             << " lock_conflicts=" << server->mvcc_lock_conflicts_.load()
             << " prepared_contexts=" << server->prepared_txns_.Size()
@@ -205,6 +207,7 @@ struct ClusterNode {
             << " tso_commits=" << benchmark_stats::tso_commit_rpc.count.load()
             << " tso_commit_ns=" << benchmark_stats::tso_commit_rpc.total_ns.load()
             << " commit_wal_waits=" << benchmark_stats::log_waits[benchmark_stats::CommitLog].count.load()
+            << " abort_wal_waits=" << benchmark_stats::log_waits[benchmark_stats::AbortLog].count.load()
             << " commit_wal_samples=" << commit_log.count.load()
             << " commit_wal_rpc_ns=" << commit_log.rpc_ns.load()
             << " commit_wal_write_ns=" << commit_log.write_ns.load()
@@ -466,12 +469,10 @@ std::string Dispatch(ClusterNode& node, const std::string& line, bool* quit) {
         node.server->ReleaseSPage(table, rid.page_no_);
         return std::to_string(cts);
     }
-    if (command == "LOCAL_X_ROW" || command == "QUEUE_DEPTH") {
+    if (command == "LOCAL_X_ROW") {
         int table; itemkey_t key; in >> table >> key;
         const auto rid = node.index.Search(table, key);
         CHECK(rid.page_no_ != INVALID_PAGE_ID);
-        if (command == "QUEUE_DEPTH")
-            return std::to_string(node.server->lock_wait_mgr()->WaitQueueDepth({table, rid.page_no_, rid.slot_no_}));
         const auto hdr = node.server->get_file_hdr_cached(table);
         auto* compute = node.server->get_node();
         std::string result = "NO_X";
@@ -483,19 +484,6 @@ std::string Dispatch(ClusterNode& node, const std::string& line, bool* quit) {
             });
         });
         return result;
-    }
-    if (command == "WRITE_FIBER") {
-        uint64_t handle, key, value; int table;
-        in >> handle >> table >> key >> value;
-        std::string reply;
-        Scheduler scheduler(1, false, "SQL_Scheduler");
-        scheduler.start();
-        scheduler.schedule([&] {
-            reply = node.Write(*node.Get(handle), table, key, value);
-            Scheduler::setJobFinish(true);
-        });
-        scheduler.stop();
-        return reply;
     }
     if (command == "FETCH_X_MAIN" || command == "FETCH_S_MAIN") {
         int table; uint64_t key;

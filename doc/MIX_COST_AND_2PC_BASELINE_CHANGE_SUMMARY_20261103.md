@@ -1,5 +1,8 @@
 # mix 在线成本模型与 2PC 提交基线变更总结
 
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
+
+
 记录日期：2026-11-03，时区 Asia/Shanghai。
 
 后续研究进展（更新至 2026-11-06）：当前目标与缓存空间成本假设见
@@ -367,8 +370,8 @@ Delta_new   ≈ max(0, Prepare_new + f_backup(c) + Commit_new - f_lazy(c))
 
 | 配置项 | `0f3f7de` 中的值 | 本轮值 |
 |---|---|---|
-| 计算节点 IP | `172.16.0.105/106/107` | `10.10.2.31/32/33` |
-| remote_node 与 storage_pool IP | `172.16.0.104` | `10.10.2.34` |
+| 计算节点 | 三台计算主机 | 三台计算主机 |
+| 协调与存储服务 | 共用一台服务主机 | 共用一台服务主机 |
 | `lock_mode` | 1，WAIT_DETECT | 0，NO_WAIT |
 | `benchmark_run_mode` | count | time |
 | `benchmark_run_seconds` | 60 | 60 |
@@ -388,8 +391,8 @@ Delta_new   ≈ max(0, Prepare_new + f_backup(c) + Commit_new - f_lazy(c))
 
 | 项目 | 设置 |
 |---|---|
-| 计算节点 | 10.10.2.31、10.10.2.32、10.10.2.33 |
-| 存储与协调服务 | 10.10.2.34 上的 storage_pool、remote_node |
+| 计算节点 | 三台独立主机 |
+| 存储与协调服务 | 服务主机上的 storage_pool、remote_node |
 | workload | YCSB、SmallBank |
 | 每节点线程数 | 10 |
 | Zipf theta | 0.60、0.80、0.95 |
@@ -557,10 +560,10 @@ cmake --build build --target \
 
 ## 15. 实验目录、后台任务与提交边界
 
-两轮部署均使用任务独立的源码快照和远程目录，没有覆盖原 `/usr/local/exper/Hybrid_Cloud_MP` 部署。当前重跑的远程目录为：
+两轮部署均使用任务独立的源码快照和远程目录，没有覆盖原 `$DEPLOY_ROOT` 部署。当前重跑的远程目录为：
 
 ```text
-/usr/local/exper/2pc_baseline_no_commit_wait_20261103_144627/Hybrid_Cloud_MP
+$DEPLOY_PARENT/2pc_baseline_no_commit_wait_20261103_144627/Hybrid_Cloud_MP
 ```
 
 控制器通过 `nohup + setsid` 启动，标准输入关闭、输出重定向，已确认无关联终端。撰写时 PID 为 `3607618`；进程号只用于本次运行，后续检查应读取 `controller.pid`。终端关闭不会中断运行，主机重启不会自动恢复。

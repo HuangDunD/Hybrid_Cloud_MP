@@ -344,19 +344,19 @@ std::function<void()> DTX::TakeMvccReleaseCompletion(mvcc::State outcome) {
     // A worker may reuse or destroy its DTX as soon as commit returns.
     auto snapshot = *mvcc_snapshot_;
     mvcc_snapshot_.reset();
-    const bool finish_locks = SYSTEM_MODE != 4 || outcome == mvcc::State::Aborted;
+    const bool finish_locks = SYSTEM_MODE != 4 && outcome != mvcc::State::Aborted;
     const bool local_write = write_participants.count(snapshot.context().id.home);
     return [server = compute_server, snapshot = std::move(snapshot), local_write, exports = std::exchange(mvcc_exports_, {}),
             outcome, start = start_ts, timestamp = outcome == mvcc::State::Committed ? commit_ts : 0, finish_locks] {
         auto& runtime = server->Mvcc();
         const auto& context = snapshot.context();
         for (const auto peer : exports) runtime.RemoteFinished(context, peer);
+        // On a pre-commit 2PC abort only the admission/lock ledger exists.
+        // Release must consume it before Finish drops it. MIX already sealed its installed rows.
         if (local_write) runtime.SealParticipantUndo(context.id);
         runtime.End(snapshot, outcome);
         if (finish_locks) {
-            server->lock_wait_mgr()->FinishTx(start, TxnStatus{
-                outcome == mvcc::State::Aborted ? compute_node_service::TXN_ABORTED : compute_node_service::TXN_COMMITTED,
-                timestamp});
+            server->txn_status()->FinishTx(start, TxnStatus{compute_node_service::TXN_COMMITTED, timestamp});
         }
     };
 }
@@ -392,7 +392,7 @@ bool DTX::Commit2PCMvcc() {
         // Only locks changed: no version is published, so nothing may reserve a
         // commit position. Drain the locks with the ordinary terminal path.
         commit_ts = 0;
-        compute_server->ReleaseMvcc_2pc(context, start_ts, 0, locked_items, nodes, {}, SYSTEM_MODE == 4,
+        compute_server->ReleaseMvcc_2pc(context, start_ts, 0, locked_items, nodes, {}, mvcc::State::ReadOnlyFinished,
                                        TakeMvccReleaseCompletion(mvcc::State::ReadOnlyFinished));
         tx_status = TXStatus::TX_COMMIT;
         return true;
@@ -406,6 +406,7 @@ bool DTX::Commit2PCMvcc() {
     }
     prepared_2pc::Requests requests;
     if (writers.size() == 1) {
+        mvcc_commit_started_ = true; // a lost remote single-writer reply may already mean COMMITTED
         const auto writer = *writers.begin();
         if (SYSTEM_MODE == 4 && writer == context.id.home) {
             CommitMvccWriter(context);
@@ -447,7 +448,7 @@ bool DTX::Commit2PCMvcc() {
         compute_server->RunMvccGate(context.id, context.id.home, "tso_reserved");
         CHECK(requests.size() == writers.size());
         for (auto writer : writers) CHECK(requests.count(writer));
-        mvcc_prepare_started_ = true;
+        mvcc_commit_started_ = true;
         std::map<node_id_t, LLSN> prepare_lsn;
         CHECK(compute_server->Prepare_2pc(requests, &prepare_lsn, &stats_attempt.prepare))
             << "Prepare did not collect every durable YES";
@@ -474,7 +475,7 @@ bool DTX::Commit2PCMvcc() {
         compute_server->Mvcc().CertifyRemoteCommit(context, commit_ts);
     }
     const auto release_begin = benchmark_stats::NowNs();
-    compute_server->ReleaseMvcc_2pc(context, start_ts, commit_ts, locked_items, nodes, writers, SYSTEM_MODE == 4,
+    compute_server->ReleaseMvcc_2pc(context, start_ts, commit_ts, locked_items, nodes, writers, mvcc::State::Committed,
                                    TakeMvccReleaseCompletion(mvcc::State::Committed), requests.empty() ? nullptr : &requests);
     stats_attempt.commit_part_ns[2] += benchmark_stats::NowNs() - release_begin;
     tx_status = TXStatus::TX_COMMIT;
@@ -484,7 +485,7 @@ bool DTX::Commit2PCMvcc() {
 void DTX::Abort2PCMvcc() {
     if (tx_status == TXStatus::TX_ABORT) return;
     CHECK(mvcc_snapshot_);
-    CHECK(!mvcc_prepare_started_) << "a durable prepared YES cannot be turned into a local Abort";
+    CHECK(!mvcc_commit_started_) << "cannot abort after commit installation or voting has started";
     const auto began = benchmark_stats::NowNs();
     const auto context = mvcc_snapshot_->context();
     auto locked = MvccWriteSet(false);
@@ -492,7 +493,10 @@ void DTX::Abort2PCMvcc() {
     auto locked_items = MvccItemMap(locked);
     // Remote writes are still private. Undo installed lazy rows before any lock is released.
     if (SYSTEM_MODE == 4) RollbackLazyWrites();
-    compute_server->ReleaseMvcc_2pc(context, start_ts, 0, locked_items, nodes, {}, false,
+    PersistMvccAbort(context);
+    compute_server->Mvcc().Snapshots().CertifyAbort(context);
+    compute_server->txn_status()->FinishTx(start_ts, TxnStatus{compute_node_service::TXN_ABORTED, 0});
+    compute_server->ReleaseMvcc_2pc(context, start_ts, 0, locked_items, nodes, {}, mvcc::State::Aborted,
                                    TakeMvccReleaseCompletion(mvcc::State::Aborted));
     Abort();
     stats_attempt.Add(benchmark_stats::Abort, began);

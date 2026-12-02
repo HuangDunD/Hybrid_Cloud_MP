@@ -24,7 +24,7 @@ def craft(root):
                buffer_pool_size='64kB', use_rdma=False, push_page_with_scheduler=0,
                log_flush_interval_ms=3, log_flush_batch_trigger=16)
     cfg['local_compute_node'].update(benchmark_prewarm_seconds=0, thread_num_per_machine=2, coroutine_num=1, txn_system=1,
-        generate_log=1, lock_mode=1, benchmark_run_mode='count', benchmark_run_seconds=30,
+        generate_log=1, benchmark_run_mode='count', benchmark_run_seconds=30,
         batch_size=16)
     cfg['remote_compute_nodes'] = dict(remote_compute_node_ips=['127.0.0.1', '127.0.0.1'],
                                        remote_compute_node_port=compute_ports)

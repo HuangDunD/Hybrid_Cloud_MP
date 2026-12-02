@@ -60,7 +60,107 @@ private:
 
 private:
     bthread::Mutex mutex;    // 用于保护读写锁的互斥锁
-    bthread::ConditionVariable cv; // 条件变量，用于等待远程锁的成功通知
+    // Wait records live on the requesting stack. Both registration and removal
+    // are serialized by the page mutex. A fiber always resumes on its own worker.
+    struct Waiter {
+        Scheduler* scheduler = Scheduler::GetThis();
+        Fiber::ptr fiber;
+        int thread = -1;
+        bthread::ConditionVariable cv;
+        Waiter* next = nullptr;
+        bool write = false;
+        bool remote = false;
+        bool ready = false;
+
+        void Wait(std::unique_lock<bthread::Mutex>& guard) {
+            if (scheduler && Fiber::GetFiberID() && Fiber::GetThis().get() != Scheduler::GetMainFiber()) {
+                fiber = Fiber::GetThis();
+                thread = getThreadID();
+                scheduler->ParkUntil(guard, [this] { return ready; });
+            } else {
+                cv.wait(guard, [this] { return ready; });
+            }
+            assert(ready);
+        }
+
+        void Wake() {
+            ready = true;
+            if (fiber) scheduler->schedule(fiber, thread);
+            else cv.notify_one();
+        }
+    };
+    Waiter* head_ = nullptr;
+    Waiter* tail_ = nullptr;
+    uint32_t queued_ = 0;
+    // Number of requests already queued when the recall arrived. Freeze this
+    // prefix so later arrivals cannot extend it; an upgrade must yield its old S.
+    uint32_t before_recall_ = 0;
+    unsigned handoffs_ = 0;
+    Waiter* grant_event_ = nullptr;
+    Waiter* data_event_ = nullptr;
+
+    bool HasPermission(bool write) const {
+        return write ? remote_mode == LockMode::EXCLUSIVE : remote_mode != LockMode::NONE;
+    }
+
+    bool RecallDue() const {
+        return is_pending && (!before_recall_ || !HasPermission(head_->write));
+    }
+
+    bool Compatible(bool write) const {
+        return write ? lock == 0 : lock != EXCLUSIVE_LOCKED;
+    }
+
+    bool Reserve(bool write) {
+        const bool remote = !HasPermission(write);
+        if (write) lock = EXCLUSIVE_LOCKED;
+        else ++lock;
+        is_granting = remote;
+        return remote;
+    }
+
+    void Advance() {
+        while (head_ && !handoffs_ && !is_granting && !is_evicting && !RecallDue() && Compatible(head_->write)) {
+            Waiter* w = head_;
+            head_ = w->next;
+            if (!head_) tail_ = nullptr;
+            --queued_;
+            if (before_recall_) --before_recall_;
+            w->remote = Reserve(w->write);
+            w->Wake();
+        }
+    }
+
+    bool Acquire(bool write) {
+        std::unique_lock<bthread::Mutex> guard(mutex);
+        if (!head_ && !handoffs_ && !is_pending && !is_granting && !is_evicting && Compatible(write)) {
+            return Reserve(write);
+        }
+        Waiter w;
+        w.write = write;
+        if (tail_) tail_->next = &w;
+        else head_ = &w;
+        tail_ = &w;
+        ++queued_;
+        w.Wait(guard);
+        return w.remote;
+    }
+
+    void Await(std::unique_lock<bthread::Mutex>& guard, bool ready, Waiter*& slot) {
+        if (ready) return;
+        assert(!slot);
+        Waiter w;
+        slot = &w;
+        w.Wait(guard);
+    }
+
+    static void Signal(Waiter*& slot) {
+        if (slot) {
+            Waiter* w = slot;
+            slot = nullptr;
+            w->Wake();
+        }
+    }
 
 public:
     // Called before Fetch returns, while its local page latch is still held.
@@ -98,7 +198,7 @@ public:
         std::lock_guard<bthread::Mutex> guard(mutex);
         const bool permission = write ? remote_mode == LockMode::EXCLUSIVE
                                      : remote_mode != LockMode::NONE;
-        const bool busy = is_pending || is_granting || is_evicting ||
+        const bool busy = head_ || handoffs_ || is_pending || is_granting || is_evicting ||
                           (write ? lock != 0 : lock == EXCLUSIVE_LOCKED);
         return {permission && !busy, write && remote_mode == LockMode::SHARED};
     }
@@ -109,7 +209,7 @@ public:
     bool TryWithExclusiveLocal(Fn&& fn) {
         std::unique_lock<bthread::Mutex> guard(mutex, std::try_to_lock);
         if (!guard.owns_lock() || remote_mode != LockMode::EXCLUSIVE || lock != 0 ||
-            is_pending || is_granting || is_evicting) return false;
+            head_ || handoffs_ || is_pending || is_granting || is_evicting) return false;
         return fn();
     }
 
@@ -164,97 +264,8 @@ public:
         else ::usleep(10);
     }
 
-    bool LockShared() {
-        bool lock_remote = false;
-        bool try_latch = true;
-        while(try_latch){
-            mutex.lock();
-            if(is_granting || is_pending || is_evicting){
-                // 当前节点已经有线程正在远程获取这个数据页的锁，其他线程无需再去远程获取锁
-                // 其他节点正在远程申请这个数据页的锁, 为了防止饿死, 应阻塞而不授予锁
-                mutex.unlock();
-                BackoffWhileWaiting();
-            } else if(remote_mode == LockMode::EXCLUSIVE){
-                if(lock == EXCLUSIVE_LOCKED) {
-                    mutex.unlock();
-                    BackoffWhileWaiting();
-                }
-                else {
-                    lock++;
-                    // 由于远程已经持有排他锁, 因此无需再去远程获取锁
-                    lock_remote = false;
-                    try_latch = false;
-                    mutex.unlock();
-                }
-            } else if(remote_mode == LockMode::SHARED){
-                if(lock == EXCLUSIVE_LOCKED) {
-                    mutex.unlock();
-                    LOG(ERROR) << "Locol Grant Exclusive Lock, however remote only grant shared lock";
-                    assert(false);
-                } else {
-                    lock++;
-                    mutex.unlock();
-                    // 由于远程已经持有共享锁, 因此无需再去远程获取锁
-                    lock_remote = false;
-                    try_latch = false;
-                }
-            } else if(remote_mode == LockMode::NONE){
-                lock++;
-                is_granting = true;
-                lock_remote = true;
-                try_latch = false;
-                mutex.unlock();
-            } else{
-                assert(false);
-            }
-        }
-        return lock_remote;
-    }
-
-    bool LockExclusive() {
-        bool lock_remote = false;
-        bool try_latch = true;
-        while(try_latch){
-            mutex.lock();
-            if(is_granting || is_pending || is_evicting){
-                // 当前节点已经有线程正在远程获取这个数据页的锁，其他线程无需再去远程获取锁
-                // 其他节点正在远程申请这个数据页的锁, 为了防止饿死, 应阻塞而不授予锁
-                mutex.unlock();
-                BackoffWhileWaiting();
-            }
-            else if(remote_mode == LockMode::EXCLUSIVE){
-                if(lock != 0) {
-                    mutex.unlock();
-                    BackoffWhileWaiting();
-                }
-                else {
-                    lock = EXCLUSIVE_LOCKED;
-                    mutex.unlock();
-                    // 由于远程已经持有排他锁, 因此无需再去远程获取锁
-                    lock_remote = false;
-                    try_latch = false;
-                }
-            }
-            else if(remote_mode == LockMode::SHARED || remote_mode == LockMode::NONE){
-                // 还在用呢
-                if(lock != 0) {
-                    mutex.unlock();
-                    BackoffWhileWaiting();
-                }
-                else {
-                    lock = EXCLUSIVE_LOCKED;
-                    is_granting = true;
-                    lock_remote = true;
-                    try_latch = false;
-                    mutex.unlock();
-                }
-            }
-            else{
-                assert(false);
-            }
-        }
-        return lock_remote;
-    }
+    bool LockShared() { return Acquire(false); }
+    bool LockExclusive() { return Acquire(true); }
 
     // 这个函数是在 PushPage 中调用的，也就是数据真正到达了本地，写入缓存区后，才调用这个函数，把 update_success 设置为 true
     void RemotePushPageSuccess(node_id_t source_node, uint64_t log_wait_ns){
@@ -262,7 +273,7 @@ public:
         assert(is_granting == true);
         update_success = true;
         push_stats_ = {source_node, log_wait_ns};
-        cv.notify_one(); // 通知等待的线程远程页面推送成功
+        Signal(data_event_);
     }
 
     void RemoteNotifyLockSuccess(bool xlock, bool is_newest, uint64_t epoch){
@@ -275,7 +286,7 @@ public:
 
         need_wait = !is_newest;
     
-        cv.notify_one(); // 通知等待的线程远程锁成功
+        Signal(grant_event_);
     }
 
     double TryGetPushData(table_id_t table_id, PushStats* stats){
@@ -285,9 +296,7 @@ public:
         std::unique_lock<bthread::Mutex> lock(mutex);
         assert(is_granting == true);
 
-        cv.wait(lock , [this]{
-            return update_success;
-        });
+        Await(lock, update_success, data_event_);
         clock_gettime(CLOCK_REALTIME, &end_time);
         update_success = false;
         *stats = push_stats_;
@@ -300,7 +309,7 @@ public:
         std::unique_lock<bthread::Mutex> lock(mutex);
         assert(is_granting == true);
         // 等待远程锁成功通知
-        cv.wait(lock, [this] { return success_return; });
+        Await(lock, success_return, grant_event_);
         // LOG(INFO) << "Wait Lock Success , table_id = " << table_id << " page_id = " << page_id;
         // update_node == -1：不需要获取最新数据页，否则表示需要从最新节点获取，update_node 的值就是最新数据所在的节点
         // push_or_pull = true：远程推送过来，=false：当前节点需要主动去拉取
@@ -311,7 +320,7 @@ public:
             // 需要等待远程把数据给推送过来
             struct timespec start_time, end_time;
             clock_gettime(CLOCK_REALTIME, &start_time);
-            cv.wait(lock, [this] { return update_success; });
+            Await(lock, update_success, data_event_);
 
             clock_gettime(CLOCK_REALTIME, &end_time);
             auto wait = (end_time.tv_sec - start_time.tv_sec) + (double)(end_time.tv_nsec - start_time.tv_nsec) / 1000000000;
@@ -333,7 +342,7 @@ public:
         // is_evicting：我正在选这孩子淘汰，你们这些线程别来沾边
         std::unique_lock<bthread::Mutex> lk(mutex, std::try_to_lock);
         if (!lk.owns_lock()) return false;
-        if (is_evicting || is_released){
+        if (head_ || handoffs_ || is_evicting || is_released){
             return false;
         }
         // lock = 0 -> 说明不持有远程锁或者持有远程锁但是对页面操作完释放了本地的 latch
@@ -351,6 +360,7 @@ public:
         std::lock_guard<bthread::Mutex> lk(mutex);
         assert(is_evicting);
         is_evicting = false;
+        Advance();
     }
 
     bool isEvicting() {
@@ -375,6 +385,7 @@ public:
         // assert(is_released);
         is_granting = false;
         is_released = false;
+        Advance();
         mutex.unlock();
     }
 
@@ -387,7 +398,7 @@ public:
         assert(lock != EXCLUSIVE_LOCKED);
         assert(!is_granting);
         // 如果释放了当前锁后，可以释放了
-        if ((lock - 1) == 0 && is_pending){
+        if ((lock - 1) == 0 && RecallDue()){
             is_released = true;
             unlock_remote = (remote_mode == LockMode::SHARED) ? 1 : 2;
         }else if ((lock - 1) == 0){
@@ -403,7 +414,8 @@ public:
     // 返回<是否需要释放远程锁， 是否需要push页面>
     void UnlockShared() {
         --lock;
-        if(lock == 0 && is_pending){
+        if(lock == 0 && RecallDue()){
+            before_recall_ = 0;
             is_pending = false; // 释放远程锁后，将is_pending置为false
             EndHoldNoLock();
             remote_mode = LockMode::NONE;
@@ -416,7 +428,7 @@ public:
         assert(remote_mode == LockMode::EXCLUSIVE);
         assert(lock == EXCLUSIVE_LOCKED);
         assert(!is_granting);
-        if (is_pending){
+        if (RecallDue()){
             is_released = true;
             unlock_remote = 2;
         }
@@ -424,7 +436,8 @@ public:
     }
     void UnlockExclusive(){
         lock = 0;
-        if(is_pending){
+        if(RecallDue()){
+            before_recall_ = 0;
             is_pending = false; // 释放远程锁后，将is_pending置为false
             EndHoldNoLock();
             remote_mode = LockMode::NONE;
@@ -438,6 +451,7 @@ public:
         mutex.lock();
         assert(lock == 0);
         assert(!is_granting && !is_pending);
+        is_released = true;
         if(remote_mode == LockMode::NONE){
             // 远程没有持有锁
             unlock_remote = 0;
@@ -456,25 +470,43 @@ public:
         else{
             assert(false);
         }
-        is_released = true;
         return unlock_remote;
     }
 
     // 调用UnlockExclusive()或者UnlockShared()之后, 如果返回true, 则需要调用这个函数释放本地的mutex
     void UnlockRemoteOK(){
+        Advance();
         mutex.unlock();
+    }
+
+    // Called with the mutex retained by Pending or local release. The owner of
+    // this handoff is the only caller that may retire the old frame.
+    node_id_t BeginHandoff() {
+        ++handoffs_;
+        const node_id_t dest = dest_node_id;
+        dest_node_id = INVALID_NODE_ID;
+        mutex.unlock();
+        return dest;
+    }
+    void FinishHandoff() {
+        std::lock_guard<bthread::Mutex> guard(mutex);
+        assert(handoffs_ > 0);
+        --handoffs_;
+        Advance();
     }
 
     int Pending(node_id_t n, bool xpending){
         int unlock_remote = 0;
         mutex.lock();
         assert(!is_pending);
+        before_recall_ = lazy_fifo_recall ? queued_ : 0;
 
         // 如果远程还持有锁
         if(!is_granting && remote_mode != LockMode::NONE) {
             assert(remote_mode == LockMode::SHARED || remote_mode == LockMode::EXCLUSIVE);
-            // 如果没人在用了，那就立刻释放锁
-            if(lock == 0){
+            // An idle page may still have waiters parked behind an eviction
+            // or a previous handoff. Its completion will advance this prefix.
+            if (lock == 0 && (!before_recall_ || !HasPermission(head_->write))) {
                 // 立刻在远程释放锁
                 unlock_remote = (remote_mode == LockMode::SHARED) ? 1 : 2;
                 is_released = true;
@@ -517,6 +549,7 @@ public:
             // is_granting == true, remote_mode == EXCLUSIVE
             assert(false);
         }
+        if (!is_pending) before_recall_ = 0;
         return unlock_remote;
     }
 
@@ -544,6 +577,7 @@ public:
         mutex.lock();
     }
     void UnlockMtx(){
+        Advance();
         mutex.unlock();
     }
 

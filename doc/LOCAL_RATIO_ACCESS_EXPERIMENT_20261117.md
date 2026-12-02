@@ -1,11 +1,14 @@
 # Local ratio：获取次数与单次耗时
 
+> **状态（2026-12-01）：`WAIT_DETECT` / 元组锁等待已从代码中删除。** 本文中出现的 `lock_mode`、锁等待、锁过户、`lock_wait_test` 与相关统计均为当时的历史记录，现在的锁冲突一律立即失败并回滚。清理说明见 [REMOVE_WAIT_DETECT](REMOVE_WAIT_DETECT.md)。
+
+
 本轮只改变现有 `local_ratio`，观察 Lazy 的页面/权限获取次数与 2PC 执行路径的 remote fetch 次数是否减少，以及一次获取的耗时。没有新增负载维度、统计埋点或事务协议修改。
 
 ## 实验条件
 
 - 代码版本 `b594018`，使用已有服务器二进制；与 `222f178` 相比只有文档变化。
-- 开发/存储/remote 为 `172.16.208.1`，计算为 `.2/.3/.4`，四机均有 `erdma_0`；沿用 RDMA、每表 10,000 页数据缓存、buffered 读取、日志开启和 `-O0 -DDEBUG` 构建。
+- 开发、存储和协调服务共用一台主机，另有三台计算节点，四机均有 `erdma_0`；沿用 RDMA、每表 10,000 页数据缓存、buffered 读取、日志开启和 `-O0 -DDEBUG` 构建。
 - YCSB，计划每笔 10 次操作、4 读 6 写，θ=0.6，NO_WAIT，每节点 2 worker，每点 30 秒。
 - `write_owner_count=0`，恢复原来的局部性生成逻辑。此前固定写者模式会覆盖 `local_ratio`，本轮不使用它。
 - `local_ratio` 取 0、0.5、0.9、1；比较 Lazy 与 Cornus。Cornus 使用现有 2PC 的执行取数路径，但本轮不将它的提交结果当成普通 2PC 的测量。
@@ -91,7 +94,7 @@ local_ratio=0 时 Lazy 提交优势抵消执行劣势；0.5 首轮近似持平�
 现有统计已经足够描述这次变化，无需新增计数或负载参数。需要保留“跨节点相关取页、存储获取、权限升级”的区别，以及次数和单次代价的乘积；暂不据此制定在线选择规则。没有测试普通 2PC 的额外决议日志开销、长期稳态、完整恢复或新 MIX。
 
 - 本地归档：`result/local_ratio_validation_20261117/`，包含两份 case plan、16 份 `stats.log`、48 份节点有效配置、TPS、存储统计和运行/分析脚本。
-- 服务器：`/data/workspace/Hybrid_Cloud_MP/result/local_ratio_r1_20261117/` 与 `local_ratio_r2_20261117/`。
+- 服务器：`result/local_ratio_r1_20261117/` 与 `local_ratio_r2_20261117/`。
 - 汇总：`local_ratio_analysis_with_io_20261117.json`；IO 原始采样：`local_ratio_iostat_20261117.log`；运行日志：`hcmp_local_ratio_20261117.log`。
 - 原始产物保存在本地与服务器，不加入 Git；本轮 Git 变更只有实验文档和总览链接。
 

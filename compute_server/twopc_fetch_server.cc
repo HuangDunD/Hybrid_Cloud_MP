@@ -388,12 +388,16 @@ void ComputeServer::ReleaseMvcc_2pc(
         const mvcc::Context& context, uint64_t start_ts, uint64_t commit_ts,
         const std::map<node_id_t, std::vector<twopc_service::ItemID>>& locked,
         const std::set<node_id_t>& nodes, const std::set<mvcc::NodeId>& writers,
-        bool deferred_unlock, std::function<void()> finished, const prepared_2pc::Requests* prepared) {
+        mvcc::State outcome, std::function<void()> finished, const prepared_2pc::Requests* prepared) {
     CHECK(writers.empty() ? commit_ts == 0 : commit_ts > context.snapshot);
+    const bool aborted = outcome == mvcc::State::Aborted;
+    CHECK((outcome == mvcc::State::Committed) == !writers.empty());
+    const bool deferred_unlock = SYSTEM_MODE == 4 && !aborted;
     for (const auto writer : writers) CHECK(nodes.count(writer) && (UsesKeyRouting() || locked.count(writer)));
     if (deferred_unlock) {
-        // The decision is durable. A woken writer can now resolve the old lock at its home.
-        lock_wait_mgr()->FinishDeferredTxn(start_ts, commit_ts, getNodeID(), nodes_channel, true);
+        // The decision is durable. A later writer can now resolve the old lock at its home.
+        txn_status()->FinishTx(
+            start_ts, TxnStatus{compute_node_service::TXN_COMMITTED, commit_ts, true});
     }
     const size_t remote_count = nodes.size() - nodes.count(context.id.home);
     std::shared_ptr<ReleaseCompletion> completion;
@@ -408,6 +412,7 @@ void ComputeServer::ReleaseMvcc_2pc(
         request.set_transaction_id(context.id.local);
         request.set_start_ts(start_ts);
         mvcc_2pc::EncodeContext(context, request.mutable_mvcc());
+        if (aborted) request.set_aborted(true);
         const bool home_lazy = deferred_unlock && node == context.id.home;
         request.set_deferred_unlock(home_lazy);
         if (home_lazy || writers.count(node)) request.set_commit_ts(commit_ts);
