@@ -352,12 +352,17 @@ bool DTX::TxCommit(){
                : (commit_path == benchmark_stats::ReadOnly ? 0 : 1));
   stats_attempt.CommitFinished(stats_totals, commit_path, stats_begin, stats_writers);
   stats_attempt.Finish(stats_totals, SYSTEM_MODE, stats_attempt.remote_row_fetch, commit_status);
+  FinishHybridObservation(commit_status);
   return commit_status;
 }
 
 bool DTX::TxCommitSingleSQL() {
   CHECK(WORKLOAD_MODE == 4 && SYSTEM_MODE == 1 && mvcc_snapshot_);
-  return CommitLazy();
+  const auto began = benchmark_stats::NowNs();
+  const bool committed = CommitLazy();
+  if (committed) stats_attempt.Add(benchmark_stats::Commit, began);
+  FinishHybridObservation(committed);
+  return committed;
 }
 
 bool DTX::TxCommitSingle() {

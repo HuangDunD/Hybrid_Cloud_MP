@@ -135,9 +135,15 @@ class DTX {
   double TxWaitAbortLogTime=0;
   benchmark_stats::Attempt stats_attempt;
   benchmark_stats::Totals stats_totals;
+  hybrid::TransactionObservation hybrid_observation_;
+  void FinishHybridObservation(bool committed, bool complete = true) {
+    hybrid_observation_.Finish(committed, stats_attempt.stage_ns[benchmark_stats::Execute],
+        stats_attempt.stage_ns[benchmark_stats::Commit], stats_attempt.stage_ns[benchmark_stats::Abort], complete);
+  }
   // Last GPLM epoch seen for each page in this transaction attempt.
   std::map<std::pair<table_id_t, page_id_t>, uint64_t> page_hold_visits_;
   void NotePageHold(table_id_t table, page_id_t page) {
+    if (!hybrid::Local().Active()) return;
     if ((SYSTEM_MODE != 1 && SYSTEM_MODE != 4) || table >= 10000 || page <= 0) return;
     compute_server->get_node()->getLazyPageLockTable(table)->GetLock(page)
         ->RecordHoldTransaction(page_hold_visits_[{table, page}]);
@@ -531,6 +537,10 @@ void DTX::TxBegin(tx_id_t txid) {
     } else start_ts = GetTimestampRemote();
     // 把当前事务时间戳，登记到活跃事务列表里
     compute_server->txn_status()->OnTxnBegin(start_ts);
+    if (compute_server->UsesMvcc() && hybrid::Local().Active())
+      hybrid_observation_.Begin(compute_server->getNodeID(), tx_id, SYSTEM_MODE,
+          SYSTEM_MODE == 1 ? "lazy" : compute_server->IsCornusPrepareCommitEnabled() ? "2pc-cornus-opt"
+            : compute_server->UsesCornusCommit() ? "2pc-cornus" : "2pc");
     clock_gettime(CLOCK_REALTIME, &end_time1);
     tx_get_timestamp_time1 += (end_time1.tv_sec - start_time1.tv_sec) + (double)(end_time1.tv_nsec - start_time1.tv_nsec) / 1000000000;
 
@@ -579,6 +589,8 @@ void DTX::ClearReadWriteSet() {
 
 ALWAYS_INLINE
 void DTX::Clean() {
+  // Covers an abandoned observation without calling it a completed transaction.
+  FinishHybridObservation(false, false);
   CHECK(!mvcc_snapshot_) << "active MVCC transaction must commit/abort before Clean";
   CHECK(mvcc_exports_.empty()) << "participant contexts must drain before Clean";
   mvcc_undo_requested_ = false;

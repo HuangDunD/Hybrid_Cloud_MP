@@ -11,6 +11,7 @@
 #include <mutex>
 #include <ostream>
 #include <vector>
+#include "hybrid/collection.h"
 
 namespace page_cost {
 enum class Kind : uint8_t { Read, Write, Upgrade };
@@ -50,6 +51,7 @@ public:
         uint64_t active_accesses = 0;
     };
     struct Page {
+        uint64_t hybrid_collect_epoch_id = 0;
         std::array<LazyCost, 3> lazy; // Actual permission acquisition, including upgrades/storage.
         std::array<Cost, 2> local;   // Fetch completed without a permission request; may wait locally.
         std::array<std::array<Cost, 2>, 2> remote; // [read/write][success/conflict]
@@ -71,6 +73,7 @@ private:
         std::map<int, Page> extra;
     };
     std::array<std::unique_ptr<Table>, 10000> tables_;
+    std::mutex tables_mutex_; // Protect table lifetime during an online export.
     std::array<std::mutex, 64> partitions_;
     double alpha_ = 0.2, ttl_ms_ = 10000;
     // Only the legacy selector uses these node-wide fallbacks, not ordinary sampling.
@@ -94,6 +97,7 @@ private:
 
     template <typename Fn>
     void ForEachPage(Fn visit) {
+        std::lock_guard<std::mutex> tables_guard(tables_mutex_);
         for (int t = 0; t < int(tables_.size()); ++t) {
             if (!tables_[t]) continue;
             auto& rows = *tables_[t];
@@ -109,6 +113,32 @@ private:
     }
 
 public:
+    std::vector<hybrid::PageCost> CollectedCosts(uint64_t id) {
+        std::vector<hybrid::PageCost> result;
+        ForEachPage([&](int table, int page, const Page& row) {
+            if (row.hybrid_collect_epoch_id != id) return;
+            auto emit = [&](const std::string& op, const Cost& c, uint64_t log = 0) {
+                if (!c.samples) return;
+                hybrid::PageCost sample;
+                sample.set_table_id(table); sample.set_page_id(page); sample.set_operation(op);
+                sample.set_count(c.samples); sample.set_total_ns(c.total_ns); sample.set_log_wait_ns(log);
+                result.push_back(std::move(sample));
+            };
+            const char* names[] = {"read", "write", "upgrade"};
+            for (int k = 0; k < 3; ++k) emit(std::string("acquire_") + names[k], row.lazy[k], row.lazy[k].log_wait_ns);
+            for (int k = 0; k < 2; ++k) {
+                emit(std::string("local_") + names[k], row.local[k]);
+                emit(std::string("remote_") + names[k], row.remote[k][0]);
+                emit(std::string("remote_conflict_") + names[k], row.remote[k][1]);
+            }
+        });
+        return result;
+    }
+    static void BeginCostWindow(Page& page, uint64_t id) {
+        if (page.hybrid_collect_epoch_id == id) return;
+        page.lazy = {}; page.local = {}; page.remote = {};
+        page.hybrid_collect_epoch_id = id;
+    }
     // Call at a quiescent boundary. Retain table allocation and tuning parameters.
     void ResetPageCostStats() {
         for (int t = 0; t < int(tables_.size()); ++t) {
@@ -125,11 +155,15 @@ public:
     }
     void Configure(double alpha, double ttl_ms) { alpha_ = alpha; ttl_ms_ = ttl_ms; }
     void InitTable(int table, size_t pages) {
+        std::lock_guard<std::mutex> tables_guard(tables_mutex_);
         assert(table >= 0 && table < int(tables_.size()) && !tables_[table]);
         tables_[table] = std::make_unique<Table>(pages);
     }
     // DDL has excluded all accesses to this table. A later table may reuse its id.
-    void DropTable(int table) { tables_[table].reset(); }
+    void DropTable(int table) {
+        std::lock_guard<std::mutex> tables_guard(tables_mutex_);
+        tables_[table].reset();
+    }
     size_t TableCapacity(int table) const {
         return tables_[table] ? tables_[table]->pages.size() : 0;
     }
@@ -145,6 +179,10 @@ public:
         std::lock_guard<std::mutex> guard(Mutex(table, page));
         auto& p = At(table, page);
         ++p.hold.active_accesses;
+        // Benchmark hold counters remain independent; detailed costs are on demand.
+        const auto id = hybrid::Local().Active();
+        if (!id) return;
+        BeginCostWindow(p, id);
         if (permission_request) {
             auto& c = p.lazy[static_cast<size_t>(kind)];
             c.Add(ns, alpha_, now, ttl_ms_);
@@ -166,9 +204,14 @@ public:
         h.active_accesses = 0;
     }
     void RecordRemote(int table, int page, bool write, bool conflict, uint64_t ns) {
+        if (!hybrid::Local().Active()) return;
         const auto now = NowNs();
         std::lock_guard<std::mutex> guard(Mutex(table, page));
-        At(table, page).remote[write][conflict].Add(ns, alpha_, now, ttl_ms_);
+        const auto id = hybrid::Local().Active();
+        if (!id) return;
+        auto& p = At(table, page);
+        BeginCostWindow(p, id);
+        p.remote[write][conflict].Add(ns, alpha_, now, ttl_ms_);
     }
     void ObserveAcquisition(int table, int page, Kind kind, double ms, int64_t now) {
         if (!std::isfinite(ms) || ms < 0) return;
@@ -206,7 +249,7 @@ public:
     // Snapshot under a partition lock; file I/O happens after releasing it.
     void DumpCosts(std::ostream& out) {
         out << "table_id\tpage_id\toperation\taccess\toutcome\tcount\ttotal_ns\trecent_ms"
-            << "\tlast_sample_ns\tlocal_lock_ns\tpage_transfer_log_wait_ns\tpage_transfer_log_wait_count\tscope\n";
+            << "\tlast_sample_ns\tlocal_lock_ns\tpage_transfer_log_wait_ns\tpage_transfer_log_wait_count\tscope\thybrid_collect_epoch_id\n";
         const char* kinds[] = {"read", "write", "upgrade"};
         ForEachPage([&](int t, int p, const Page& row) {
             auto emit = [&](const char* op, const char* access, const char* outcome, const Cost& c,
@@ -214,7 +257,7 @@ public:
                 if (!c.samples) return;
                 out << t << '\t' << p << '\t' << op << '\t' << access << '\t' << outcome
                     << '\t' << c.samples << '\t' << c.total_ns << '\t' << c.ms << '\t' << c.updated
-                    << '\t' << local << '\t' << log << '\t' << log_count << "\tmodel_history_including_prewarm\n";
+                    << '\t' << local << '\t' << log << '\t' << log_count << "\thybrid_collection\t" << row.hybrid_collect_epoch_id << '\n';
             };
             for (size_t k = 0; k < row.lazy.size(); ++k) {
                 const auto& c = row.lazy[k];

@@ -167,7 +167,7 @@ int main(int argc, char* argv[]) {
             g_compute_server->page_cost_model_.Dump(result_file);
             std::ofstream page_costs("page_cost.tsv");
             g_compute_server->get_node()->page_cost_stats_.DumpCosts(page_costs);
-            result_file << "stats_page_cost_collected=1\npage_cost_scope=model_history_including_prewarm\n";
+            result_file << "stats_page_cost_collected=1\npage_cost_scope=hybrid_collection\n";
             if (SYSTEM_MODE == 1 || SYSTEM_MODE == 4) {
                 std::ofstream global_holds("gplm_page_hold.tsv");
                 g_compute_server->DumpGlobalPageHolds(global_holds);

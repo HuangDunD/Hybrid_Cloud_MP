@@ -36,6 +36,7 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
     auto& items = write ? read_write_set : read_only_set;
     const auto home = compute_server->getNodeID();
     struct Result {
+        int observed_page = -1;
         bool si_conflict = false;
         bool needs_status = false;
         std::unique_ptr<char[]> bytes;
@@ -47,6 +48,7 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
     auto consume = [&](size_t index, const Rid& rid, Result result) {
         auto& [key, item] = items[index];
         const auto table = item.item_ptr->table_id;
+        hybrid_observation_.Visit(table, key, result.observed_page > 0 ? result.observed_page : rid.page_no_, item.node_id, write);
         if (compute_server->UsesKeyRouting() && write && (result.bytes || result.si_conflict))
             participants.insert(item.node_id); // SI may reject after the row lock was granted
         if (result.own) {
@@ -126,16 +128,18 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
             if (node != home) context = ExportMvccParticipant(node);
         }
         auto fetch = [this, table, input_rid = rid, key_copy = key, write, node, home, by_key,
-                      context, own = std::move(own)]() mutable {
+                      context, collect_epoch_id = hybrid_observation_.Id(), own = std::move(own)]() mutable {
             Result result;
 
             if (own) {
+                result.observed_page = own->id.page;
                 result.own = std::move(own);
                 return result;
             }
             char* data = nullptr;
             if (node == home) {
                 const auto local_rid = by_key ? compute_server->ResolveKey(table, key_copy) : input_rid;
+                result.observed_page = local_rid.page_no_;
                 if (local_rid.page_no_ == INVALID_PAGE_ID) {
                     result.missing = true;
                     return result;
@@ -155,7 +159,7 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
             } else {
                 compute_server->Get_2pc_Remote_page(node, table, input_rid, write, data, tx_id,
                     &context, start_ts, nullptr, nullptr, &result.missing, &result.si_conflict, &result.full,
-                    by_key ? &key_copy : nullptr, &result.needs_status);
+                    by_key ? &key_copy : nullptr, &result.needs_status, collect_epoch_id, &result.observed_page);
             }
             result.bytes.reset(data);
             return result;
@@ -401,6 +405,7 @@ bool DTX::Commit2PCMvcc() {
     mvcc_changed_writers_.clear();
     for (const auto& write : changed) {
         const auto writer = mvcc::NodeId(read_write_set[write.index].second.node_id);
+        hybrid_observation_.Changed(write.table, write.key, write.rid.page_no_, writer);
         writers.insert(writer);
         mvcc_changed_writers_.insert(node_id_t(writer));
     }
@@ -502,4 +507,5 @@ void DTX::Abort2PCMvcc() {
     Abort();
     stats_attempt.Add(benchmark_stats::Abort, began);
     stats_attempt.Finish(stats_totals, SYSTEM_MODE, stats_attempt.remote_row_fetch, false);
+    FinishHybridObservation(false);
 }

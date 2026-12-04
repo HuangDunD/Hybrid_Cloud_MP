@@ -5,6 +5,7 @@
 #include "GPLM/global_valid_table.h"
 #include "GPLM/compute_server_interface.h"
 #include "remote_page_table/remote_page_table.pb.h"
+#include "hybrid/collection.h"
 
 #include <iostream>
 #include <list>
@@ -61,7 +62,16 @@ private:
 
     void RecordHoldNoLock(node_id_t node, const page_table_service::PageHoldStats* sample,
                           bool evicted = false) {
-        if (!sample) return;
+        if (!sample || !sample->hybrid_collect_epoch_id() ||
+            sample->hybrid_collect_epoch_id() != hybrid::Local().Active()) return;
+        hybrid::Hold report;
+        report.set_hybrid_collect_epoch_id(sample->hybrid_collect_epoch_id());
+        report.set_table_id(sample->table_id()); report.set_page_id(page_id);
+        report.set_holder(node); report.set_page_epoch(hold_epoch_);
+        report.set_exclusive(lock == EXCLUSIVE_LOCKED); report.set_evicted(evicted);
+        report.set_acquire_ns(sample->acquire_ns()); report.set_reads(sample->read_count());
+        report.set_writes(sample->write_count()); report.set_transactions(sample->txn_count());
+        hybrid::Local().RecordHold(std::move(report));
         if (!hold_history_) {
             hold_history_ = std::make_unique<HoldHistory>();
             hold_history_->nodes.resize(ComputeNodeCount);

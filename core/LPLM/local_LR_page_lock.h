@@ -166,10 +166,15 @@ public:
     // Called before Fetch returns, while its local page latch is still held.
     // Direct S->X upgrades preserve both the first acquisition cost and txn dedup.
     void RecordHoldAccess(bool write, uint64_t acquire_ns, bool count_access) {
+        if (!hybrid::Local().Active()) return;
         std::lock_guard<bthread::Mutex> guard(mutex);
-        if (!hold_active_) {
+        const auto id = hybrid::Local().Active();
+        if (!id) return;
+        if (!hold_active_ || hold_stats_.hybrid_collect_epoch_id() != id) {
             hold_stats_.Clear();
             hold_active_ = true;
+            hold_stats_.set_hybrid_collect_epoch_id(id);
+            hold_stats_.set_table_id(stats_table_id_);
         }
         // Another local S reader may reach this counter just after LockRemoteOK,
         // before the acquiring reader. Let the acquiring reader fill in its cost.
@@ -182,15 +187,18 @@ public:
 
     // Count each transaction once per GPLM epoch, including S release/rejoin.
     void RecordHoldTransaction(uint64_t& last_epoch) {
+        if (!hybrid::Local().Active()) return;
         std::lock_guard<bthread::Mutex> guard(mutex);
-        if (hold_active_ && last_epoch != hold_epoch_) {
+        if (hold_active_ && hold_stats_.hybrid_collect_epoch_id() == hybrid::Local().Active() && last_epoch != hold_epoch_) {
             last_epoch = hold_epoch_;
             hold_stats_.set_txn_count(hold_stats_.txn_count() + 1);
         }
     }
 
     // Caller holds mutex, including during Pending/unlock and eviction handshakes.
-    const page_table_service::PageHoldStats& HoldStatsNoLock() const { return hold_stats_; }
+    const page_table_service::PageHoldStats& HoldStatsNoLock() const {
+        return hold_stats_;
+    }
 
     struct CostSnapshot { bool usable; bool upgrade; };
     // Advisory only: never grants a permission or changes buffer/page state.

@@ -56,6 +56,8 @@ message PageHoldStats {
     uint64 read_count = 2;
     uint64 write_count = 3;
     uint64 txn_count = 4; // Transaction attempts first counted in this GPLM epoch.
+    uint64 hybrid_collect_epoch_id = 5;
+    int32 table_id = 6;
 }
 
 // 不指定远程加锁类型，将服务端该节点锁释放

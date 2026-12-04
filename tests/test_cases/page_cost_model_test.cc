@@ -12,6 +12,7 @@ static void Near(double a, double b) { assert(std::abs(a - b) < 1e-8); }
 static Config Parse(const std::string& text) { return Config::Read(JsonConfig::load(text, "test")); }
 
 int main() {
+    CHECK(hybrid::Local().Start(1));
     assert(!Parse("{}").enabled);
     assert(Parse(R"({"hybrid_cost_model":{"enabled":1,"rpc_rtt_ms":1,"ewma_alpha":0.5}})").enabled);
     for (const char* text : {

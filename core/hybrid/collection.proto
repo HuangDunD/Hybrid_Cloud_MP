@@ -1,0 +1,87 @@
+syntax = "proto3";
+option cc_generic_services = true;
+package hybrid;
+
+message Access {
+    int32 table_id = 1;
+    uint64 key = 2;
+    sint32 page_id = 3; // -1 when the caller has no resolved RID.
+    int32 executor = 4;
+    uint64 reads = 5;
+    uint64 writes = 6; // Write intentions, not necessarily installed versions.
+    bool changed = 7; // A version needs committing at this executor.
+}
+message Transaction {
+    uint64 hybrid_collect_epoch_id = 1;
+    int32 home = 2;
+    uint64 transaction_id = 3;
+    int32 system_mode = 4;
+    string protocol = 5;
+    repeated Access accesses = 6;
+    repeated int32 writers = 7;
+    bool committed = 8;
+    uint64 execute_ns = 9;
+    uint64 commit_ns = 10;
+    uint64 abort_ns = 11;
+    uint64 total_ns = 12;
+    bool complete = 13;
+}
+message Hold {
+    uint64 hybrid_collect_epoch_id = 1;
+    int32 table_id = 2;
+    int32 page_id = 3;
+    int32 holder = 4;
+    uint64 page_epoch = 5;
+    bool exclusive = 6;
+    bool evicted = 7;
+    uint64 acquire_ns = 8;
+    uint64 reads = 9;
+    uint64 writes = 10;
+    uint64 transactions = 11;
+}
+message PageCost {
+    int32 table_id = 1;
+    int32 page_id = 2;
+    string operation = 3;
+    uint64 count = 4;
+    uint64 total_ns = 5;
+    uint64 log_wait_ns = 6;
+}
+message Window { uint64 hybrid_collect_epoch_id = 1; }
+message Ack { bool ok = 1; string error = 2; }
+message ReadRequest {
+    uint64 hybrid_collect_epoch_id = 1;
+    uint64 transaction_cursor = 2;
+    uint64 hold_cursor = 3;
+    uint64 cost_cursor = 4;
+}
+message ReadReply {
+    bool ok = 1;
+    string error = 2;
+    uint64 pending_transactions = 3;
+    bool collecting = 4;
+    uint64 start_ns = 5; // Node-local monotonic clock only.
+    uint64 stop_ns = 6;
+    repeated Transaction transactions = 7;
+    repeated Hold holds = 8;
+    repeated PageCost costs = 9;
+    uint64 transaction_cursor = 10;
+    uint64 hold_cursor = 11;
+    uint64 cost_cursor = 12;
+    bool done = 13;
+}
+service CollectionNode {
+    rpc StartCollect(Window) returns (Ack);
+    rpc StopCollect(Window) returns (Ack);
+    rpc ReadCollected(ReadRequest) returns (ReadReply);
+}
+message CollectRequest { uint32 seconds = 1; }
+message CollectReply {
+    uint64 hybrid_collect_epoch_id = 1;
+    bool complete = 2;
+    string directory = 3;
+    string error = 4;
+}
+service CollectionCoordinator {
+    rpc Collect(CollectRequest) returns (CollectReply);
+}

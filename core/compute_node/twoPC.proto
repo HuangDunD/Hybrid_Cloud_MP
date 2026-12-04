@@ -28,6 +28,7 @@ message GetDataItemRequest {
     MvccContext mvcc = 5;
     // Key zero is valid. Presence selects participant-side index lookup.
     oneof lookup { uint64 lookup_key = 6; }
+    uint64 hybrid_collect_epoch_id = 7; // Observation only; does not select execution or locking.
 };
 
 message GetDataItemResponse {
@@ -46,6 +47,7 @@ message GetDataItemResponse {
     reserved 8; // RID stays at the participant
     bool needs_creator_status = 9; // home checks the version on a participant status-cache miss
     bool undo_full = 7;  // append-only undo admission refused this write
+    sint32 observed_page_id = 10; // Telemetry only; 0 means unresolved. Not a routing RID.
 };
 
 message WriteDataItemRequest {

@@ -14,6 +14,7 @@
 #include "remote_page_table/remote_page_table_rpc.h"
 #include "remote_page_table/remote_partition_table_rpc.h"
 #include "remote_page_table/timestamp_rpc.h"
+#include "hybrid/collection_rpc.h"
 
 class Server {
 public:
@@ -41,6 +42,8 @@ public:
             // 锁表已下放到各个计算节点，remote_server 不再持有 GlobalLockTable / GlobalValidTable。
             // 这两个 service 现在只为了响应 SendFinish 等少量 RPC 保留，所需的表传 nullptr。
             brpc::Server server;
+            hybrid::CollectionCoordinatorImpl hybrid_collection(compute_node_ips_, compute_node_ports_);
+            CHECK_EQ(server.AddService(&hybrid_collection, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
             page_table_service::PageTableServiceImpl page_table_service_impl(nullptr, nullptr);
             impl_ = &page_table_service_impl;
             if (server.AddService(&page_table_service_impl, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {

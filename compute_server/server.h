@@ -1,5 +1,6 @@
 #pragma once
 #include "workload/key_partition.h"
+#include "hybrid/collection_rpc.h"
 #include "workload/tpcc/partition.h"
 #include "oltp/catalog.h"
 #include "undo/manager.h"
@@ -445,6 +446,10 @@ public:
             auto disk_manager = std::make_shared<DiskManager>();
             auto log_manager = std::make_shared<LogManager>(disk_manager.get(), nullptr, "Raft_Log" + std::to_string(node_->getNodeID()));
             compute_node_service::ComputeNodeServiceImpl compute_node_service_impl(this);
+            hybrid::CollectionNodeImpl hybrid_collection([this](uint64_t id) {
+                return node_->page_cost_stats_.CollectedCosts(id);
+            });
+            CHECK_EQ(server.AddService(&hybrid_collection, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
             twopc_service::TwoPCServiceImpl twoPC_service_impl(this);
             storage_service::StoragePoolImpl storage_service_impl(log_manager.get(), disk_manager.get(), nullptr, nodes_channel, 0, nullptr);
             // 和存储层的通信
@@ -1319,8 +1324,11 @@ public:
         request.mutable_page_id()->set_page_no(page_id);
         request.set_node_id(node_->node_id);
         request.set_lsn(PageUsesWal(table_id) ? PageLsn(page) : 0);
-        if (table_id < 10000 && page_id > 0)
-            *request.mutable_hold_stats() = local->HoldStatsNoLock();
+        const auto collect_epoch = hybrid::Local().Active();
+        if (table_id < 10000 && page_id > 0 && collect_epoch) {
+            const auto& sample = local->HoldStatsNoLock();
+            if (sample.hybrid_collect_epoch_id() == collect_epoch) *request.mutable_hold_stats() = sample;
+        }
         local->UnlockMtx();
 
         page_table_service::BufferReleaseUnlockResponse response;
@@ -1485,7 +1493,7 @@ public:
     void local_release_x_page(table_id_t table_id, page_id_t page_id);
 
     void Get_2pc_Local_page(node_id_t node_id, table_id_t table_id, Rid rid, bool lock, char* &data , itemkey_t key , tx_id_t tx_id, const mvcc::Context* context, tx_id_t start_ts = 0, uint64_t* holder_ts = nullptr, node_id_t* txn_home_node = nullptr, bool* not_found = nullptr, bool* mvcc_conflict = nullptr);
-    void Get_2pc_Remote_page(node_id_t node_id, table_id_t table_id, Rid rid, bool lock, char* &data , tx_id_t tx_id, const mvcc::Context* context, tx_id_t start_ts = 0, uint64_t* holder_ts = nullptr, node_id_t* txn_home_node = nullptr, bool* not_found = nullptr, bool* mvcc_conflict = nullptr, bool* undo_full = nullptr, const itemkey_t* lookup_key = nullptr, bool* needs_creator_status = nullptr);
+    void Get_2pc_Remote_page(node_id_t node_id, table_id_t table_id, Rid rid, bool lock, char* &data , tx_id_t tx_id, const mvcc::Context* context, tx_id_t start_ts = 0, uint64_t* holder_ts = nullptr, node_id_t* txn_home_node = nullptr, bool* not_found = nullptr, bool* mvcc_conflict = nullptr, bool* undo_full = nullptr, const itemkey_t* lookup_key = nullptr, bool* needs_creator_status = nullptr, uint64_t hybrid_collect_epoch_id = 0, int* observed_page = nullptr);
 
     // Participant-side MVCC row access shared by the RPC handlers and the
     // home-local fetch shortcut. Reads return the version visible at the fixed

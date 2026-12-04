@@ -67,6 +67,10 @@ add_library(core STATIC
         ${GPLM_SRC}
 )
 
+add_library(hybrid_collection STATIC hybrid/collection.pb.cc hybrid/collection.cc hybrid/collection_rpc.cc)
+target_link_libraries(hybrid_collection PUBLIC ${PROTOBUF_LIBRARIES} ${BRPC_LIB})
+target_link_libraries(core hybrid_collection)
+
 target_link_libraries(core twopc_protocol)
 
 # Boost.System 自 1.69 起为 header-only，新版发行版不再提供 libboost_system，
@@ -111,6 +115,7 @@ add_library(load_table STATIC
         ${Record_SRC}
         ${StorageBuffer_SRC}
         ${DTX_SRC})
+target_link_libraries(load_table PUBLIC hybrid_collection)
 
 # P1 foundation: deliberately independent of DTX/DataItem until real undo exists.
 add_library(mvcc_protocol STATIC mvcc/protocol.cc)

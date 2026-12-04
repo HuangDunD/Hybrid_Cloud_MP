@@ -385,8 +385,11 @@ void ComputeServer::CompleteLazyRecall(table_id_t table, page_id_t page,
                                        LRLocalPageLock* local, bool use_push_scheduler) {
     page_table_service::PAnyUnLockRequest request;
     // BeginHandoff releases the mutex. A new grant may start another hold before this RPC returns.
-    if (table < 10000 && page > 0)
-        *request.mutable_hold_stats() = local->HoldStatsNoLock();
+    const auto collect_epoch = hybrid::Local().Active();
+    if (table < 10000 && page > 0 && collect_epoch) {
+        const auto& sample = local->HoldStatsNoLock();
+        if (sample.hybrid_collect_epoch_id() == collect_epoch) *request.mutable_hold_stats() = sample;
+    }
     const auto dest = local->BeginHandoff();
     if (dest != INVALID_NODE_ID) {
         PushPageToOther(table, page, dest, true, false, use_push_scheduler);

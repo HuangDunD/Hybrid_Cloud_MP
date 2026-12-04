@@ -68,6 +68,7 @@ bool DTX::ExecuteLazy(bool fail_abort) {
         const auto key = entry.first;
         const auto rid = RidForUnlock(table, key);
         if (rid.page_no_ == INVALID_PAGE_ID) {
+            hybrid_observation_.Visit(table, key, -1, compute_server->getNodeID(), false);
             item.item_ptr->valid = 0;
             item.is_fetched = true;
             tx_status = TXStatus::TX_VAL_NOTFOUND;
@@ -77,6 +78,7 @@ bool DTX::ExecuteLazy(bool fail_abort) {
             Fetch2pcMvccBatch({{index, rid}}, false, false);
             continue;
         }
+        hybrid_observation_.Visit(table, key, rid.page_no_, compute_server->getNodeID(), false);
         auto private_row = PrivateMvcc(table, key);
         undo::RowImage row;
         if (private_row)
@@ -103,6 +105,7 @@ bool DTX::ExecuteLazy(bool fail_abort) {
         if (item.is_fetched) continue;
         const auto rid = RidForUnlock(item.item_ptr->table_id, entry.first);
         if (rid.page_no_ == INVALID_PAGE_ID) {
+            hybrid_observation_.Visit(item.item_ptr->table_id, entry.first, -1, compute_server->getNodeID(), true);
             item.item_ptr->valid = 0;
             item.is_fetched = true;
             tx_status = TXStatus::TX_VAL_NOTFOUND;
@@ -139,6 +142,7 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
     const auto id = MvccIdentity(table, rid, key);
     const auto hdr = compute_server->get_file_hdr_cached(table);
     const auto home = compute_server->getNodeID();
+    hybrid_observation_.Visit(table, key, rid.page_no_, home, true);
     auto private_row = PrivateMvcc(table, key);
     for (;;) {
         // 页 X 权限保护锁字段的检查和修改；留下的行写锁负责阻止其他事务覆盖这一行。
@@ -259,6 +263,7 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& b
     // Lazy 和 MIX 本地写保留每行第一次覆盖前的镜像。
     mvcc_tail_ = ref;
     ++mvcc_writes_;
+    hybrid_observation_.Changed(table, key, rid.page_no_, compute_server->getNodeID());
     if (SYSTEM_MODE == 4) {
         auto& route = mix_access_.at({table, key});
         CHECK(route.executor == compute_server->getNodeID());
@@ -407,10 +412,12 @@ void DTX::AbortLazy() {
     Abort();
     stats_attempt.Add(benchmark_stats::Abort, began);
     stats_attempt.Finish(stats_totals, SYSTEM_MODE, stats_attempt.remote_row_fetch, false);
+    FinishHybridObservation(false);
 }
 
 DataItemPtr DTX::SqlVisibleRow(undo::RowImage row) {
     CHECK(WORKLOAD_MODE == 4 && mvcc_snapshot_);
+    hybrid_observation_.Visit(row.id.table, row.id.key, row.id.page, compute_server->getNodeID(), false);
     row = compute_server->Mvcc().VisibleRow(*mvcc_snapshot_, std::move(row));
     if (row.version.deleted) return nullptr;
     auto item = std::make_shared<DataItem>(row.id.table);

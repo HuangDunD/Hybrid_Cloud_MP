@@ -86,12 +86,13 @@ void ComputeServer::Get_2pc_Local_page(node_id_t node_id, table_id_t table_id, R
     }
 }
 
-void ComputeServer::Get_2pc_Remote_page(node_id_t node_id, table_id_t table_id, Rid rid, bool lock, char* &data , tx_id_t tx_id, const mvcc::Context* context, tx_id_t start_ts, uint64_t* holder_ts, node_id_t* txn_home_node, bool* not_found, bool* mvcc_conflict, bool* undo_full, const itemkey_t* lookup_key, bool* needs_creator_status){
+void ComputeServer::Get_2pc_Remote_page(node_id_t node_id, table_id_t table_id, Rid rid, bool lock, char* &data , tx_id_t tx_id, const mvcc::Context* context, tx_id_t start_ts, uint64_t* holder_ts, node_id_t* txn_home_node, bool* not_found, bool* mvcc_conflict, bool* undo_full, const itemkey_t* lookup_key, bool* needs_creator_status, uint64_t hybrid_collect_epoch_id, int* observed_page){
     assert(SYSTEM_MODE == 2 || SYSTEM_MODE == 4);
     const auto cost_start = CostModelActive() ? page_cost::PageCostModel::NowNs() : 0;
     auto start_time = std::chrono::high_resolution_clock::now();
     twopc_service::GetDataItemRequest request;
     twopc_service::GetDataItemResponse response;
+    request.set_hybrid_collect_epoch_id(hybrid_collect_epoch_id);
     twopc_service::ItemID* item_id = new twopc_service::ItemID();
     item_id->set_table_id(table_id);
     if (lookup_key) {
@@ -111,6 +112,8 @@ void ComputeServer::Get_2pc_Remote_page(node_id_t node_id, table_id_t table_id, 
     brpc::Controller cntl;
     stub.GetDataItem(&cntl, &request, &response, NULL);
     CHECK(!cntl.Failed()) << "GetDataItem failed: " << cntl.ErrorText();
+    const int sampled_page = response.observed_page_id() > 0 ? response.observed_page_id() : rid.page_no_;
+    if (observed_page) *observed_page = sampled_page;
     if (lookup_key) *needs_creator_status = response.needs_creator_status();
     if (lookup_key && response.not_found() && response.data().empty()) {
         CHECK(!response.abort());
@@ -144,8 +147,8 @@ void ComputeServer::Get_2pc_Remote_page(node_id_t node_id, table_id_t table_id, 
     twopc_remote_fetch_time_ns += fetch_ns;
     benchmark_stats::remote_fetch[response.abort() ? 1 : 0].Add(fetch_ns);
     twopc_remote_fetch_count++;
-    if (rid.page_no_ != INVALID_PAGE_ID)
-        node_->page_cost_stats_.RecordRemote(table_id, rid.page_no_, lock, response.abort(), fetch_ns);
+    if (sampled_page > 0)
+        node_->page_cost_stats_.RecordRemote(table_id, sampled_page, lock, response.abort(), fetch_ns);
     if (cost_start && !response.abort()) {
         page_cost_model_.ObserveRemote(lock, (page_cost::PageCostModel::NowNs() - cost_start) / 1e6);
     }

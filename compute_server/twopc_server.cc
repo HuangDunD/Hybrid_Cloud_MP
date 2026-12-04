@@ -102,6 +102,7 @@ void TwoPCServiceImpl::GetDataItem(::google::protobuf::RpcController* controller
             page_id = rid.page_no_;
             slot_id = rid.slot_no_;
         }
+        if (request->hybrid_collect_epoch_id()) response->set_observed_page_id(page_id);
         server->HandleMvccGetDataItem(request, response, table_id, page_id, slot_id, lock);
         if (NetworkLatency != 0) usleep(NetworkLatency);
         return;

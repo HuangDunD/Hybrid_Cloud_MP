@@ -614,6 +614,8 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
     if any("stats_page_hold_completed_count" in n for n in nodes):
         if any(n.get("page_cost_scope") == "model_history_including_prewarm" for n in nodes):
             sections.append("page_hold_stats / page_cost.tsv / page_hold.tsv: model history includes prewarm; performance statistics exclude prewarm.")
+        if any(n.get("page_cost_scope") == "hybrid_collection" for n in nodes):
+            sections.append("page_hold_stats / page_hold.tsv include prewarm; page_cost.tsv covers only the Hybrid collection window; performance statistics exclude prewarm.")
         completed = total(cluster, "stats_page_hold_completed_count")
         completed_accesses = total(cluster, "stats_page_hold_completed_accesses")
         active = total(cluster, "stats_page_hold_active_count")
@@ -638,6 +640,12 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         # Holds retain model history; measured fetch counters were reset after prewarm.
         if number(page_calls):
             for f, n in zip(files, nodes):
+                if (n.get("page_cost_scope") == "hybrid_collection"
+                        and n.get("benchmark_prewarm_seconds", 0) > 0):
+                    # Collection costs no longer provide the prewarm baseline.
+                    # Whole-history holds and measurement-only calls cannot be reconciled.
+                    page_calls = None
+                    break
                 if (n.get("page_cost_scope") == "model_history_including_prewarm"
                         and n.get("benchmark_prewarm_seconds", 0) > 0):
                     baseline = f.parent / "page_cost_prewarm.tsv"

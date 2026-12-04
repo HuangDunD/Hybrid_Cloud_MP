@@ -239,6 +239,7 @@ void ManagerReaderBatch() {
 
 int main() {
     EnableFatalChecks();
+    CHECK(hybrid::Local().Start(1));
     Worker worker;
     for (int i = 0; i < 20; ++i) {
         LocalAndRemote(worker, true);
