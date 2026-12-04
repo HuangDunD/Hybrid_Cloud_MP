@@ -371,9 +371,9 @@ public:
     }
 
     // 远程通知此节点获取页面控制权成功
-    void NotifyLockPageSuccess(table_id_t table_id, page_id_t page_id, bool xlock, bool is_newest, uint64_t epoch) {
+    void NotifyLockPageSuccess(table_id_t table_id, page_id_t page_id, bool xlock, bool is_newest) {
         assert(lazy_local_page_lock_tables[table_id] != nullptr);
-        lazy_local_page_lock_tables[table_id]->GetLock(page_id)->RemoteNotifyLockSuccess(xlock, is_newest, epoch);
+        lazy_local_page_lock_tables[table_id]->GetLock(page_id)->RemoteNotifyLockSuccess(xlock, is_newest);
     }
 
 

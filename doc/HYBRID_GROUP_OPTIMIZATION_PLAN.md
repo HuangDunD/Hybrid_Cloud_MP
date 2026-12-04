@@ -1,13 +1,13 @@
 # Hybrid 页面组联合优化实施方案
 
 日期：2026-12-03；采集实现更新：2026-12-04。
-原方案核查基线：`968dd61`。目前已编写下节采集代码，待 review 和服务器验证；
-代价评估、搜索、Hybrid 规则执行和发布尚未实现。
+原方案核查基线：`968dd61`。当前已实现采集、内存索引和固定新页面的收益评估接口；
+搜索、Hybrid 规则执行和发布尚未实现。
 
 ## 0. 当前实现：meta server 控制按需采集
 
-采集周期使用 `hybrid_collect_epoch_id`，与 GPLM 页持有 epoch、未来规则版本分开。
-不暂停事务，不使用全局静默屏障，不拆分持有期，也不补报尚未释放的页面。
+采集周期使用 `hybrid_collect_epoch_id`，与未来规则版本分开。
+不暂停事务，不使用全局静默屏障；计算节点直接向 meta server 汇总事务与页面成本。
 
 ```text
 meta server：Collect(seconds)
@@ -15,14 +15,16 @@ meta server：Collect(seconds)
     → 等待指定观察时长（正常事务持续运行）
     → 向各计算节点 StopCollect(hybrid_collect_epoch_id)
     → 分批 ReadCollected，收齐本轮已接纳事务的终态
-    → 导出本轮摘要；后续再接代价评估与搜索
+    → 直接用 RPC 返回数据构建内存索引，同时导出本轮摘要
+    → 成功收齐后发布只读索引；后续再接代价评估与搜索
 ```
 
 ### 当前代码位置
 
-- `core/hybrid/collection.proto`：采集控制、事务／访问／页面持有／成本摘要协议。
+- `core/hybrid/collection.proto`：采集控制、事务／访问／成本摘要协议。
 - `core/hybrid/collection.h/.cc`：进程内收集器与 Home DTX 的观察记录，不执行 RPC 或文件输出。
 - `core/hybrid/collection_rpc.h/.cc`：计算节点采集服务与 meta server 协调服务。
+- `core/hybrid/workload_index.h/.cc`：meta server 内存事务／页面双向索引。
 - `remote_server/server.cc`：在原 `remote_node` 端口注册协调服务。
 - `compute_server/server.h`：在原计算服务端口注册节点服务。
 
@@ -32,6 +34,85 @@ Lazy 安装版本及 2PC 冻结实际变化写集时标记 changed，终态封�
 纯 2PC 的按 key 查询只在采集事务请求中附带周期 ID，回复物理页号用于观测，
 不把这个页号改回路由依据。未找到的记录保持 page=-1。
 
+### 内存索引（2026-12-04）
+
+`CollectionCoordinatorImpl` 收到每批 `ReadCollected` 后，直接将 protobuf 记录转入
+`WorkloadIndex`，不读取导出的 TSV。事务数组保留 Home、事务 ID、原始 key 访问、
+执行节点、实际写参与者和终态；数组下标作为本轮紧凑事务编号，跨轮身份由
+`hybrid_collect_epoch_id + home + transaction_id` 区分，不引用计算节点的 DTX 指针。
+
+- 正向：每笔事务的 `pages` 按 `(table_id, page_id)` 去重，累计 reads/writes/changed。
+- 反向：`Pages()[{table, page}].transactions` 保存访问此页的事务数组下标。
+  同一事务访问多个同页 key 或反复访问该页，只关联一次；原始访问次数仍保留。
+- 页面条目保留 PageCost 原始样本及 node 来源，供后续成本评估。
+  成本样本可能涉及没有事务关联的页面，例如 Undo 页。
+- 未解析 RID 的 page=-1 访问只留在事务原始记录，并累计 unresolved_accesses，
+  不合成一个虚构的公共页面。提交和回滚事务都保留，评估器后续自行选择口径。
+
+收齐且导出成功后，`Snapshot()` 返回最近成功窗口的 `shared_ptr<const WorkloadIndex>`。
+下一轮在另一份对象中构建，失败不替换旧结果；优化器可持有旧快照继续读取，
+不阻塞采集或事务。当前没有自动评估、搜索或规则发布，TSV 继续作为人工核查输出。
+内存占用随本轮样本量增长；协调器只保留最近成功窗口，读者释放旧快照后自动回收。
+
+服务器验证：构建 remote_node 通过；单点 YCSB Lazy，3 秒预热、15 秒运行、5 秒采集，
+成功收齐 15,806 笔事务、157,817 条 key 访问摘要，无 incomplete 或未解析页访问。
+临时服务器核查程序用这批真实样本验证 WorkloadIndex 的原始记录保留、正反向关联、
+同事务同页去重及读写次数，共 157,656 个事务—页面关联，全部一致。
+结果：`result/hybrid_index_smoke_20261204/`；本机未编译测试，未新增仓库测试文件。
+
+### 固定新页面的边际收益接口（2026-12-04）
+
+`core/hybrid/cost_evaluator.h/.cc` 提供纯内存评估，不执行 RPC、读文件或发布规则：
+
+```cpp
+auto window = coordinator.Snapshot();
+hybrid::CostEvaluator evaluator(*window);
+auto estimate = evaluator.EvaluateFixNewPage({table_id, page_id}, target_node,
+                                            current_rules, cost_table);
+```
+
+`current_rules` 是相对于该观察窗口已假设固定的页面到节点映射。候选页必须尚未固定，
+且具有 Fusion 基线；候选页混有远程取行样本时返回 error，避免把参与者 Fetch 与调用方
+RPC 重叠相加。当前接口用于从全 Lazy 样本逐步添加规则，不处理解除固定或重定位。
+
+计算口径（全部为本窗口累计 ns，不预测 TPS）：
+
+1. `observed_access_ns`：候选页已有 acquire_read/write/upgrade 和 local_read/write 的
+   total_ns 之和，按实际物理 Fetch 次数计费；不用逻辑访问次数乘一次获取均值。
+   acquire_ns、transfer_log_wait_ns 是其子集，不能再相加。
+2. `fixed_access_ns`：各 Home 访问此页的逻辑读写次数，乘 `FixCostTable::access_ns`
+   中 `(page, home, target, write)` 的单次访问成本。home==target 也需要本地成本。
+   该表必须与逻辑操作口径匹配；现有 remote_* 只有请求方，没有目标节点维度，
+   因此不冒充已测到任意目标的代价，也不自动拿本地 Fetch 均值当完整逻辑操作成本。
+3. 通过页面倒排索引找受影响事务。对已提交事务的 changed key，按 current_rules
+   重新计算写参与者集合，再加入候选规则重算；未固定 key 保留观察到的 executor。
+   参与者集合按节点去重。只读 key 不新增写参与者；实际写集合必须与记录的 writers 一致。
+4. `commit_added_ns`：调整后路径成本减调整前路径成本，对受影响事务累加。
+   已有目标参与者不会再收完整的分布式提交费；同页多个 key 只评估一次事务。
+   提交经验表按 `(写参与者数量, Home 是否写参与者)` 保存整条提交路径成本，
+   区分本地单写、远端单写、多写；节点数量与 Home 参与情况相同的路径暂视为等价。
+   `distributed_protocol` 标识调用方选择的协议；本轮不自动学习该表。
+5. `net_saved_ns = observed_access_ns - fixed_access_ns - commit_added_ns`。
+   只有所需成本齐全才返回净收益；缺失、负值或非有限成本列入 missing_costs，
+   对应分项使用空 optional，不能被当成零收益或零成本。
+
+假设事务结果、其他页面执行成本和争用水平不随规则变化。回滚事务保留其访问需求，
+但不计为成功提交，也不预测回滚路径的变化。页面成本与事务尾部仍是近似同窗。
+该模型目前只估算页面访问相关执行差额；其余业务、Undo 与安装工作视为不变。
+如果提交经验表包含安装工作从执行阶段移到 Prepare 的额外代价，调用方须提供
+扣除被移走工作后的净增量口径，避免把阶段移动误当成新增总开销。
+同样不能把 Prepare 写回或提交通知既计入 access_ns，又计入 commit_ns。
+
+返回值同时提供受影响／提交／回滚事务数、参与者集合变化数、新增和减少远端写参与
+事务数。新增分布式口径包括“Home 不写、唯一写者在远端”，不只检查 writers>1。
+
+服务器验证：remote_node 构建通过。临时算术核查覆盖两个页面分别净收益 -300ns、
+一起净收益 +300ns 的组合情形、参与者去重、只读不增加提交成本、缺失／非法成本，
+以及日志等待不重复相加。使用上一轮 15,806 笔真实事务、157,656 个事务—页面关联，
+逐页调用 EvaluateFixNewPage：30,965 页可计算，3 页因请求节点缺少对应 Fusion
+成本样本返回缺项。该核查使用显式的示例访问／提交成本，只验证算术与接口，
+不是校准后的固定收益结论。未重新启动整套压测，也未新增仓库测试文件。
+
 ### 采集口径
 
 1. 开始后新发起的 MVCC 事务才加入；开始前已经运行的事务不半途加入。
@@ -39,18 +120,29 @@ Lazy 安装版本及 2PC 冻结实际变化写集时标记 changed，终态封�
 2. Home 的事务访问摘要只记一次；参与者不再上报一份独立事务。一次循环中重复的 key
    合并计数，连续多轮 TxExe 持续积累。正常 Lazy／MIX／2PC 的 MVCC 路径及现有 SQL
    读写入口接入观察，旧非 MVCC 路径不纳入。
-3. LPLM 持有摘要只在采集开启时更新，并在原解锁消息内附带周期 ID。
-   不按事务分别拆分页面计数。第一段持有若早于采集开始，只记录开启后可见的部分，
-   不重建未采集历史；原地 S→X 仍不切段。未释放页面不发送持有报告。
-4. GPLM 仅接收本节点当前采集 ID 的报告，保留所有本轮收到的释放样本供汇总。
-   原 `HoldHistory` 最近 32 条仍用于诊断，新采集结果不受该 32 条上限影响。
-   各节点开始／结束时间允许有偏差，结束后到达的持有报告不补入本轮。
-5. PageCostStats 的逐页获取／远端取行成本改为按需收集，每页首次遇到新周期时清理其成本计数，
-   Stop 时导出该周期的现有数据；不去释放页面。用于普通报表的 Fetch 时间分解和持有访问
+3. PageCostStats 的逐页获取／远端取行成本按需收集，每页首次遇到新周期时清理成本计数，
+   Stop 时导出该周期的数据；不去释放页面。普通报表的 Fetch 时间分解和本地持有访问
    汇总仍独立运行，旧选择器的 acquisition/fallback 历史也保留。
-6. 事务尾部可以超出物理统计窗口，两者不声称精确同窗；不能将持有摘要的获取耗时直接
-   相加解释为窗口内全部执行时间。GPLM 的 txn_count 仍沿用已有本地 DTX 入口覆盖范围，
-   不是全局事务去重结果；完整关联以 Home 的 accesses 为准。
+4. 事务尾部可以超出物理统计窗口，两者不声称精确同窗；事务关联以 Home 的 accesses 为准。
+   GPLM 不参与优化数据收集，解锁和权限授予消息不再携带持有摘要或统计 epoch。
+
+### 移除 GPLM 汇总链路（2026-12-04）
+
+原引入提交为 `297b1ef`（Collect page hold costs and transaction counts at GPLM release），
+`3067955` 是随后合并师弟代码的提交。本次只清理这条统计链路，不回退合并中的事务功能。
+删除 PageHoldStats、统计用 hold_epoch、DTX NotePageHold/page_hold_visits_、GPLM HoldHistory，
+以及后来接入的 Collector Hold 分区／游标、WorkloadIndex holds 和 page_holds.tsv 导出。
+不再生成或收集 gplm_page_hold.tsv。删除的 protobuf 字段号保留 reserved，不复用为其他含义。
+PageCostStats 的本地持有次数、EndHold 和普通 page_hold.tsv 仍用于 page_hold_stats 报表。
+原有权限状态、等待队列、授予／回收顺序、LSN 与 WAL 等待均保持不变。
+
+清理后服务器验证：compute_server、storage_pool、remote_node 构建通过，现有
+lazy_page_queue_test 通过。单点 YCSB Lazy（3 节点、每节点 2 worker、θ=0.6、
+local_ratio=0.5、预热 3 秒、运行 15 秒），5 秒采集收齐 15,622 笔事务、
+155,932 条 key 访问摘要和 155,770 个事务—页面关联，覆盖 30,911 页。
+meta server 内存索引数量与导出记录一致，无 incomplete 或未解析页访问；
+旧 GPLM 统计文件不再生成，三个节点的 page_hold.tsv 和时间分解仍正常输出。
+结果：`result/hybrid_hold_cleanup_20261204/`。该点用于功能核查，不用于性能结论。
 
 ### 如何触发与查看
 
@@ -73,13 +165,12 @@ curl -H 'Content-Type: application/json' \
 | --- | --- |
 | `transactions.tsv` | Home、事务身份、协议、结果、完整性、阶段时间、实际写节点集合 |
 | `accesses.tsv` | 事务关联的 table/key/page、执行节点、读写次数、是否产生待提交版本 |
-| `page_holds.tsv` | manager、holder、页面 epoch、S/X、淘汰标记及释放时的持有摘要 |
 | `page_costs.tsv` | 本轮节点逐页成本；成功／冲突及本地／远端类型分开 |
 | `nodes.tsv` | 节点本地开始／结束时间、未结束样本数及读取进度 |
 | `complete` | 成功收齐并写出后才生成；失败保留部分输出和 RPC 错误 |
 
 旧节点 `page_cost.tsv` 增加周期 ID，scope 改为 hybrid_collection；没有开启采集时其成本行为空。
-`page_hold.tsv` 普通持有访问监控仍保留，不等于新 `page_holds.tsv` 释放样本。
+`page_hold.tsv` 普通本地持有访问监控仍保留；优化采集不再导出释放样本。
 采集不限制事务自身运行时间；长事务会使本轮收尾延长，可通过节点 ReadCollected 查看 pending。
 节点暂存的是全量短窗口数据，空间随事务／访问数增长，目前未实现压缩或容量限流。
 请保证计算节点进程在采集收尾期间仍存活；本轮未修改 benchmark 的退出生命周期。
@@ -219,14 +310,13 @@ MIX 的实现可提供共享执行能力，但其现有 bool 回调和固定分�
 
 | 位置 | 已有能力 | 对新优化器的用途／限制 |
 | --- | --- | --- |
-| `core/compute_node/page_cost_stats.h` | 每节点表／页数组；Lazy 读、写、升级获取成本、本地 Fetch、远程取行成功／冲突、持有访问次数；64 个分区锁 | 直接复用；是本节点观测，不是 GPLM 全局统计。累计计数包含预热，远端成本当前未按目标节点再细分 |
-| `core/LPLM/local_LR_page_lock.h` | 持有期首次获取耗时、FetchS/X 次数、按 GPLM epoch 去重的服务事务次数 | 维持现有释放上报方式，不改为逐访问 RPC |
-| `core/GPLM/global_LR_page_lock.h` | `HoldHistory` 按持有节点累计，保留每页最近 32 次释放；`SnapshotHolds()` | 发现频繁交接、低复用候选。最近 32 条不是完整窗口轨迹；累计值可做窗口差分 |
-| `core/dtx/dtx.h` | `page_hold_visits_`、读写集合、`mix_access_`、实际写节点集合 | 可补出事务与页面关联，不能把持有期事务数直接当作全局事务数 |
+| `core/compute_node/page_cost_stats.h` | 每节点表／页数组；Lazy 读、写、升级获取成本、本地 Fetch、远程取行成功／冲突、持有访问次数；64 个分区锁 | 直接复用；是本节点观测，不是 GPLM 全局统计。详细成本按采集窗口统计；本地复用历史仍包含预热，远端成本当前未按目标节点再细分 |
+| `core/LPLM/local_LR_page_lock.h` | 向本地 PageCostStats 报告持有结束 | 仅用于普通复用监控，不在释放 RPC 中上报优化统计 |
+| `core/dtx/dtx.h` | TransactionObservation、读写集合、mix_access_、实际写节点集合 | Home 汇总事务与页面关联，不进入页锁持有统计 |
 | `core/dtx/dtx_twopc_mvcc.cc` | `MixExecutor` 缓存 key 的执行节点；`Commit2PCMvcc` 根据实际变化写集选择提交路径 | 已有混合执行／提交基础；不需要重新实现一套 Hybrid 事务引擎 |
 | `core/dtx/benchmark_stats.h`、`dtx_exe.cc` | 只读、单本地、单远端、多写提交计数和阶段时间；`mvcc_changed_writers_` | 复用计时，补充实际节点集合和写量维度；不是再建一套时间分解 |
 | `compute_server/twopc_fetch_server.cc` | `Get_2pc_Remote_page` 记录 RPC 总耗时，按读写、成功／冲突进入逐页统计 | 端到端耗时已包括参与者处理。按 key 查询但调用方 RID 无效时，没有对应逐页样本 |
-| `compute_server/run.cc`、`worker/handler.cc`、`test_multi_node.py` | 导出／收集 `page_cost.tsv`、`page_cost_prewarm.tsv`、`gplm_page_hold.tsv`，已有预热屏障 | 复用结果目录和收集入口，不在仓库根目录增加分析脚本 |
+| `compute_server/run.cc`、`worker/handler.cc`、`test_multi_node.py` | 导出／收集 `page_cost.tsv`、`page_cost_prewarm.tsv`、`page_hold.tsv`，已有预热屏障 | 复用结果目录和收集入口，不在仓库根目录增加分析脚本 |
 
 已有统计的具体口径继续以 [benchmark_stats.md](benchmark_stats.md) 为准。
 `PageCostStats` 普通采集已经独立于旧 MIX 选择器；不要为了采集而打开旧决策。
@@ -245,19 +335,15 @@ MIX 的实现可提供共享执行能力，但其现有 bool 回调和固定分�
 
 ## 3. 首先补哪一层统计
 
-页面成本与持有摘要用于回答“这个页值得关注吗”；事务关联用于回答“改变它会影响谁”。
+页面成本用于回答“这个页值得关注吗”；事务关联用于回答“改变它会影响谁”。
 两者通过 `(table, page)` 关联，不把事务 ID 列表塞进 GPLM 页锁，也不在释放时等待事务提交。
 
 ### 3.1 页面窗口
 
-在选定观察窗口开始和结束时，读取现有累计统计并做差，保留 node、table、page、
-操作类型、调用次数和总耗时；EWMA 作为近期参考，不能用 EWMA 相减代替窗口平均值。
-GPLM 释放累计按同样方式做差。最近 32 条记录只辅助观察交接，不作为整个 10 秒的成本总量。
-
-长时间驻留而没有释放的页面可以不进入主动 Fixed 候选；若它与候选页属于同一事务，
-仍要保留其事务写入信息，不能因此漏掉 Home 上的写参与者。
-GPLM 释放窗口可能包含窗口开始前的获取成本，这是候选筛选近似；执行成本的窗口量以
-Fetch 统计为准，不把两种量相加。各节点单调时钟仅作本地差值，不拼成精确全局访问顺序。
+由 meta server 开启／关闭采集窗口，计算节点按周期记录 node、table、page、
+操作类型、调用次数和总耗时；EWMA 作为近期参考，不用 EWMA 相减代替窗口平均值。
+长期驻留而不发生权限申请的页面通常无需主动固定，但仍保留其逻辑访问和事务写集合，
+避免漏掉 Home 上的写参与者。各节点单调时钟仅作本地差值，不拼成精确全局访问顺序。
 
 ### 3.2 事务观察记录
 
@@ -283,7 +369,6 @@ Fetch 统计为准，不把两种量相加。各节点单调时钟仅作本地�
   异步清理不持有 DTX 的观察缓冲引用。
 - 远程调用的 Home 需求只记一次，参与者的物理取页仍进 `PageCostStats`。两者不同层次，
   不把参与者再次计成一笔独立事务。
-- `page_hold_visits_` 只表示持有期去重，不能取代逻辑访问集合。它当前也未覆盖所有远端／MIX 读入口。
 - 扫描只保留逐页摘要时，应标记没有完整 key 信息，不把它当作已支持任意 key 路由的证据。
 
 以统一观察入口接 DTX，先核对 YCSB／SmallBank，TPC-C 与 SQL 复用可用入口并明确覆盖情况；
@@ -312,7 +397,7 @@ core/hybrid/
     search.cc         相关组生成、组内枚举、束搜索
 ```
 
-现有 `PageCostStats`、GPLM 的 `HoldHistory` 和 benchmark 时间分解留在原处，不复制计时。
+现有 `PageCostStats` 和 benchmark 时间分解留在原处，不复制计时。
 新模块只消费这些统计的只读快照及 DTX 交来的事务摘要；算法不调用 Fetch、RPC、刷盘，
 不持有页锁。候选规则通过值对象输出，不在搜索途中修改全局路由。
 
@@ -373,7 +458,7 @@ Home 的最后一个写 key 被移走时，Home 也可能从写集合移除。
 
 ### 6.1 生成候选小组
 
-1. GPLM 和页面成本先挑迁移频繁、累计代价高的页面作为种子，低收益候选先不搜索。
+1. 根据页面权限获取次数和累计成本，挑选迁移频繁、代价高的页面作为种子，低收益候选先不搜索。
 2. 用事务访问集合建立 `page → 相关事务` 倒排索引，从种子扩展经常共同访问／写入的页面。
    事务集合保留为超边即可，不必先构造完整两两矩阵。
 3. 保留有限大小、允许重叠的小组。读页可参与执行优化；写页共同访问关系尤其用于识别

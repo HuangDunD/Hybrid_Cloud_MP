@@ -67,7 +67,8 @@ add_library(core STATIC
         ${GPLM_SRC}
 )
 
-add_library(hybrid_collection STATIC hybrid/collection.pb.cc hybrid/collection.cc hybrid/collection_rpc.cc)
+add_library(hybrid_collection STATIC hybrid/collection.pb.cc hybrid/collection.cc hybrid/collection_rpc.cc
+        hybrid/workload_index.cc hybrid/cost_evaluator.cc)
 target_link_libraries(hybrid_collection PUBLIC ${PROTOBUF_LIBRARIES} ${BRPC_LIB})
 target_link_libraries(core hybrid_collection)
 

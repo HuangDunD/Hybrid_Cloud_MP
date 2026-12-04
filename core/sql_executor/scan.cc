@@ -12,7 +12,6 @@ Scan::Scan(DTX* dtx, table_id_t table, std::optional<itemkey_t> point)
     m_rid = dtx->compute_server->get_rid_from_blink(table, m_key);
     if (m_rid.page_no_ == INVALID_PAGE_ID) return;
     auto* data = dtx->compute_server->FetchSPage(table, m_rid.page_no_);
-    dtx->NotePageHold(table, m_rid.page_no_);
     auto row = mvcc::CopyRow(data, *m_fileHdr,
         {uint32_t(table), uint32_t(m_rid.page_no_), uint32_t(m_rid.slot_no_), m_key});
     dtx->compute_server->ReleaseSPage(table, m_rid.page_no_);
@@ -24,7 +23,6 @@ void Scan::next() {
     if (point_lookup) return;
     while (m_rid.page_no_ < m_fileHdr->num_pages_) {
         auto* data = m_dtx->compute_server->FetchSPage(m_tableID, m_rid.page_no_);
-        m_dtx->NotePageHold(m_tableID, m_rid.page_no_);
         auto* bitmap = data + sizeof(RmPageHdr);
         m_rid.slot_no_ = Bitmap::next_bit(true, bitmap, m_fileHdr->num_records_per_page_, m_rid.slot_no_);
         if (m_rid.slot_no_ == m_fileHdr->num_records_per_page_) {

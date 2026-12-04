@@ -26,19 +26,6 @@ message Transaction {
     uint64 total_ns = 12;
     bool complete = 13;
 }
-message Hold {
-    uint64 hybrid_collect_epoch_id = 1;
-    int32 table_id = 2;
-    int32 page_id = 3;
-    int32 holder = 4;
-    uint64 page_epoch = 5;
-    bool exclusive = 6;
-    bool evicted = 7;
-    uint64 acquire_ns = 8;
-    uint64 reads = 9;
-    uint64 writes = 10;
-    uint64 transactions = 11;
-}
 message PageCost {
     int32 table_id = 1;
     int32 page_id = 2;
@@ -52,7 +39,7 @@ message Ack { bool ok = 1; string error = 2; }
 message ReadRequest {
     uint64 hybrid_collect_epoch_id = 1;
     uint64 transaction_cursor = 2;
-    uint64 hold_cursor = 3;
+    reserved 3; // Removed hold cursor.
     uint64 cost_cursor = 4;
 }
 message ReadReply {
@@ -63,10 +50,9 @@ message ReadReply {
     uint64 start_ns = 5; // Node-local monotonic clock only.
     uint64 stop_ns = 6;
     repeated Transaction transactions = 7;
-    repeated Hold holds = 8;
+    reserved 8, 11; // Removed holds and hold cursor.
     repeated PageCost costs = 9;
     uint64 transaction_cursor = 10;
-    uint64 hold_cursor = 11;
     uint64 cost_cursor = 12;
     bool done = 13;
 }

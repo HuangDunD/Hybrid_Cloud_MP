@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -16,14 +15,11 @@ inline uint64_t NowNs() {
 
 // One collector per compute process. No page locks, RPC or file I/O here.
 class Collector {
-    struct Holds { std::mutex mutex; std::vector<Hold> rows; };
-    std::array<Holds, 64> holds_;
     std::mutex mutex_;
     std::atomic<uint64_t> active_{0};
     uint64_t id_ = 0, pending_ = 0, start_ns_ = 0, stop_ns_ = 0;
     bool stopped_ = false;
     std::vector<Transaction> transactions_;
-    std::vector<Hold> finished_holds_;
     std::vector<PageCost> costs_;
 public:
     uint64_t Active() const { return active_.load(std::memory_order_relaxed); }
@@ -33,7 +29,6 @@ public:
     bool Close(uint64_t id);
     uint64_t Begin();
     void Finish(Transaction transaction);
-    void RecordHold(Hold row);
     void Read(const ReadRequest&, ReadReply&);
 };
 Collector& Local();

@@ -10,11 +10,7 @@ bool Collector::Start(uint64_t id) {
     if (!id) return false;
     if (id == id_) return Active() == id;
     if (Active() || pending_ || (id_ && !stopped_)) return false;
-    transactions_.clear(); finished_holds_.clear(); costs_.clear();
-    for (auto& part : holds_) {
-        std::lock_guard<std::mutex> guard(part.mutex);
-        part.rows.clear();
-    }
+    transactions_.clear(); costs_.clear();
     id_ = id; start_ns_ = NowNs(); stop_ns_ = 0; stopped_ = false;
     active_.store(id, std::memory_order_relaxed);
     return true;
@@ -33,11 +29,6 @@ bool Collector::Stop(uint64_t id, std::vector<PageCost> costs) {
     active_.store(0, std::memory_order_relaxed);
     if (!stop_ns_) stop_ns_ = NowNs();
     costs_ = std::move(costs);
-    for (auto& part : holds_) {
-        std::lock_guard<std::mutex> guard(part.mutex);
-        for (auto& row : part.rows) finished_holds_.push_back(std::move(row));
-        part.rows.clear();
-    }
     stopped_ = true;
     return true;
 }
@@ -54,13 +45,6 @@ void Collector::Finish(Transaction row) {
     transactions_.push_back(std::move(row));
     --pending_;
 }
-void Collector::RecordHold(Hold row) {
-    const auto id = row.hybrid_collect_epoch_id();
-    if (!id || id != Active()) return;
-    auto& part = holds_[(uint64_t(uint32_t(row.table_id())) * 131 + row.page_id()) % holds_.size()];
-    std::lock_guard<std::mutex> lock(part.mutex);
-    if (Active() == id) part.rows.push_back(std::move(row));
-}
 void Collector::Read(const ReadRequest& request, ReadReply& reply) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!request.hybrid_collect_epoch_id() || request.hybrid_collect_epoch_id() != id_) {
@@ -76,10 +60,9 @@ void Collector::Read(const ReadRequest& request, ReadReply& reply) {
         return end;
     };
     reply.set_transaction_cursor(append(transactions_, request.transaction_cursor(), reply.mutable_transactions()));
-    reply.set_hold_cursor(append(finished_holds_, request.hold_cursor(), reply.mutable_holds()));
     reply.set_cost_cursor(append(costs_, request.cost_cursor(), reply.mutable_costs()));
     reply.set_done(stopped_ && !pending_ && reply.transaction_cursor() == transactions_.size() &&
-                   reply.hold_cursor() == finished_holds_.size() && reply.cost_cursor() == costs_.size());
+                   reply.cost_cursor() == costs_.size());
 }
 
 void TransactionObservation::Begin(int home, uint64_t txn, int mode, const std::string& protocol) {

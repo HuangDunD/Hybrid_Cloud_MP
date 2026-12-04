@@ -4,8 +4,6 @@
 #include "compute_node/compute_node.pb.h"
 #include "GPLM/global_valid_table.h"
 #include "GPLM/compute_server_interface.h"
-#include "remote_page_table/remote_page_table.pb.h"
-#include "hybrid/collection.h"
 
 #include <iostream>
 #include <list>
@@ -19,7 +17,6 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
-#include <deque>
 #include <memory>
 #include <vector>
 
@@ -34,21 +31,6 @@ struct LRRequest{
 };
 
 class LR_GlobalPageLock{
-public:
-    struct HoldRecord {
-        uint64_t epoch, released_ns;
-        node_id_t node;
-        bool xlock; // Permission at unlock, read directly from GPLM state.
-        bool evicted;
-        page_table_service::PageHoldStats stats;
-    };
-    struct NodeHoldStats {
-        uint64_t holds = 0, acquire_ns = 0, reads = 0, writes = 0, txns = 0;
-    };
-    struct HoldHistory {
-        std::vector<NodeHoldStats> nodes;
-        std::deque<HoldRecord> recent; // Last 32 releases; totals above cover all releases.
-    };
 private:
     page_id_t page_id;                      // 数据页id
     lock_t lock;                            // 读写锁, 记录当前数据页的ref
@@ -57,38 +39,6 @@ private:
     bool is_pending = false;                // 是否正在pending
     int src_node_id;    // 在 SetComputeNodePending 阶段推送数据的节点 ID
     LLSN lsn_id = 0;
-    uint64_t hold_epoch_ = 0;
-    std::unique_ptr<HoldHistory> hold_history_; // Allocate only when a data-page hold is reported.
-
-    void RecordHoldNoLock(node_id_t node, const page_table_service::PageHoldStats* sample,
-                          bool evicted = false) {
-        if (!sample || !sample->hybrid_collect_epoch_id() ||
-            sample->hybrid_collect_epoch_id() != hybrid::Local().Active()) return;
-        hybrid::Hold report;
-        report.set_hybrid_collect_epoch_id(sample->hybrid_collect_epoch_id());
-        report.set_table_id(sample->table_id()); report.set_page_id(page_id);
-        report.set_holder(node); report.set_page_epoch(hold_epoch_);
-        report.set_exclusive(lock == EXCLUSIVE_LOCKED); report.set_evicted(evicted);
-        report.set_acquire_ns(sample->acquire_ns()); report.set_reads(sample->read_count());
-        report.set_writes(sample->write_count()); report.set_transactions(sample->txn_count());
-        hybrid::Local().RecordHold(std::move(report));
-        if (!hold_history_) {
-            hold_history_ = std::make_unique<HoldHistory>();
-            hold_history_->nodes.resize(ComputeNodeCount);
-        }
-        auto& totals = hold_history_->nodes[node];
-        ++totals.holds;
-        totals.acquire_ns += sample->acquire_ns();
-        totals.reads += sample->read_count();
-        totals.writes += sample->write_count();
-        totals.txns += sample->txn_count();
-        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        auto& recent = hold_history_->recent;
-        if (recent.size() == 32) recent.pop_front();
-        recent.push_back({hold_epoch_, uint64_t(now), node, lock == EXCLUSIVE_LOCKED, evicted, *sample});
-    }
-
     std::atomic<int> remote_push_tar_cnt{0};   // 表示推送页面的目标节点数量
 
 private:
@@ -102,24 +52,6 @@ private:
     static ComputeServerInterface* compute_server_instance;
 
 public:
-    uint64_t HoldEpochNoLock() const { return hold_epoch_; }
-
-    HoldHistory SnapshotHolds() {
-        std::lock_guard<bthread::Mutex> guard(mutex);
-        return hold_history_ ? *hold_history_ : HoldHistory{};
-    }
-
-    void DumpHolds(std::ostream& out, table_id_t table) {
-        const auto snapshot = SnapshotHolds(); // Never write files while holding the GPLM mutex.
-        for (const auto& r : snapshot.recent) {
-            out << table << '\t' << page_id << '\t' << r.epoch << '\t' << r.node << '\t'
-                << (r.xlock ? 'X' : 'S') << '\t'
-                << r.stats.acquire_ns() << '\t' << r.stats.read_count() << '\t'
-                << r.stats.write_count() << '\t' << r.stats.txn_count() << '\t'
-                << r.evicted << '\t' << r.released_ns << '\n';
-        }
-    }
-
     static void SetComputeServer(ComputeServerInterface* server) {
         compute_server_instance = server;
     }
@@ -154,8 +86,6 @@ public:
         hold_lock_nodes.clear();
         is_pending = false;
         src_node_id = INVALID_NODE_ID;
-        hold_epoch_ = 0;
-        hold_history_.reset();
     }
 
     std::list<node_id_t> get_hold_lock_nodes() {
@@ -170,9 +100,6 @@ public:
         // 如果hold_lock_nodes中已经有了这个node_id, 则不再添加, 否则添加
         // 无需加锁, 因为这个函数只会在持有mutex的函数调用
         assert(std::find(hold_lock_nodes.begin(), hold_lock_nodes.end(), node_id) == hold_lock_nodes.end());
-        // More S holders join the same epoch. An upgrade retaining its holder
-        // does not call this method and deliberately keeps the existing epoch.
-        if (hold_lock_nodes.empty()) ++hold_epoch_;
         hold_lock_nodes.push_back(node_id);
     }
 
@@ -477,7 +404,6 @@ public:
             page_id_pb->set_table_id(table_id);
             request.set_allocated_page_id(page_id_pb);
             request.set_xlock_succeess(xlock); 
-            request.set_hold_epoch(hold_epoch_);
             
             if (node_id == src_node_id){
                 for (auto node_id_ : hold_lock_nodes){
@@ -648,11 +574,8 @@ public:
         return std::find(hold_lock_nodes.begin(), hold_lock_nodes.end(), node_id) != hold_lock_nodes.end();
     }
 
-    bool UnlockAnyNoBlock(node_id_t node_id,
-                          const page_table_service::PageHoldStats* sample = nullptr,
-                          bool evicted = false){
-        RecordHoldNoLock(node_id, sample, evicted);
-                bool need_validate = false;
+    bool UnlockAnyNoBlock(node_id_t node_id){
+        bool need_validate = false;
         if(lock == EXCLUSIVE_LOCKED){
             assert(hold_lock_nodes.size() == 1);
             assert(hold_lock_nodes.front() == node_id);
@@ -675,9 +598,8 @@ public:
     }
 
     // 节点n前来解锁
-    bool UnlockAny(node_id_t node_id, const page_table_service::PageHoldStats* sample = nullptr){
+    bool UnlockAny(node_id_t node_id){
         mutex.lock();
-        RecordHoldNoLock(node_id, sample);
         bool need_validate = false;
         if(lock == EXCLUSIVE_LOCKED){
             assert(hold_lock_nodes.size() == 1);

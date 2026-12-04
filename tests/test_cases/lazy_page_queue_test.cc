@@ -115,17 +115,10 @@ void SharedPrefixAndUpgrade(Worker& worker) {
 void AsyncGrant(Worker& worker, bool push_first) {
     LRLocalPageLock page(0);
     CHECK(page.LockShared());
-    uint64_t last_epoch = 0;
-    page.LockRemoteOK(0, 11);
-    page.RecordHoldAccess(false, 90, true);
-    page.RecordHoldTransaction(last_epoch);
-    CHECK_EQ(last_epoch, 11u);
+    page.LockRemoteOK(0);
     CHECK(!Release(page, false));
     CHECK(page.LockExclusive());
     CHECK_EQ(page.Pending(0, false), 1); // Old S while upgrading.
-    const auto old_hold = page.HoldStatsNoLock();
-    CHECK_EQ(old_hold.read_count(), 1u);
-    CHECK_EQ(old_hold.txn_count(), 1u);
     page.BeginHandoff();
     page.FinishHandoff();
     CHECK_EQ(page.Pending(0, true), 0);  // Recall of the future X before LockSuccess.
@@ -135,16 +128,13 @@ void AsyncGrant(Worker& worker, bool push_first) {
         LRLocalPageLock::PushStats stats;
         CHECK(page.TryRemoteLockSuccess(0, nullptr, &stats));
         CHECK_EQ(stats.source_node, 1);
-        page.LockRemoteOK(0); // A queued grant gets its epoch via LockSuccess.
-        page.RecordHoldAccess(true, 70, true);
-        page.RecordHoldTransaction(last_epoch);
-        CHECK_EQ(last_epoch, 12u);
+        page.LockRemoteOK(0);
         CHECK(Release(page, true));
         done = true;
     });
     worker.Barrier();
     if (push_first) page.RemotePushPageSuccess(1, 0);
-    page.RemoteNotifyLockSuccess(true, false, 12);
+    page.RemoteNotifyLockSuccess(true, false);
     page.UnlockMtx();
     if (!push_first) {
         worker.Barrier();

@@ -108,17 +108,6 @@ public:
     // 预分配数组的容量；LR_GetLock 允许访问此范围以外的页号。
     size_t capacity() const { return capacity_; }
 
-    void DumpHolds(std::ostream& out, table_id_t table) {
-        for (size_t page = 1; page < capacity_; ++page)
-            lr_page_table[page]->DumpHolds(out, table);
-        std::vector<LR_GlobalPageLock*> extra;
-        {
-            std::lock_guard<std::mutex> guard(entries_mutex_);
-            for (const auto& entry : entries_) extra.push_back(entry.second.get());
-        }
-        for (auto* page : extra) page->DumpHolds(out, table);
-    }
-
 private:
     size_t capacity_ = 0;
     std::mutex entries_mutex_;

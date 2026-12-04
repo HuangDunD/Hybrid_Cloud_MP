@@ -148,7 +148,7 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
             // update_m.unlock();
         }
         //! lock remote ok and unlatch local
-        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockRemoteOK(node_->node_id, response->hold_epoch());
+        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockRemoteOK(node_->node_id);
         delete response;
         if (need_to_record){
             auto end_time = std::chrono::high_resolution_clock::now();
@@ -169,9 +169,6 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
         const auto elapsed = benchmark_stats::NowNs() - access_start;
         benchmark_stats::page_access[phase][access_path].Add(
             elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
-        if (page_id > 0)
-            node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->RecordHoldAccess(
-                false, lock_remote ? elapsed : 0, phase != benchmark_stats::Commit);
         if (phase != benchmark_stats::Commit)
             node_->page_cost_stats_.RecordLazy(table_id, page_id, page_cost::Kind::Read, lock_remote,
                 elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
@@ -345,7 +342,7 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
             // tx_update_time += wait_push_time;
             // update_m.unlock();
         }
-        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockRemoteOK(node_->node_id, response->hold_epoch());
+        node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockRemoteOK(node_->node_id);
         if (need_to_record){
             auto end_time = std::chrono::high_resolution_clock::now();
             auto duration_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count();
@@ -366,9 +363,6 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
         const auto elapsed = benchmark_stats::NowNs() - access_start;
         benchmark_stats::page_access[phase][access_path].Add(
             elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
-        if (page_id > 0)
-            node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->RecordHoldAccess(
-                true, lock_remote ? elapsed : 0, phase != benchmark_stats::Commit);
         if (phase != benchmark_stats::Commit)
             node_->page_cost_stats_.RecordLazy(table_id, page_id, cost_state.upgrade ? page_cost::Kind::Upgrade : page_cost::Kind::Write, lock_remote,
                 elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
@@ -384,12 +378,6 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
 void ComputeServer::CompleteLazyRecall(table_id_t table, page_id_t page,
                                        LRLocalPageLock* local, bool use_push_scheduler) {
     page_table_service::PAnyUnLockRequest request;
-    // BeginHandoff releases the mutex. A new grant may start another hold before this RPC returns.
-    const auto collect_epoch = hybrid::Local().Active();
-    if (table < 10000 && page > 0 && collect_epoch) {
-        const auto& sample = local->HoldStatsNoLock();
-        if (sample.hybrid_collect_epoch_id() == collect_epoch) *request.mutable_hold_stats() = sample;
-    }
     const auto dest = local->BeginHandoff();
     if (dest != INVALID_NODE_ID) {
         PushPageToOther(table, page, dest, true, false, use_push_scheduler);

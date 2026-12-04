@@ -41,6 +41,11 @@ CollectionCoordinatorImpl::CollectionCoordinatorImpl(const std::vector<std::stri
     }
 }
 
+std::shared_ptr<const WorkloadIndex> CollectionCoordinatorImpl::Snapshot() const {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    return snapshot_;
+}
+
 void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* controller,
         const CollectRequest* request, CollectReply* reply, google::protobuf::Closure* done) {
     brpc::ClosureGuard guard(done);
@@ -51,6 +56,7 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
     }
     const auto id = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
+    auto index = std::make_shared<WorkloadIndex>(id);
     reply->set_hybrid_collect_epoch_id(id);
     Window window; window.set_hybrid_collect_epoch_id(id);
     const std::string directory = "hybrid_collection_" + std::to_string(id);
@@ -59,12 +65,11 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
     if (error) { reply->set_error(error.message()); return; }
     reply->set_directory(std::filesystem::absolute(directory).string());
     std::ofstream tx(directory + "/transactions.tsv"), access(directory + "/accesses.tsv"),
-        holds(directory + "/page_holds.tsv"), costs(directory + "/page_costs.tsv"),
+        costs(directory + "/page_costs.tsv"),
         status(directory + "/nodes.tsv");
-    if (!tx || !access || !holds || !costs || !status) { reply->set_error("cannot create collection files"); return; }
+    if (!tx || !access || !costs || !status) { reply->set_error("cannot create collection files"); return; }
     tx << "hybrid_collect_epoch_id\thome\ttxn\tmode\tprotocol\tcommitted\tcomplete\texecute_ns\tcommit_ns\tabort_ns\ttotal_ns\twriters\n";
     access << "hybrid_collect_epoch_id\thome\ttxn\ttable\tkey\tpage\texecutor\treads\twrites\tchanged\n";
-    holds << "hybrid_collect_epoch_id\tmanager\ttable\tpage\tholder\tpage_epoch\tmode\tevicted\tacquire_ns\treads\twrites\ttxns\n";
     costs << "hybrid_collect_epoch_id\tnode\ttable\tpage\toperation\tcount\ttotal_ns\tlog_wait_ns\n";
     status << "hybrid_collect_epoch_id\tnode\tstart_ns\tstop_ns\tpending\tdone\n";
     auto command = [&](size_t node, bool start) {
@@ -122,15 +127,12 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
                     << '\t' << a.table_id() << '\t' << a.key() << '\t' << a.page_id() << '\t' << a.executor()
                     << '\t' << a.reads() << '\t' << a.writes() << '\t' << a.changed() << '\n';
             }
-            for (const auto& h : rows.holds()) holds << id << '\t' << n << '\t' << h.table_id() << '\t' << h.page_id()
-                << '\t' << h.holder() << '\t' << h.page_epoch() << '\t' << (h.exclusive() ? 'X' : 'S')
-                << '\t' << h.evicted() << '\t' << h.acquire_ns() << '\t' << h.reads() << '\t' << h.writes()
-                << '\t' << h.transactions() << '\n';
             for (const auto& c : rows.costs()) costs << id << '\t' << n << '\t' << c.table_id() << '\t' << c.page_id()
                 << '\t' << c.operation() << '\t' << c.count() << '\t' << c.total_ns() << '\t' << c.log_wait_ns() << '\n';
-            progress |= rows.transactions_size() || rows.holds_size() || rows.costs_size();
+            index->Append(n, rows);
+            progress |= rows.transactions_size() || rows.costs_size();
             cursors[n].set_transaction_cursor(rows.transaction_cursor());
-            cursors[n].set_hold_cursor(rows.hold_cursor()); cursors[n].set_cost_cursor(rows.cost_cursor());
+            cursors[n].set_cost_cursor(rows.cost_cursor());
             status << id << '\t' << n << '\t' << rows.start_ns() << '\t' << rows.stop_ns()
                    << '\t' << rows.pending_transactions() << '\t' << rows.done() << '\n';
             if (rows.done()) { finished[n] = true; --remaining; }
@@ -138,11 +140,22 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
         if (controller->IsCanceled()) { reply->set_error("collection read canceled; partial output retained"); return; }
         if (!progress && remaining) bthread_usleep(200000);
     }
-    tx.flush(); access.flush(); holds.flush(); costs.flush(); status.flush();
-    if (!tx || !access || !holds || !costs || !status) { reply->set_error("collection output write failed"); return; }
+    tx.flush(); access.flush(); costs.flush(); status.flush();
+    if (!tx || !access || !costs || !status) { reply->set_error("collection output write failed"); return; }
     if (incomplete_transaction) { reply->set_error("an observed transaction was discarded without a terminal result"); return; }
     std::ofstream manifest(directory + "/complete");
     manifest << id << '\n'; manifest.close();
     reply->set_complete(bool(manifest));
+    if (reply->complete()) {
+        {
+            std::lock_guard<std::mutex> lock(snapshot_mutex_);
+            snapshot_ = index;
+        }
+        LOG(INFO) << "Hybrid workload index: epoch=" << id
+                  << " transactions=" << index->Transactions().size()
+                  << " pages=" << index->Pages().size()
+                  << " transaction_pages=" << index->TransactionPageCount()
+                  << " unresolved_accesses=" << index->UnresolvedAccessCount();
+    }
 }
 } // namespace hybrid

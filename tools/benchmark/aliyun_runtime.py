@@ -145,7 +145,7 @@ def check_wal_writer(storage):
 
 def compress_page_details(report):
     for node in report.glob('node[0-9]*'):
-        for name in ('page_cost.tsv', 'page_cost_prewarm.tsv', 'page_hold.tsv', 'gplm_page_hold.tsv'):
+        for name in ('page_cost.tsv', 'page_cost_prewarm.tsv', 'page_hold.tsv'):
             source = node / name
             if not source.is_file():
                 continue

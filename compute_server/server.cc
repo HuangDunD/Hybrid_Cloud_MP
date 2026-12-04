@@ -605,7 +605,7 @@ void ComputeServer::NotifyLockSuccess(const compute_node_service::LockSuccessReq
     const auto table_id = request.page_id().table_id();
     const auto page_id = request.page_id().page_no();
     // NotifyLockPageSuccess keeps the local mutex held until the push list is ready.
-    node_->NotifyLockPageSuccess(table_id, page_id, request.xlock_succeess(), request.is_newest(), request.hold_epoch());
+    node_->NotifyLockPageSuccess(table_id, page_id, request.xlock_succeess(), request.is_newest());
     auto* local_lock = node_->getLazyPageLockTable(table_id)->GetLock(page_id);
     for (auto dest_node : request.dest_node_ids()) {
         assert(dest_node != node_->getNodeID());

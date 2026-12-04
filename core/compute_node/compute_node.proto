@@ -45,7 +45,7 @@ message LockSuccessRequest{
     bool xlock_succeess = 2; // 1为排他锁加锁成功, 2为共享锁加锁成功
     bool is_newest = 3;             // 节点是否已持有最新数据，如果是，那么就不需要推送页面
     repeated sint32 dest_node_ids = 4; // 通知锁成功的时候，同时需要通知某个节点向别人推送数据页
-    uint64 hold_epoch = 5; // GPLM permission period for this queued grant.
+    reserved 5; // Removed statistics-only hold epoch.
 }
 
 message LockSuccessResponse{}

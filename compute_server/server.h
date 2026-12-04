@@ -1291,15 +1291,6 @@ public:
         }
     }
 
-    void DumpGlobalPageHolds(std::ostream& out) {
-        out << "table_id\tpage_id\tepoch\tholder_node\tmode"
-               "\tacquire_ns\tread_count\twrite_count\ttxn_count\tevicted\treleased_ns\n";
-        for (size_t table = 0; table < 10000; ++table) {
-            auto* locks = global_page_lock_table_list_->at(table);
-            if (locks) locks->DumpHolds(out, table);
-        }
-    }
-
     // TryBeginEvict has reserved the local permission. The existing GPLM
     // eviction handshake decides whether the frame may actually be discarded.
     bool ReleaseLazyPageForEviction(table_id_t table_id, page_id_t page_id) {
@@ -1324,11 +1315,6 @@ public:
         request.mutable_page_id()->set_page_no(page_id);
         request.set_node_id(node_->node_id);
         request.set_lsn(PageUsesWal(table_id) ? PageLsn(page) : 0);
-        const auto collect_epoch = hybrid::Local().Active();
-        if (table_id < 10000 && page_id > 0 && collect_epoch) {
-            const auto& sample = local->HoldStatsNoLock();
-            if (sample.hybrid_collect_epoch_id() == collect_epoch) *request.mutable_hold_stats() = sample;
-        }
         local->UnlockMtx();
 
         page_table_service::BufferReleaseUnlockResponse response;

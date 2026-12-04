@@ -140,14 +140,6 @@ class DTX {
     hybrid_observation_.Finish(committed, stats_attempt.stage_ns[benchmark_stats::Execute],
         stats_attempt.stage_ns[benchmark_stats::Commit], stats_attempt.stage_ns[benchmark_stats::Abort], complete);
   }
-  // Last GPLM epoch seen for each page in this transaction attempt.
-  std::map<std::pair<table_id_t, page_id_t>, uint64_t> page_hold_visits_;
-  void NotePageHold(table_id_t table, page_id_t page) {
-    if (!hybrid::Local().Active()) return;
-    if ((SYSTEM_MODE != 1 && SYSTEM_MODE != 4) || table >= 10000 || page <= 0) return;
-    compute_server->get_node()->getLazyPageLockTable(table)->GetLock(page)
-        ->RecordHoldTransaction(page_hold_visits_[{table, page}]);
-  }
   int single_txn=0;
   int distribute_txn=0;
   // SYSTEM_MODE == 4 混合提交模式下，分别记录走 2PC / Lazy 提交的事务个数（用于调试）
@@ -596,7 +588,6 @@ void DTX::Clean() {
   mvcc_undo_requested_ = false;
   mvcc_writes_=0;mvcc_tail_={};mvcc_write_conflict=false;mvcc_undo_full=false;mvcc_commit_started_=false;
   mvcc_changed_writers_.clear();
-  page_hold_visits_.clear();
   mix_access_.clear();
   mix_fetch_policy_ = {};
   read_only_set.clear();

@@ -7,6 +7,7 @@
 #include <brpc/channel.h>
 #include <bthread/mutex.h>
 #include "hybrid/collection.h"
+#include "hybrid/workload_index.h"
 
 namespace hybrid {
 class CollectionNodeImpl : public CollectionNode {
@@ -24,8 +25,12 @@ public:
 class CollectionCoordinatorImpl : public CollectionCoordinator {
     bthread::Mutex control_;
     std::vector<std::unique_ptr<brpc::Channel>> nodes_;
+    mutable std::mutex snapshot_mutex_;
+    std::shared_ptr<const WorkloadIndex> snapshot_;
 public:
     CollectionCoordinatorImpl(const std::vector<std::string>& hosts, const std::vector<int>& ports);
+    // Latest successful window; readers can retain it while the next is collected.
+    std::shared_ptr<const WorkloadIndex> Snapshot() const;
     void Collect(google::protobuf::RpcController*, const CollectRequest*, CollectReply*, google::protobuf::Closure*) override;
 };
 } // namespace hybrid
