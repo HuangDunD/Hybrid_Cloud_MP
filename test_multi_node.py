@@ -82,15 +82,13 @@ remote_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build'
 result_root_name = os.environ.get('RESULT_ROOT', 'result_1124')
 
 compute_server_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build/compute_server'
-site_ssh_path = Path.home() / '.config/hybrid-cloud-mp/aliyun-ssh.json'
-site_ssh = json.loads(site_ssh_path.read_text()) if site_ssh_path.is_file() else {}
 compute_default_ssh_port = int(os.environ.get('COMPUTE_SSH_PORT', 22))
 compute_default_ssh_user = os.environ.get('COMPUTE_SSH_USER', 'root')
-compute_default_ssh_passwd = os.environ.get('COMPUTE_SSH_PASS', site_ssh.get('COMPUTE_SSH_PASS'))
+compute_default_ssh_passwd = os.environ.get('COMPUTE_SSH_PASS', '123456')
 
 remote_server_port = int(os.environ.get('REMOTE_PORT', 22))
 remote_server_user = os.environ.get('REMOTE_USER', 'root')
-remote_server_passwd = os.environ.get('REMOTE_PASS', site_ssh.get('REMOTE_PASS'))
+remote_server_passwd = os.environ.get('REMOTE_PASS', '123456')
 remote_key_path = os.environ.get('REMOTE_KEY', None)
 
 # ==================== 以下为实现代码，无需修改 ====================
