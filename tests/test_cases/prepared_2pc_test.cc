@@ -162,6 +162,22 @@ static void CheckFormatAndContext(uint32_t version) {
     mvcc_request.mutable_mvcc()->set_snapshot_ts(3);
     mvcc_request.clear_commit_ts(); // The final timestamp follows durable row installation.
     CHECK(prepared_2pc::ValidRequest(mvcc_request));
+    // Old stamped WAL may contain full after-images. New votes omit them.
+    auto stamped = mvcc_request;
+    stamped.set_protocol_version(prepared_2pc::kStampedReplyVersion);
+    stamped.set_decision_rule(twopc_service::PrepareRequest::ALL_YES);
+    stamped.set_commit_ts(7);
+    for (const auto& value : {std::string(1000, 'x'), std::string{}}) {
+        stamped.mutable_writes(0)->set_value(value);
+        const auto bytes = Encode(PreparedLogRecord(stamped));
+        twopc_service::PrepareRequest parsed;
+        CHECK(decoded.Decode(bytes.data(), bytes.size(), &parsed));
+        CHECK(parsed.SerializeAsString() == stamped.SerializeAsString());
+    }
+    stamped.mutable_writes(0)->set_value(std::string(LOG_REPLAY_BUFFER_SIZE, 'x'));
+    CHECK(!PreparedLogRecord::Fits(stamped) && PreparedLogRecord::FitsAfterInstall(stamped));
+    stamped.mutable_writes(0)->set_table_name(std::string(LOG_REPLAY_BUFFER_SIZE, 't'));
+    CHECK(!PreparedLogRecord::FitsAfterInstall(stamped));
     // Keep retry identity logical even after the participant fills in physical WAL fields.
     auto keyed = mvcc_request;
     keyed.set_keys_only(true);
@@ -444,6 +460,38 @@ static void CheckMultiStreamReplay() {
         memcpy(&v, bytes.data() + tuple + sizeof(key) + sizeof(item), sizeof(v));
         assert(actual.LLSN_ == lsn && v == value);
     };
+    // A shorter second run leaves a valid, aligned old frame on disk.
+    // Only the freshly published prefix may reach the online replayer.
+    std::filesystem::create_directory("pool");
+    uint64_t old_end;
+    {
+        LogReplay replay(&disk, nullptr, "ycsb");
+        LogManager logs(&disk, &replay, "pool/BENCH");
+        logs.InitializeStreams(1);
+        CHECK(logs.initialized_segments() == 2);
+        logs.write_batch_log_to_disk(update(0, 0, 10, 0, 111));
+        logs.write_batch_log_to_disk(update(0, 0, 20, 10, 222));
+        CHECK(replay.WaitUntilReplayed(std::chrono::seconds(5)));
+        old_end = replay.StreamTail(0).offset;
+        check(0, 20, 222);
+    }
+    disk.write_page(fds[0], 1, initial.data(), PAGE_SIZE);
+    {
+        LogReplay replay(&disk, nullptr, "ycsb");
+        LogManager logs(&disk, &replay, "pool/BENCH", 3 * wal::kSegmentSize);
+        logs.InitializeStreams(1);
+        CHECK(logs.initialized_segments() == 1);  // Only the additional segment.
+        CHECK(replay.DurableOffsets().empty());
+        logs.write_batch_log_to_disk(update(0, 0, 10, 0, 333));
+        CHECK(replay.WaitUntilReplayed(std::chrono::seconds(5)));
+        check(0, 10, 333);
+        wal::Reader reader("pool/BENCH_0");
+        std::vector<char> payload;
+        uint64_t pos = replay.StreamTail(0).offset;
+        CHECK(!reader.ReadBatch(pos, pos, payload));
+        CHECK(reader.ReadBatch(pos, old_end, payload) && pos == old_end);
+    }
+    disk.write_page(fds[0], 1, initial.data(), PAGE_SIZE);
     std::string final_pages[2];
     {
         LogReplay replay(&disk, nullptr, "ycsb");

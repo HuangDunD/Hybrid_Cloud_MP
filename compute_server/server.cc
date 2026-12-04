@@ -505,7 +505,7 @@ void ComputeServer::TryUnlockAbortedRow(const undo::RowId& id, uint64_t start) {
 
 bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_id_t tx_id,
         uint64_t start_ts, node_id_t home, Page*& page) {
-    // Only Lazy / Mix can leave committed record locks behind in this version.
+    // Lazy and MIX home grants may outlive commit or abort.
     if (SYSTEM_MODE != 1 && SYSTEM_MODE != 4) return true;
     const auto hdr = get_file_hdr_cached(table);
     const auto offset = OFFSET_PAGE_HDR + sizeof(RmPageHdr) + hdr->bitmap_size_ +

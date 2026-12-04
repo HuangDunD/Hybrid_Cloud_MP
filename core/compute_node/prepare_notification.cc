@@ -62,7 +62,7 @@ bool PrepareNotifications::Prepare(const Requests& requests, brpc::Channel* chan
     for (const auto& entry : requests) {
         CHECK(entry.first == entry.second.participant_node());
         CHECK(StorageNotifies(entry.second.protocol_version()) && ValidRequest(entry.second, true));
-        CHECK(PreparedLogRecord::Fits(entry.second));
+        CHECK(PreparedLogRecord::FitsAfterInstall(entry.second));
         CHECK(Metadata(entry.second).SerializeAsString() == expected);
     }
     auto waiter = std::make_shared<Waiter>(expected);

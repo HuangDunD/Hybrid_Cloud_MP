@@ -85,8 +85,6 @@ public:
                 LOG(ERROR) << "Fail to start Server";
             }
 
-            std::cout << "Storage Server Start Over , Ready For Connect...." << std::endl;
-
             SendMeta(machine_id, compute_node_num, workload);
 
             server.RunUntilAskedToQuit();
@@ -163,7 +161,7 @@ public:
 
     void PrepareStorageMeta(node_id_t machine_id, std::string workload, char** hash_meta_buffer, size_t& total_meta_size);
 
-    void SendStorageMeta(char* hash_meta_buffer, size_t& total_meta_size);
+    void SendStorageMeta(char* hash_meta_buffer, size_t total_meta_size, size_t clients);
 
     bool Run();
 

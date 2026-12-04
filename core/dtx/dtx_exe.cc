@@ -549,12 +549,13 @@ bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
     prepared->set_deleted(item.valid == 0);
     auto hdr = compute_server->get_file_hdr_cached(write.table);
     CHECK(item.value_size == hdr->record_size_ - sizeof(DataItem));
-    prepared->set_value(item.value, item.value_size);
     if (SYSTEM_MODE == 4 && node == context.id.home) {
       const auto& route = mix_access_.at({write.table, write.key});
       CHECK(!route.installed.empty() && route.installed.page.writer == node &&
             route.install_lsn > route.installed.lsn && locked_locks_.at({write.table, write.key}) == write.rid);
       prepared->set_undo(undo::EncodeRef(route.installed));
+    } else {
+      prepared->set_value(item.value, item.value_size);
     }
   }
   CHECK(requests.size() == participants.size() && requests.size() > 1);
@@ -579,13 +580,7 @@ bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
         ? twopc_service::PrepareRequest::ALL_YES : twopc_service::PrepareRequest::COORDINATOR_BACKUP);
     request.set_participant_node(entry.first);
     for (auto node : participants) request.add_participants(node);
-    if (SYSTEM_MODE == 4) {
-      auto durable = request;
-      for (auto& write : *durable.mutable_writes()) {
-        if (write.undo().empty()) write.set_undo(std::string(undo::kRefBytes, '\0'));
-      }
-      if (!PreparedLogRecord::Fits(durable)) return false;
-    }
+    if (!PreparedLogRecord::FitsAfterInstall(request)) return false;
   }
   return true;
 }

@@ -111,6 +111,8 @@ class StoragePoolImpl : public StorageService{
     std::string GetStatsOutputPath() const;
     void DumpStorageStatsToFile(const char* final_replay = nullptr, uint64_t final_replay_ns = 0) const;
     std::once_flag shutdown_stats_;
+    std::atomic<bool> overlap_replay_{false};
+    std::atomic<uint64_t> reset_unread_bytes_{0}, reset_pending_records_{0}, reset_replay_wait_ns_{0};
     DurablePrepareNotifier prepare_notifier_;
     LogManager* log_manager_;
     DiskManager* disk_manager_;

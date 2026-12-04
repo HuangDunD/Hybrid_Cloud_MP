@@ -35,7 +35,8 @@ public:
     void RecoverAndStart(bool collect_sql_outcomes = false);
     std::map<int, uint64_t> DurableOffsets() const;
     static std::string LogFilePath(node_id_t node);
-    void RegisterStream(node_id_t node, uint64_t durable_end, bool segmented = false, uint64_t payload_bytes = 0);
+    void RegisterStream(node_id_t node, uint64_t durable_end, bool segmented = false, uint64_t payload_bytes = 0,
+                        const std::string& segment_path = {});
     void PublishDurable(node_id_t node, uint64_t durable_end, uint64_t payload_bytes);
     wal::Tail StreamTail(node_id_t node) const;
     void Drain(bool report_progress = false); // called after compute nodes have flushed their final batches

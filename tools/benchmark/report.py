@@ -754,6 +754,15 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             columns += ["lsn_retries"]
             values += [storage.get("storage_page_read_lsn_retries")]
         sections.append(table("storage_page_reads", columns, [values]))
+    if "storage_prewarm_replay_policy" in storage:
+        sections.append(table("storage_measurement_start",
+            ("prewarm_replay", "wait_ms", "unread_WAL_MiB", "pending_records"), [[
+                storage["storage_prewarm_replay_policy"],
+                divide(storage.get("storage_prewarm_replay_wait_ns"), 1e6),
+                divide(storage.get("storage_prewarm_unread_bytes"), 1048576),
+                storage.get("storage_prewarm_pending_records")]]))
+        if storage["storage_prewarm_replay_policy"] == "overlap":
+            sections.append("Storage replay during measurement may include outstanding prewarm WAL.")
     if "storage_final_replay_policy" in storage:
         durable = storage.get("storage_wal_durable_bytes")
         read = storage.get("storage_replay_read_bytes")

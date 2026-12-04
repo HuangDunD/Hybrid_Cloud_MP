@@ -1,5 +1,7 @@
 import errno
+import fcntl
 import gzip
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +12,52 @@ from tools.benchmark import aliyun_runtime as runtime
 
 
 class BenchmarkRuntimeTest(unittest.TestCase):
+    def test_lost_writer_requires_a_completed_storage_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / 'wal-pool'
+            pool.mkdir()
+            storage = Path(tmp) / 'case/build/storage_server'
+            (storage / '.benchmark-wal-started').mkdir(parents=True)
+            fd = os.open(pool, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                runtime.check_wal_writer(storage)
+            finally:
+                os.close(fd)
+            with self.assertRaisesRegex(RuntimeError, 'Storage exited'):
+                runtime.check_wal_writer(storage)
+            (storage / 'storage_timing_stats.txt').touch()
+            runtime.check_wal_writer(storage)
+
+    def test_reuse_budget_and_storage_confirmation(self):
+        settings = {'config': {
+            'compute_node_config.json': {'remote_compute_nodes': {'remote_compute_node_ips': [1, 2]}},
+            'storage_node_config.json': {'local_storage_node': {}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / 'pool'
+            pool.mkdir()
+            for name in ('BENCH_0.0', 'BENCH_0.1', 'BENCH_0.2', 'BENCH_1.0'):
+                with (pool / name).open('wb') as segment:
+                    segment.truncate(runtime.WAL_SEGMENT)
+            required = runtime.wal_startup_bytes(settings)
+            missing = runtime.wal_startup_bytes(settings, pool)
+            self.assertEqual(missing, runtime.WAL_SEGMENT)  # Surplus on node 0 cannot cover node 1.
+            (pool / 'BENCH_1.1').symlink_to(pool / 'BENCH_0.0')
+            with self.assertRaises(ValueError):
+                runtime.wal_startup_bytes(settings, pool)
+            boot = root / 'storage/storage_boot.log'
+            boot.parent.mkdir()
+            boot.write_text('wal_startup reuse=1 initialized=1 elapsed_us=250000\n')
+            stats = runtime.wal_startup_stats(root, True, required, missing)
+            self.assertEqual(stats['wal_startup_reused_segments'], 3)
+            self.assertEqual(stats['wal_startup_seconds'], 0.25)
+            with self.assertRaises(RuntimeError):
+                runtime.wal_startup_stats(root, True, required, 0)
+            boot.write_text('')
+            with self.assertRaises(RuntimeError):
+                runtime.wal_startup_stats(root, True, required, missing)
+
     def test_space_budget_uses_storage_wal_streams(self):
         cfg = {'compute_node_config.json': {'remote_compute_nodes': {'remote_compute_node_ips': [1, 2, 3]}},
                'storage_node_config.json': {'local_storage_node': {'wal_preallocate_size': '8GB'}}}

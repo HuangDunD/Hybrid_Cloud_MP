@@ -52,7 +52,7 @@ LogManager::Stream& LogManager::GetStream(node_id_t node) {
             const auto tail = log_replay_ ? log_replay_->StreamTail(node) : wal::Recover(path);
             stream->end = tail.offset;
             stream->segments.reset(new wal::Writer(path, stream->end));
-            if (log_replay_) log_replay_->RegisterStream(node, tail.offset, true, tail.payload_bytes);
+            if (log_replay_) log_replay_->RegisterStream(node, tail.offset, true, tail.payload_bytes, path);
         }
     }
     return *stream;

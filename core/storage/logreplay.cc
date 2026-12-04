@@ -861,13 +861,14 @@ void LogReplay::StopBackgroundReplay() {
     if (replay_thread_.joinable()) replay_thread_.join();
 }
 
-void LogReplay::RegisterStream(node_id_t node, uint64_t end, bool segmented, uint64_t payload_bytes) {
+void LogReplay::RegisterStream(node_id_t node, uint64_t end, bool segmented, uint64_t payload_bytes,
+                               const std::string& segment_path) {
     std::lock_guard<std::mutex> guard(streams_mutex_);
     auto& stream = streams_[node];
     if (!stream) {
         stream.reset(new Stream);
         stream->node = node;
-        if (segmented) stream->segments.reset(new wal::Reader(LogFilePath(node)));
+        if (segmented) stream->segments.reset(new wal::Reader(segment_path.empty() ? LogFilePath(node) : segment_path));
         else {
             stream->fd = open(LogFilePath(node).c_str(), O_RDONLY);
             if (stream->fd < 0) ReplayError("cannot open node stream");

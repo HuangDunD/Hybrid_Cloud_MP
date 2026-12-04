@@ -9,6 +9,9 @@
 
 #include <stdlib.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <chrono>
 
 #include <thread>
 #include <filesystem>
@@ -172,9 +175,7 @@ void Server::SendMeta(node_id_t machine_id, size_t compute_node_num, std::string
   assert(total_meta_size != 0);
 
   // Send memory store meta to all the compute nodes via TCP
-  for (int index = 0; index < compute_node_num; index++) {
-    SendStorageMeta(storage_meta_buffer, total_meta_size);
-  }
+  SendStorageMeta(storage_meta_buffer, total_meta_size, compute_node_num);
   free(storage_meta_buffer);
 }
 
@@ -310,7 +311,7 @@ void Server::PrepareStorageMeta(node_id_t machine_id, std::string workload, char
   *((uint64_t*)local_buf) = MEM_STORE_META_END;
 }
 
-void Server::SendStorageMeta(char* hash_meta_buffer, size_t& total_meta_size) {
+void Server::SendStorageMeta(char* hash_meta_buffer, size_t total_meta_size, size_t clients) {
   //> Using TCP to send hash meta
   /* --------------- Initialize socket ---------------- */
   struct sockaddr_in server_addr;
@@ -335,44 +336,22 @@ void Server::SendStorageMeta(char* hash_meta_buffer, size_t& total_meta_size) {
     return;
   }
   // std::cout << "Server binds socket success";
-  int max_listen_num = 10;
-  if (listen(listen_socket, max_listen_num) < 0) {
-    LOG(ERROR) << "Server listens error: " << strerror(errno);
-    close(listen_socket);
-    return;
-  }
-  // std::cout << "Server listens success";
-  int from_client_socket = accept(listen_socket, NULL, NULL);
-  // int from_client_socket = accept(listen_socket, (struct sockaddr*) &client_addr, &client_socket_length);
-  if (from_client_socket < 0) {
-    LOG(ERROR) << "Server accepts error: " << strerror(errno);
-    close(from_client_socket);
-    close(listen_socket);
-    return;
-  }
-  // std::cout << "Server accepts success";
-
-  /* --------------- Sending hash metadata ----------------- */
-  auto retlen = send(from_client_socket, hash_meta_buffer, total_meta_size, 0);
-  if (retlen < 0) {
-    LOG(ERROR) << "Server sends hash meta error: " << strerror(errno);
-    close(from_client_socket);
-    close(listen_socket);
-    return;
-  }
-  // std::cout << "Server sends hash meta success";
-  size_t recv_ack_size = 100;
-  char* recv_buf = (char*)malloc(recv_ack_size);
-  recv(from_client_socket, recv_buf, recv_ack_size, 0);
-  if (strcmp(recv_buf, "[ACK]hash_meta_received_from_client") != 0) {
-    std::string ack(recv_buf);
-    LOG(ERROR) << "Client receives hash meta error. Received ack is: " << ack;
-  } else {
+  // Keep the listener open across all clients. Rebinding per client drops
+  // queued connections when compute nodes start concurrently.
+  CHECK_EQ(listen(listen_socket, SOMAXCONN), 0);
+  std::cout << "Storage Server Start Over , Ready For Connect...." << std::endl;
+  constexpr char ack[] = "[ACK]hash_meta_received_from_client";
+  for (size_t i = 0; i < clients; ++i) {
+    int peer;
+    do { peer = accept(listen_socket, nullptr, nullptr); } while (peer < 0 && errno == EINTR);
+    CHECK_GE(peer, 0);
+    CHECK_EQ(send(peer, hash_meta_buffer, total_meta_size, MSG_NOSIGNAL), total_meta_size);
+    char reply[sizeof(ack)];
+    CHECK_EQ(recv(peer, reply, sizeof(reply), MSG_WAITALL), sizeof(reply));
+    CHECK_EQ(memcmp(reply, ack, sizeof(ack)), 0);
+    close(peer);
     std::cout << "Connect Success" << std::endl;
   }
-
-  free(recv_buf);
-  close(from_client_socket);
   close(listen_socket);
 }
 
@@ -397,6 +376,37 @@ bool Server::Run() {
   }
 }
 
+// The runner owns a private slot: case/build/storage_server and wal-pool.
+// Claim a fresh case exactly once, before opening any data or undo files.
+static bool ClaimBenchmarkWal(bool reuse, const std::string& mode) {
+    namespace fs = std::filesystem;
+    const char* ready = ".benchmark-wal-ready";
+    const char* started = ".benchmark-wal-started";
+    if (fs::exists(started)) return false;
+    if (!reuse) return !fs::exists(ready);
+    if (mode == "sql" || !fs::is_regular_file(ready)) return false;
+    for (const auto& e : fs::directory_iterator(".")) {
+        const auto name = e.path().filename();
+        if (name != ready && name != "storage_pool" && name != "storage_boot.log") return false;
+    }
+    // Keep this exclusive lock until process exit, including abrupt termination.
+    const char* pool = "../../../wal-pool";
+    int lock = open(pool, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) return false;
+    for (const auto& e : fs::directory_iterator(pool)) {
+        const std::string name = e.path().filename();
+        unsigned long node;
+        if (name.rfind("BENCH_", 0) != 0 || !wal::IsSegment(name.substr(6), node) ||
+            !fs::is_regular_file(e.symlink_status()) || e.hard_link_count() != 1 ||
+            e.file_size() != wal::kSegmentSize) return false;
+    }
+    if (!fs::create_directory(started)) return false;
+    int dir = open(".", O_DIRECTORY | O_RDONLY);
+    if (dir < 0 || fsync(dir) != 0) return false;
+    close(dir);
+    return true;
+}
+
 int main(int argc, char* argv[]) {
     EnableFatalChecks();
     // 默认以 SQL 交互模式启动
@@ -406,7 +416,7 @@ int main(int argc, char* argv[]) {
       std::cerr << "Mode : sql , smallbank , tpcc , ycsb , tatp , sysbench\n";
       std::cerr << "Example : ./storage_pool sql\n";
       exit(-1);
-    } else if (argc > 2){
+    } else if (argc > 2 && (argc != 3 || std::string(argv[2]) != "--reuse-wal-files")){
       std::cerr << "Error\n";
       exit(-1);
     }
@@ -418,6 +428,13 @@ int main(int argc, char* argv[]) {
       exit(-1);
     }
 
+    const bool reuse_wal = argc == 3;
+    const auto claim_start = std::chrono::steady_clock::now();
+    if (!ClaimBenchmarkWal(reuse_wal, mode)) {
+      std::cerr << "Invalid or already started benchmark WAL case. Recreate the entire case.\n";
+      return 1;
+    }
+    const auto claim_time = std::chrono::steady_clock::now() - claim_start;
     std::string log_path = "./storageserver.log" + std::to_string(getpid()); // 设置日志路径
 
     if (std::ifstream(log_path)) { std::remove(log_path.c_str()); }
@@ -472,6 +489,7 @@ int main(int argc, char* argv[]) {
           wal::IsSegment(suffix, segment_node))
         recovering = true;
     }
+    CHECK(!reuse_wal || !recovering);
     if (recovering) {
       std::cout << "[storage] Recovering existing node WAL; preserve data files.\n";
     }
@@ -486,8 +504,17 @@ int main(int argc, char* argv[]) {
     CHECK_LT(wal_preallocate_bytes, std::ldexp(1.0, 64));
     LOG(INFO) << "WAL startup preallocation per stream: " << wal_preallocate_size.get_str("0MB");
     auto log_manager = std::make_shared<LogManager>(disk_manager.get(), log_replay.get(),
-        LOG_FILE_NAME, static_cast<uint64_t>(wal_preallocate_bytes));
-    if (mode != "sql") log_manager->InitializeStreams(compute_node_num);
+        reuse_wal ? "../../../wal-pool/BENCH" : LOG_FILE_NAME, static_cast<uint64_t>(wal_preallocate_bytes));
+    if (mode != "sql") {
+      const auto start = std::chrono::steady_clock::now();
+      log_manager->InitializeStreams(compute_node_num);
+      const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - start + claim_time).count();
+      if (reuse_wal) CHECK(log_replay->DurableOffsets().empty());
+      std::cout << "wal_startup reuse=" << int(reuse_wal)
+                << " initialized=" << log_manager->initialized_segments()
+                << " elapsed_us=" << elapsed << std::endl;
+    }
 
     if (mode == "sql"){
       auto server = std::make_shared<Server>(machine_id, local_rpc_port, local_meta_port, use_rdma, 

@@ -274,7 +274,8 @@ public:
         CHECK(rid.page_no_ == INVALID_PAGE_ID || is_partitioned_page(table, rid.page_no_, getNodeID()));
         return rid;
     }
-    bool UsesDeferredAbort() const { return SYSTEM_MODE == 1; }
+    // MIX only defers home-executed rows. Delegated locks require explicit Release.
+    bool UsesDeferredAbort() const { return SYSTEM_MODE == 1 || (SYSTEM_MODE == 4 && WORKLOAD_MODE != 4); }
     bool IsLazyWorkload() const { return SYSTEM_MODE == 1 && WORKLOAD_MODE != 4; }
     // Benchmark dispatch selects its own execution strategy. SQL shares the
     // Lazy runtime but discovers rows through its dynamic catalog and executors.
@@ -1905,7 +1906,6 @@ public:
         global_log_flush_to_max_lsn_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(max_lsn_done - lock_done).count();
 
         std::string serialized_logs;
-        std::stringstream ss;
         if (total_size > 0) {
             serialized_logs.resize(total_size);
             // C++11 保证 string 内存连续，可以直接写入
@@ -1913,13 +1913,10 @@ public:
             
             // 第二遍遍历：直接序列化
             for (auto* log : batch_logs) {
-                ss << "\nlog lsn = " << log->lsn_ << " log prev lsn = " << log->prev_lsn_ << "\n";
                 log->serialize(dest_ptr);
                 dest_ptr += log->log_tot_len_;
             }
         }
-        // LOG(INFO) << "Log Flush : " << ss.str();
-
         auto serialize_done = std::chrono::high_resolution_clock::now();
         global_log_flush_to_serialize_done_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(serialize_done - max_lsn_done).count();
         
@@ -2061,7 +2058,8 @@ public:
     }
 
     LLSN AppendLogAndWait(LogRecord* log, int log_type, int cost_phase = -1,
-                          const mvcc::Context* committing_writer = nullptr) {
+                          const mvcc::Context* committing_writer = nullptr,
+                          LogFlushTiming* observed_batch = nullptr) {
         CHECK(bool(committing_writer) == (log->log_type_ == LogType::MVCC_COMMIT));
         const auto commit_ts = committing_writer ? static_cast<MvccCommitLogRecord*>(log)->commit_ts : 0;
         const bool stamped = committing_writer || log->log_type_ == LogType::REMOTE_SINGLE_COMMIT;
@@ -2072,6 +2070,7 @@ public:
             RequestLogFlush(lsn);
         }
         const auto elapsed_ns = wait_log_flush(lsn, log_type, timing, stamped);
+        if (observed_batch && timing) *observed_batch = *timing;
         if (stamped) benchmark_stats::commit_wal_wait.Add(elapsed_ns);
         if (committing_writer) {
             // Readers may trust COMMITTED in the writer's TIT immediately.
@@ -2107,7 +2106,8 @@ public:
         bool need_notify = false;
         if (log_records.empty() && wal_trace::Output()) first_batch_enqueue_ns_ = benchmark_stats::NowNs();
         log_records.emplace_back(log);
-        need_notify = log_records.size() >= log_flush_batch_trigger_;
+        // Flush swaps out the entire queue. Signal once per threshold crossing.
+        need_notify = log_records.size() == log_flush_batch_trigger_;
         log_mtx.unlock();
         if (need_notify) {
             NotifyLogFlush();

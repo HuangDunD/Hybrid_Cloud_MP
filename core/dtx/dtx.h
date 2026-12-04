@@ -215,7 +215,7 @@ class DTX {
   node_id_t MixExecutor(table_id_t table, itemkey_t key, const Rid& rid, bool write);
   bool FlushLazyWrites();
   void RollbackLazyWrites();
-  void PersistMvccAbort(const mvcc::Context& context);
+  void EnqueueMvccAbort(const mvcc::Context& context);
   bool CheckMvccWriteCandidate(DataSetItem&, const Rid&, itemkey_t key, bool check_status);
   std::vector<MvccWrite> MvccWriteSet(bool changed_only);
   bool MvccWriteChanged(size_t index) const;

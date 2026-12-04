@@ -1,4 +1,5 @@
 #include "server.h"
+#include "yes_trace.h"
 #include "dtx/mvcc_2pc.h"
 #include "mvcc/row.h"
 #include "storage/prepared_log_record.h"
@@ -228,6 +229,7 @@ void TwoPCServiceImpl::Prepare(::google::protobuf::RpcController* controller,
                    const ::twopc_service::PrepareRequest* request,
                    ::twopc_service::PrepareResponse* response,
                    ::google::protobuf::Closure* done){
+    const auto trace_start = yes_trace::enabled ? benchmark_stats::NowNs() : 0;
     brpc::ClosureGuard done_guard(done);
     const bool sample = server->OnlineCostActive() &&
         (prepared_2pc::IsLegacyPrepare(*request) ||
@@ -253,7 +255,7 @@ void TwoPCServiceImpl::Prepare(::google::protobuf::RpcController* controller,
         return;
     }
     if (!server->IsLogEnabled() ||
-        !prepared_2pc::ValidRequest(*request, server->UsesKeyRouting()) || !PreparedLogRecord::Fits(*request) ||
+        !prepared_2pc::ValidRequest(*request, server->UsesKeyRouting()) || !PreparedLogRecord::FitsAfterInstall(*request) ||
         request->participant_node() != server->get_node()->getNodeID() ||
         request->identity().coordinator_node() >= ComputeNodeCount) return;
     for (int node : request->participants()) {
@@ -338,31 +340,53 @@ void TwoPCServiceImpl::Prepare(::google::protobuf::RpcController* controller,
         server->prepared_txns_.Erase(context);
         return;
     }
+    const auto install_start = trace_start ? benchmark_stats::NowNs() : 0;
     if (mvcc) {
         for (int i = 0; i < context->request.writes_size(); ++i) {
             auto* write = context->request.mutable_writes(i);
             const auto& old = *before_images[i];
-            const auto ref = server->Mvcc().Undo().Append(mvcc_context.id, old);
+            // Legacy installs at Commit and needs a standalone pre-image.
+            const bool stamped = request->decision_rule() != PrepareRequest::LEGACY;
+            const auto ref = stamped
+                ? server->Mvcc().Undo().Append(mvcc_context.id, old, write->value())
+                : server->Mvcc().Undo().Append(mvcc_context.id, old);
             CHECK(!ref.empty()) << "2PC Prepare lost a reserved undo page";
             write->set_undo(undo::EncodeRef(ref));
-            if (request->decision_rule() != PrepareRequest::LEGACY) {
+            if (stamped) {
                 server->Install2pcMvccWrite(*write, mvcc_context, request->start_ts(),
                     request->identity().coordinator_node(), request->participant_node(),
                     write->value(), write->deleted(), ref, old);
+                // ROW_UPDATE is in the prefix forced by YES. Recovery needs
+                // the vote and undo ref; retries compare context->payload.
+                delete write->release_value();
             }
         }
         if (request->decision_rule() != PrepareRequest::LEGACY)
             server->RunMvccGate(mvcc_context.id, request->participant_node(), "commit");
     }
+    const auto install_end = trace_start ? benchmark_stats::NowNs() : 0;
+    LogFlushTiming batch;
     auto* log = new PreparedLogRecord(context->request);
     const LLSN prepare_lsn = server->AppendLogAndWait(log, benchmark_stats::PrepareLog,
-        sample ? static_cast<int>(page_cost::LogPhase::Prepare) : -1);
+        sample ? static_cast<int>(page_cost::LogPhase::Prepare) : -1, nullptr, trace_start ? &batch : nullptr);
+    const auto wal_done = trace_start ? benchmark_stats::NowNs() : 0;
     global_prepare_log_count++;
     server->prepared_txns_.MarkPrepared(context, prepare_lsn);
     response->set_ok(true);
     response->set_durable_lsn(prepare_lsn);
     if (mvcc) server->RunMvccGate(mvcc_context.id, request->participant_node(), "prepare");
     if (NetworkLatency != 0) usleep(NetworkLatency);
+    if (trace_start) {
+        const auto begin = std::max(batch.enqueued_ns, batch.previous_rpc_start_ns);
+        const auto end = std::min(batch.dequeued_ns, batch.previous_rpc_end_ns);
+        yes_trace::participants.append({uint64_t(request->identity().coordinator_node()),
+            request->commit_ts(), uint64_t(request->participant_node()), install_start - trace_start,
+            install_end - install_start, batch.enqueued_ns - install_end,
+            batch.dequeued_ns - batch.enqueued_ns, end > begin ? end - begin : 0,
+            batch.rpc_start_ns - batch.dequeued_ns, batch.rpc_end_ns - batch.rpc_start_ns,
+            batch.storage_ns, batch.write_ns, batch.sync_ns, wal_done - batch.rpc_end_ns,
+            benchmark_stats::NowNs() - wal_done});
+    }
 };
 
 void add_milliseconds(struct timespec& ts, long long ms) {
@@ -623,7 +647,7 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
     const auto hdr = get_file_hdr_cached(table_id);
     const auto self = node_->getNodeID();
     Page* page = twopc_service::FetchPage(*this, table_id, rid.page_no_, true);
-    // In MIX either execution branch can leave a committed lock on a migrated page.
+    // A delegated writer may encounter a migrated MIX home lock after commit or abort.
     if (SYSTEM_MODE == 4 &&
         !ResolveFinishedWriter(table_id, rid, tx_id, start_ts, requester, page)) {
         twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
@@ -884,12 +908,9 @@ LLSN ComputeServer::InstallSingleMvccWrites(const twopc_service::CommitRequest& 
         physical->set_table_id(before->id.table);
         physical->set_page_no(before->id.page);
         physical->set_slot_id(before->id.slot);
-        write.set_table_name(getTableNameByTableID(id.table_id()));
         write.set_key(before->id.key);
-        write.set_operation(twopc_service::PreparedWrite::UPDATE);
-        write.set_value(request.data(i));
-        write.set_deleted(deleted);
-        undo::Ref ref = Mvcc().Undo().Append(context.id, *before);
+        // Local and remote single writers both install this exact successor.
+        const auto ref = Mvcc().Undo().Append(context.id, *before, request.data(i));
         CHECK(!ref.empty()) << "single-writer install lost a reserved undo page";
         last_install = Install2pcMvccWrite(write, context, request.start_ts(), context.id.home, participant,
                             request.data(i), deleted, ref, *before, i + 1 == request.item_id_size() ? timing : nullptr);
@@ -933,6 +954,12 @@ void ComputeServer::HandleMvccRelease(const twopc_service::ReleaseRequest* reque
     bool released_rows = false;
     auto unlock = [&](table_id_t table_id, const Rid& rid, itemkey_t key) {
         released_rows = true;
+        if (request->aborted() && participant == context.id.home && UsesDeferredAbort()) {
+            // Never pull a home row back for cleanup. Only unlock if it was
+            // restored (or never modified) and this transaction still owns it.
+            TryUnlockAbortedRow(twopc_service::Identify(table_id, rid, key), request->start_ts());
+            return;
+        }
         if (request->deferred_unlock()) {
             TryCleanCommittedRecord(table_id, rid, key, context.id.local, request->start_ts(),
                                     request->commit_ts(), context.id.home);

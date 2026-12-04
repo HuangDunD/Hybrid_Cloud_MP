@@ -1,4 +1,5 @@
 #include "common/fatal_checks.h"
+#include "yes_trace.h"
 // Author: Chunyue Huang
 // Copyright (c) 2024
 
@@ -17,6 +18,7 @@ extern int hybrid_2pc_commit_count, hybrid_lazy_commit_count;
 
 // Entrance to run threads that spawn coroutines as coordinators to run distributed transactions
 int main(int argc, char* argv[]) {
+    yes_trace::init();
     EnableFatalChecks();
     auto config = JsonConfig::load_file("../../config/compute_node_config.json");
     auto fifo = config.get("lazy_fifo_recall");
@@ -360,6 +362,10 @@ int main(int argc, char* argv[]) {
         result_file << "ownership_transfer_time_avg_ms=" << avg_ownership_transfer_time_ms << std::endl;
 
 
+        if (yes_trace::enabled) {
+            yes_trace::replies.dump("yes_replies", result_file);
+            yes_trace::participants.dump("yes_participants", result_file);
+        }
         result_file.close();
     }else {
         std::cerr << "启动参数错误\n";

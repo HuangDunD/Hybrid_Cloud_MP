@@ -219,14 +219,20 @@ private:
 // Single-writer shortcut: no durable Prepare is required, but a duplicate
 // Commit must still be answered with the original applied prefix.
 struct Single {
-    twopc_service::CommitRequest request;
+    // Keep exact bytes for retry comparison, but only the fields used by release
+    // in decoded form. Retaining the full protobuf here duplicates every row.
+    const twopc_service::MvccContext context;
+    const uint64_t start_ts, commit_ts;
+    const bool remote;
     const std::string payload;
     uint64_t durable_lsn = 0;
     bthread::Mutex mutex;
     bthread::ConditionVariable ready;
     bool applied = false;
     bool rejected = false;
-    explicit Single(const twopc_service::CommitRequest& r) : request(r), payload(r.SerializeAsString()) {}
+    explicit Single(const twopc_service::CommitRequest& r)
+        : context(r.mvcc()), start_ts(r.start_ts()), commit_ts(r.commit_ts()),
+          remote(r.kind() == twopc_service::CommitRequest::REMOTE_SINGLE), payload(r.SerializeAsString()) {}
 };
 class SingleWrites {
 public:
@@ -268,10 +274,9 @@ public:
         if (it == singles_.end()) return false;
         const auto& s = *it->second;
         std::lock_guard<bthread::Mutex> entry_guard(it->second->mutex);
-        return s.applied && s.request.start_ts() == r.start_ts() &&
-               (s.request.kind() != twopc_service::CommitRequest::REMOTE_SINGLE ||
-                s.request.commit_ts() == r.commit_ts()) &&
-               mvcc_2pc::SameContext(s.request.mvcc(), r.mvcc());
+        return s.applied && s.start_ts == r.start_ts() &&
+               (!s.remote || s.commit_ts == r.commit_ts()) &&
+               mvcc_2pc::SameContext(s.context, r.mvcc());
     }
     size_t Size() const {
         std::lock_guard<std::mutex> guard(mutex_);

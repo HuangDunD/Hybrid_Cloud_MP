@@ -5,6 +5,7 @@
 // Copyright (c) 2024
 
 #include "server.h"
+#include "yes_trace.h"
 #include "workload/ycsb/ycsb_db.h"
 
 void ComputeServer::Get_2pc_Local_page(node_id_t node_id, table_id_t table_id, Rid rid, bool lock, char* &data , itemkey_t item_key , tx_id_t tx_id, const mvcc::Context* context, tx_id_t start_ts, uint64_t* holder_ts, node_id_t* txn_home_node, bool* not_found, bool* mvcc_conflict){
@@ -190,6 +191,7 @@ struct PreparedCall {
     brpc::CallId id;
     int peer = -1;
     uint64_t finished_ns = 0;
+    uint64_t sent_ns = 0;
 };
 void MvccRPCDone() {}
 using PrepareCostCall = PreparedCall<twopc_service::PrepareRequest, twopc_service::PrepareResponse>;
@@ -226,20 +228,25 @@ bool ComputeServer::Prepare_2pc(const prepared_2pc::Requests& requests,
         CHECK(entry.first >= 0 && entry.first < ComputeNodeCount);
         if (!prepared_2pc::IsLegacyPrepare(entry.second)) {
             CHECK(IsLogEnabled());
-            CHECK(prepared_2pc::ValidRequest(entry.second, true) && PreparedLogRecord::Fits(entry.second))
+            CHECK(prepared_2pc::ValidRequest(entry.second, true) && PreparedLogRecord::FitsAfterInstall(entry.second))
                 << "Invalid or oversized Prepare payload";
         }
     }
-    const bool local_vote = SYSTEM_MODE == 4 && requests.count(getNodeID()) &&
-        requests.at(getNodeID()).has_mvcc();
+    const bool local_vote = requests.count(getNodeID()) && requests.at(getNodeID()).has_mvcc();
+    auto prepare_local = [this](const auto& request, auto& response) {
+        if (SYSTEM_MODE == 4) PrepareInstalledMix(request, response);
+        else {
+            // Use the same validation, install, durable vote and retry path as RPC.
+            twopc_service::TwoPCServiceImpl service(this);
+            service.Prepare(nullptr, &request, &response, nullptr);
+        }
+    };
     if (prepared_2pc::StorageNotifies(requests.begin()->second.protocol_version())) {
         // Storage's durable all-writer notification starts Commit. Outstanding
         // Prepare responses have independent ownership and are drained at exit.
         if (prepare_lsn != nullptr) prepare_lsn->clear();
         prepared_2pc::PrepareNotifications::LocalPrepare local;
-        if (local_vote) local = [this](const auto& request, auto& response) {
-            PrepareInstalledMix(request, response);
-        };
+        if (local_vote) local = prepare_local;
         return prepare_notifications_.Prepare(requests, nodes_channel, local);
     }
     using Call = PreparedCall<twopc_service::PrepareRequest, twopc_service::PrepareResponse>;
@@ -256,14 +263,17 @@ bool ComputeServer::Prepare_2pc(const prepared_2pc::Requests& requests,
                            (prepared_2pc::IsLegacyPrepare(call->request) ||
                             prepared_2pc::ParticipantReplies(call->request.protocol_version()))
                            ? &page_cost_model_.online : nullptr;
+        if (yes_trace::enabled) call->sent_ns = benchmark_stats::NowNs();
         stub.Prepare(&call->controller, &call->request, &call->response,
                      brpc::NewCallback(PrepareRPCDone, online, call.get()));
         calls.push_back(std::move(call));
     }
     twopc_service::PrepareResponse local_response;
     uint64_t local_finished = 0;
+    uint64_t local_sent = 0;
     if (local_vote) {
-        PrepareInstalledMix(requests.at(getNodeID()), local_response);
+        if (yes_trace::enabled) local_sent = benchmark_stats::NowNs();
+        prepare_local(requests.at(getNodeID()), local_response);
         local_finished = benchmark_stats::NowNs();
     }
     bool all_yes = !local_vote || local_response.ok();
@@ -287,6 +297,14 @@ bool ComputeServer::Prepare_2pc(const prepared_2pc::Requests& requests,
             first = std::min(first, call->finished_ns); last = std::max(last, call->finished_ns);
         }
         *sample = {1, first - prepare_start, last - first, last - prepare_start};
+        if (yes_trace::enabled && benchmark_stats::runtime.phase.load() == benchmark_stats::Runtime::Measure) {
+            auto record = [&](int peer, uint64_t sent, uint64_t finished) {
+                yes_trace::replies.append({uint64_t(getNodeID()), requests.begin()->second.commit_ts(),
+                    uint64_t(peer), requests.size(), sent - prepare_start, finished - prepare_start});
+            };
+            if (local_vote) record(getNodeID(), local_sent, local_finished);
+            for (const auto& call : calls) record(call->peer, call->sent_ns, call->finished_ns);
+        }
     }
     return all_yes;
 }

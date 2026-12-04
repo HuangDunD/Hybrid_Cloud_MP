@@ -440,6 +440,24 @@ std::string Dispatch(ClusterNode& node, const std::string& line, bool* quit) {
         }
         return "OK " + std::to_string(count);
     }
+    if (command == "DURABLE_UNDO") {
+        int table; itemkey_t key; in >> table >> key;
+        const auto row = node.Current(table, key);
+        if (row.previous.empty()) return "NONE";
+        // A cold compute node has no cached page LSN for pre-restart undo.
+        // Inspect the durable pre-image using the dependency in the row itself.
+        const auto data = node.server->rpc_fetch_page_from_storage_with_lsn(
+            UNDO_TABLE_ID, undo::PageNumber(row.previous.page), row.previous.lsn);
+        undo::PageBytes page;
+        CHECK(data.size() == page.size());
+        memcpy(page.data(), data.data(), page.size());
+        const auto record = undo::Read(page, row.previous, row.id);
+        const auto old = record.RestorePrevious(row, row.previous);
+        uint64_t value;
+        CHECK(old.value.size() >= sizeof(value));
+        memcpy(&value, old.value.data(), sizeof(value));
+        return (record.delta ? "DELTA " : "FULL ") + std::to_string(value);
+    }
     if (command == "CURRENT") {
         int table; uint64_t key;
         in >> table >> key;

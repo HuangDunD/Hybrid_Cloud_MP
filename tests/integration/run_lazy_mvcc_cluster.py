@@ -20,13 +20,13 @@ p = argparse.ArgumentParser()
 p.add_argument('--source', type=Path, required=True)
 p.add_argument('--output', type=Path, required=True)
 p.add_argument('--bench', choices=['ycsb'], default='ycsb')
-a = p.parse_args()
-a.source = a.source.resolve()
-a.output = a.output.resolve()
-a.output.mkdir(parents=True, exist_ok=False)
-OUT = a.output
-shutil.copytree(a.source / 'config', OUT / 'config')
-shutil.copytree(a.source / 'workload/tpcc/tpcc_tables', OUT / 'workload/tpcc/tpcc_tables')
+args = p.parse_args()
+args.source = args.source.resolve()
+args.output = args.output.resolve()
+args.output.mkdir(parents=True, exist_ok=False)
+OUT = args.output
+shutil.copytree(args.source / 'config', OUT / 'config')
+shutil.copytree(args.source / 'workload/tpcc/tpcc_tables', OUT / 'workload/tpcc/tpcc_tables')
 
 # 2 compute RPC + 2 control + remote rpc/meta + storage rpc/meta.
 ports = []
@@ -70,7 +70,7 @@ commands = {}
 def launch(name, command, cwd):
     directory = OUT / 'run' / cwd
     directory.mkdir(parents=True, exist_ok=True)
-    output = open(OUT / (name + '.log'), 'w'); files.append(output)
+    output = open(OUT / (name + '.log'), 'a'); files.append(output)
     commands[name] = command
     children[name] = subprocess.Popen(command, cwd=directory, stdout=output,
                                       stderr=subprocess.STDOUT, start_new_session=True)
@@ -205,9 +205,9 @@ def check_tso_tit_order(n0, n1, table, key0, key1):
           'read-only transaction obtains one TSO snapshot and allocates no commit timestamp')
     return old
 
-try:
-    launch('remote', [str(a.source / 'build/remote_server/remote_node'), a.bench], 'remote_server')
-    launch('storage', [str(a.source / 'build/storage_server/storage_pool'), a.bench], 'storage_server')
+def start_cluster():
+    launch('remote', [str(args.source / 'build/remote_server/remote_node'), args.bench], 'remote_server')
+    launch('storage', [str(args.source / 'build/storage_server/storage_pool'), args.bench], 'storage_server')
     deadline = time.monotonic() + 180
     while not all(listening(port) for port in [remote, remote_meta, storage, storage_meta]):
         assert all(child.poll() is None for child in children.values()), 'server exited before readiness'
@@ -216,8 +216,8 @@ try:
     # storage_pool's meta service accepts one compute at a time; stagger the
     # handshakes so the second listener exists before the second compute connects.
     for node in [0, 1]:
-        launch(f'node{node}', [str(a.source / 'build/tests/lazy_mvcc_cluster_node'),
-                               a.bench, str(node), str(control_ports[node])], f'node{node}')
+        launch(f'node{node}', [str(args.source / 'build/tests/lazy_mvcc_cluster_node'),
+                               args.bench, str(node), str(control_ports[node])], f'node{node}')
         if node == 0:
             time.sleep(0.5)
     deadline = time.monotonic() + 120
@@ -230,7 +230,10 @@ try:
             try: nodes[n] = Node(control_ports[n])
             except OSError: pass
         if nodes[0] is None or nodes[1] is None: time.sleep(0.05)
-    n0, n1 = nodes
+    return nodes
+
+try:
+    n0, n1 = start_cluster()
     T = 0
     key0 = int(n0.cmd(f'KEY {T}').split()[1])
     key0_page = int(n0.cmd(f'PAGE_OF {T} {key0}').split()[1])
@@ -323,36 +326,26 @@ try:
     check(n1.cmd(f'CURRENT {T} {key0}') == original,
           'second abort restores the original bytes, creator and history link')
 
-    # With no changed row the only record added by abort is its decision.
-    # Observe the append while storage flushing is paused on the home node.
     lock_only = begin(n0)
     write(n0, lock_only, T, key1, 60)
-    contender = begin(n1)
     n0.cmd('PAUSE_FLUSH')
     try:
         n0.cmd('FLUSH')
-        prior = parse_kv(n0.cmd('STATS'))['current_lsn']
-        result_id = int(n0.cmd(f"ABORT_ASYNC {lock_only['handle']}").split()[1])
-        deadline = time.monotonic() + 10
-        while parse_kv(n0.cmd('STATS'))['current_lsn'] == prior:
-            assert time.monotonic() < deadline, 'abort did not append a WAL record'
-            time.sleep(0.005)
-        check(n0.cmd(f'TRY_RESULT {result_id}') == 'PENDING' and
-              n1.cmd(f"QUERY_STATUS 0 {lock_only['local']}") == 'FOUND ACTIVE 0' and
-              n0.cmd(f'LOCAL_X_ROW {T} {key1}').startswith('LOCKED'),
-              'undurable abort retains the record lock and home TIT stays active')
-        check(n1.cmd(f"WRITE {contender['handle']} {T} {key1} 62") == 'ABORTING' and
-              n0.cmd(f'TRY_RESULT {result_id}') == 'PENDING',
-              'NO_WAIT contender aborts while the old owner is waiting for durable WAL')
+        prior = parse_kv(n0.cmd('STATS'))
+        abort(n0, lock_only)
+        after = parse_kv(n0.cmd('STATS'))
+        check(after['current_lsn'] > prior['current_lsn'] and
+              after['persisted_lsn'] == prior['persisted_lsn'] and
+              after['abort_wal_waits'] == prior['abort_wal_waits'] and
+              n1.cmd(f"QUERY_STATUS 0 {lock_only['local']}") == 'FOUND ABORTED 0' and
+              n0.cmd(f'LOCAL_X_ROW {T} {key1}') == 'FREE',
+              'buffered abort publishes the outcome and unlocks the local row')
     finally:
         n0.cmd('RESUME_FLUSH')
-    check(n0.cmd(f'RESULT {result_id}') == 'OK 0' and
-          n1.cmd(f"QUERY_STATUS 0 {lock_only['local']}") == 'FOUND ABORTED 0',
-          'durable lock-only abort publishes the terminal decision')
     retry = begin(n1)
     write(n1, retry, T, key1, 62)
     abort(n1, retry)
-    check(n1.cmd(f'CURRENT {T} {key1}').startswith('OK 60 '), 'retry after durable abort restores its original value')
+    check(n1.cmd(f'CURRENT {T} {key1}').startswith('OK 60 '), 'retry after abort restores its original value')
 
     # 5. Commit after main-page migration and eviction.
     a = begin(n0); write(n0, a, T, key0, 40); n0.cmd('FLUSH')
@@ -401,9 +394,36 @@ try:
     empty = begin(n0)
     previous_lsn = parse_kv(n0.cmd('STATS'))['current_lsn']
     abort(n0, empty)
-    check(parse_kv(n0.cmd('STATS'))['persisted_lsn'] == previous_lsn + 1 and
+    check(parse_kv(n0.cmd('STATS'))['current_lsn'] == previous_lsn + 1 and
           n1.cmd(f"QUERY_STATUS 0 {empty['local']}") == 'FOUND ABORTED 0',
-          'abort with no locks or installed writes persists exactly one decision record')
+          'abort with no locks or installed writes enqueues exactly one decision record')
+
+    # Persist a migrated, uncommitted version, then lose the acknowledged abort.
+    doomed = begin(n0)
+    write(n0, doomed, T, key0, 31)
+    n1.cmd(f'FETCH_X_MAIN {T} {key0}')
+    n0.cmd('PAUSE_FLUSH')
+    n0.cmd('FLUSH')
+    prior = parse_kv(n0.cmd('STATS'))['persisted_lsn']
+    abort(n0, doomed)
+    check(parse_kv(n0.cmd('STATS'))['persisted_lsn'] == prior and
+          n1.cmd(f"QUERY_STATUS 0 {doomed['local']}") == 'FOUND ABORTED 0',
+          'migrated writer reports abort before WAL flush')
+    for child in children.values():
+        os.killpg(child.pid, signal.SIGKILL)
+    for child in children.values():
+        child.wait(timeout=15)
+    children.clear()
+    n0.close()
+    n1.close()
+    n0, n1 = start_cluster()
+    check(n0.cmd(f"LOCAL_STATUS 0 {empty['local']}") == 'FOUND ABORTED 0' and
+          n0.cmd(f"LOCAL_STATUS 0 {doomed['local']}") == 'UNKNOWN',
+          'only the flushed abort retains its exact outcome after restart')
+    probe = begin(n1)
+    check(read(n1, probe, T, key0) == 30, 'recovery undoes the migrated version')
+    write(n1, probe, T, key0, 32)
+    commit(n1, probe)
 
     # Shutdown both compute nodes together: the remote meta barrier needs both.
     shutdown = {}

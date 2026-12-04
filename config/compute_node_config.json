@@ -46,12 +46,14 @@
     "remote_compute_node_ips": [
       "127.0.0.2",
       "127.0.0.3",
-      "127.0.0.4"
+      "127.0.0.4",
+      "127.0.0.5"
     ],
     "remote_compute_node_port": [
       28688,
       28689,
-      28690
+      28690,
+      28691
     ]
   },
   "remote_server_nodes": {

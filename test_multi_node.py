@@ -9,12 +9,15 @@ import json
 import shlex
 import subprocess
 import threading
+import copy
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import logging
 import hashlib
 from pathlib import Path
 from tools.benchmark.report import (MVCC_COMPUTE_TIMINGS, MVCC_STORAGE_TIMINGS, MVCC_COUNT_KEYS,
                                     MVCC_NS_KEYS, UNDO_ACTIVITY, redact, fingerprint,
-                                    write_stats, write_comparison)
+                                    write_stats)
 import csv
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
@@ -41,17 +44,17 @@ undo_buffer_pool_size_pages = None  # 默认 1_310_720 页（5 GiB）
 # 按 bench_names 的顺序跑负载，每组参数按 modes 顺序跑完。
 modes = ['mix', '2pc-cornus', 'lazy']
 bench_names = ['ycsb', 'smallbank', 'tatp', 'tpcc']
-thread_num = 12
+thread_num = 10
 # YCSB 按每笔事务的操作数分配读写，SmallBank 按事务类型分配读写。
-write_txn_ratios = [0.9, 0.5, 0.0]
-local_ratios = [0.9 , 0.5 , 0.1]
+write_txn_ratios = [0.9, 0.6, 0.3, 0.0]
+local_ratios = [0.9, 0.6, 0.3, 0.0]
 use_zipfian = True
-zipfian_theta = [0.85 , 0.95]
+zipfian_theta = [0.95, 0.85, 0.60]
 id_reuse_probs = [0.9, 0.5, 0.0]  # YCSB / SmallBank 记录 ID 复用概率；None = 沿用各自 JSON
 id_reuse_window_size = 64         # 每个 worker 的 ID 复用窗口容量（LRU 中保留的不同 ID 数）
 tx_hot_list = [90 , 50 , 10]  #热点访问比例
 hybrid_skew_thresholds = [0.2]   # mix 模式下判断是否走 2PC 的偏斜阈值
-hot_key_top_ns = [100]           # 热点 key 统计 Top-N
+hot_key_top_ns = [400]           # 热点 key 统计 Top-N
 # count 模式下，每个工作线程的事务尝试数；time 模式忽略此上限。
 attempt_num_by_bench = {
     "ycsb":10000,
@@ -60,19 +63,18 @@ attempt_num_by_bench = {
     "tatp": 10000,
     "sysbench": 10000,
 }
-# 为了避免存储端一次性元信息发送的监听被并发连接挤爆，分节点顺序错峰启动
-handshake_stagger_sec = 1
-
-# 集群地址默认取自 compute_node_config.json。机器专用的地址和 SSH 凭据可以放在仓库外。
-workspace = str(Path(__file__).resolve().parent)
-site_ssh_path = Path.home() / '.config/hybrid-cloud-mp/aliyun-ssh.json'
-site_ssh = json.loads(site_ssh_path.read_text()) if site_ssh_path.is_file() else {}
-isolated_workspace = os.environ.get('HYBRID_BENCHMARK_WORKSPACE') or site_ssh.get('ISOLATED_WORKSPACE')
-use_isolated_workspace = bool(isolated_workspace and Path(isolated_workspace).expanduser().resolve() == Path(workspace))
-cluster_config = json.loads((Path(workspace) / 'config/compute_node_config.json').read_text())
-compute_server_hostnames = site_ssh.get('COMPUTE_HOSTS', cluster_config['remote_compute_nodes']['remote_compute_node_ips'])
-remote_server_host = site_ssh.get('REMOTE_HOST', cluster_config['remote_server_nodes']['remote_server_node_ips'][0])
+# 集群地址：直接在这里填各台机器，按列表顺序分配计算节点编号 0、1、2、3。
+# storage_pool 和 remote_node 同机部署；运行时自动把这些地址写进各节点的 JSON。
+# 新增节点时，还要在 config/compute_node_config.json 的 remote_compute_node_port 里补一个端口。
+compute_server_hostnames = ['172.16.0.118', '172.16.0.119', '172.16.0.120', '172.16.0.121']
+remote_server_host = '172.16.0.114'  # storage_pool 和 remote_node 所在的机器
 use_rdma = False
+
+workspace = str(Path(__file__).resolve().parent)
+# 隔离压测运行目录：本仓库在这个路径下运行时，每个 case 使用临时目录和临时数据库，跑完清理。
+# 换机器时改成对应路径；也可用 HYBRID_BENCHMARK_WORKSPACE 覆盖。
+isolated_workspace = os.environ.get('HYBRID_BENCHMARK_WORKSPACE', '/data/workspace/Hybrid_Cloud_MP')
+use_isolated_workspace = bool(isolated_workspace and Path(isolated_workspace).expanduser().resolve() == Path(workspace))
 
 remote_workspace = '/usr/local/exper/Hybrid_Cloud_MP'
 remote_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build'
@@ -80,6 +82,8 @@ remote_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build'
 result_root_name = os.environ.get('RESULT_ROOT', 'result_1124')
 
 compute_server_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build/compute_server'
+site_ssh_path = Path.home() / '.config/hybrid-cloud-mp/aliyun-ssh.json'
+site_ssh = json.loads(site_ssh_path.read_text()) if site_ssh_path.is_file() else {}
 compute_default_ssh_port = int(os.environ.get('COMPUTE_SSH_PORT', 22))
 compute_default_ssh_user = os.environ.get('COMPUTE_SSH_USER', 'root')
 compute_default_ssh_passwd = os.environ.get('COMPUTE_SSH_PASS', site_ssh.get('COMPUTE_SSH_PASS'))
@@ -124,6 +128,10 @@ def load_compute_config():
         config_data['undo_buffer_pool_size_pages'] = undo_buffer_pool_size_pages
     config_data['use_rdma'] = use_rdma
     config_data['remote_compute_nodes']['remote_compute_node_ips'] = list(compute_server_hostnames)
+    compute_ports = config_data['remote_compute_nodes'].get('remote_compute_node_port', [])
+    if len(compute_ports) != len(compute_server_hostnames):
+        raise ValueError(f'remote_compute_node_port has {len(compute_ports)} entries, '
+                         f'but {len(compute_server_hostnames)} compute hosts are configured')
     config_data['remote_server_nodes']['remote_server_node_ips'] = [remote_server_host]
     config_data['remote_storage_nodes']['remote_storage_node_ips'] = [remote_server_host]
     return config_data
@@ -172,6 +180,7 @@ def run_settings():
                               capture_output=True, text=True).stdout.strip() or 'unknown'
     return dict(config=config, code_revision=revision, source_fingerprint=source.hexdigest(),
                 storage_final_replay='snapshot',
+                storage_prewarm_replay='overlap' if use_isolated_workspace else 'drain',
                 modes=modes, bench_names=bench_names, thread_num=thread_num,
                 local_ratios=local_ratios, write_txn_ratios=write_txn_ratios,
                 use_zipfian=use_zipfian, zipfian_theta=zipfian_theta, tx_hot_list=tx_hot_list,
@@ -392,29 +401,60 @@ def set_commit_variant(config, mode):
     config['local_compute_node']['cornus_prepare_commit'] = int(variant == '2pc-cornus-opt')
 
 
-def distribute_config_to_node(client, mode):
-    configs = ['smallbank_config.json', 'tpcc_config.json', 'ycsb_config.json', 'tatp_config.json', 'sysbench_config.json', 'compute_node_config.json' , 'storage_node_config.json' , 'remote_server_config.json']
-    remote_cfg_dir = os.path.join(remote_workspace, 'config')
-    ssh_exec(client, [f"mkdir -p {remote_cfg_dir}"], verbose=False)
-    sftp = client.open_sftp()
-    try:
-        for cfg in configs:
-            remote_cfg = os.path.join(remote_cfg_dir, cfg)
-            if cfg == 'compute_node_config.json':
-                with sftp.open(remote_cfg, 'w') as out:
-                    config = redact(load_compute_config())
-                    config['local_compute_node']['txn_system'] = {
-                        'eager': 0, 'lazy': 1, '2pc': 2, '2pc-cornus': 2, '2pc-cornus-opt': 2,
-                        'single': 3, 'mix': 4}[mode]
-                    set_commit_variant(config, mode)
-                    out.write(json.dumps(config, indent=2) + '\n')
-                continue
-            local_cfg = os.path.join(workspace, 'config', cfg)
-            if not os.path.exists(local_cfg):
-                raise FileNotFoundError(local_cfg)
-            sftp.put(local_cfg, remote_cfg)
-    finally:
-        sftp.close()
+def case_configs(configs, case, mode, node):
+    # Build final files from the immutable plan snapshot. Storage keeps its
+    # dataset configuration, compute nodes get their own workload parameters.
+    files = copy.deepcopy(configs)
+    compute = files['compute_node_config.json']
+    local = compute['local_compute_node']
+    local['txn_system'] = {'eager': 0, 'lazy': 1, '2pc': 2, '2pc-cornus': 2,
+                           '2pc-cornus-opt': 2, 'single': 3, 'mix': 4}[mode]
+    set_commit_variant(compute, mode)
+    if node is None:
+        return files
+    local['machine_id'] = node
+    for key in ('run_mode', 'run_seconds', 'prewarm_seconds'):
+        local['benchmark_' + key] = case[key]
+    for key in ('hybrid_skew_threshold', 'hot_key_top_n'):
+        compute[key] = case[key]
+    bench = case['workload']
+    workload = files[bench + '_config.json'][bench]
+    workload['attempted_num'] = case['attempts']
+    workload['use_zipfian'] = int(case['access_pattern'] == 'theta')
+    if workload['use_zipfian']:
+        workload['zipf_theta'] = case['pattern_value']
+    elif bench != 'tpcc':
+        field = {'smallbank': 'num_hot_rate', 'ycsb': 'TX_HOT'}.get(bench, 'hot_percent')
+        workload[field] = int(case['pattern_value'])
+    if bench == 'tatp':
+        workload['key_distribution'] = 'system'
+    for key in ('id_reuse_prob', 'id_reuse_window_size'):
+        if case.get(key) is not None:
+            workload[key] = case[key]
+    return files
+
+
+def distribute_case_configs(configs, case, mode):
+    endpoints = list(zip(compute_server_hostnames, compute_server_ports,
+                         compute_server_usernames, compute_server_passwords))
+    targets = [(endpoint, i) for i, endpoint in enumerate(endpoints)]
+    storage = (remote_server_host, remote_server_port, remote_server_user, remote_server_passwd)
+    if not any(endpoint[:2] == storage[:2] for endpoint in endpoints):
+        targets.append((storage, None))
+
+    def upload(target):
+        endpoint, node = target
+        directory = os.path.join(remote_workspace, 'config')
+        with closing(ssh_client(*endpoint)) as client:
+            ssh_exec(client, [f"mkdir -p {shlex.quote(directory)}"], verbose=False)
+            with client.open_sftp() as sftp:
+                for name, config in case_configs(configs, case, mode, node).items():
+                    with sftp.open(os.path.join(directory, name), 'w') as out:
+                        out.write(json.dumps(config, indent=2) + '\n')
+
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        list(pool.map(upload, targets))
+
 
 def rebuild_compute_server(client, build_dir):
     cmds = [
@@ -486,13 +526,18 @@ def check_case_space(*directories):
             check_space(directory)
 
 
-def wait_remote_services_ready(client, storage_log, remote_log, timeout_sec=180, poll_interval_sec=1):
+def wait_remote_services_ready(client, storage_log, remote_log, timeout_sec=180, poll_interval_sec=1,
+                               reuse_wal_files=False):
     storage_keyword = "Storage Server Start Over , Ready For Connect...."
     remote_keyword = "Remote Server Started at port 31508"
     deadline = time.time() + timeout_sec
     last_report_ts = time.time()
+    claim_deadline = time.monotonic() + 30
     while time.time() < deadline:
         check_case_space(Path(storage_log).parent)
+        if reuse_wal_files and time.monotonic() >= claim_deadline:
+            from tools.benchmark.aliyun_runtime import check_wal_writer
+            check_wal_writer(Path(storage_log).parent)
         storage_ready = remote_file_contains(client, storage_log, storage_keyword)
         remote_ready = remote_file_contains(client, remote_log, remote_keyword)
         if storage_ready and remote_ready:
@@ -536,7 +581,10 @@ def launch_remote_background(cmd, name):
 
 # 启动 remote_sver 和 storage_server
 def start_remote_services_checked(client, primary_build_dir, workload_name, fallback_build_dir=None,
-                                  wal_batch_trace=None, final_replay='drain'):
+                                  wal_batch_trace=None, final_replay='drain', reuse_wal_files=False,
+                                  prewarm_replay='drain'):
+    if reuse_wal_files and not isolated_runtime:
+        raise ValueError('WAL reuse requires the isolated benchmark runtime')
     if not isolated_runtime:
         ssh_exec(client, ["pkill -f remote_node"], verbose=True)
         ssh_exec(client, ["pkill -f storage_pool"], verbose=True)
@@ -551,12 +599,17 @@ def start_remote_services_checked(client, primary_build_dir, workload_name, fall
 
     if final_replay not in ('snapshot', 'drain'):
         raise ValueError(f'Unknown storage shutdown policy: {final_replay}')
-    storage_program = ['env', f'HYBRID_BENCHMARK_SKIP_FINAL_REPLAY={int(final_replay == "snapshot")}']
+    if prewarm_replay not in ('drain', 'overlap') or (prewarm_replay == 'overlap' and not isolated_runtime):
+        raise ValueError('Replay overlap requires an isolated benchmark')
+    storage_program = ['env', f'HYBRID_BENCHMARK_OVERLAP_REPLAY={int(prewarm_replay == "overlap")}', f'HYBRID_BENCHMARK_SKIP_FINAL_REPLAY={int(final_replay == "snapshot")}']
     if wal_batch_trace is not None:
         storage_program.append(f'HYBRID_WAL_BATCH_TRACE={wal_batch_trace}')
     storage_program.extend(['./storage_pool', workload_name])
+    if reuse_wal_files:
+        storage_program.append('--reuse-wal-files')
+    cleanup = '' if reuse_wal_files else 'rm -f LOG_FILE LOG_FILE_[0-9]* && '
     storage_start = (f"cd {shlex.quote(primary_build_dir + '/storage_server')} && "
-                     f"rm -f LOG_FILE LOG_FILE_[0-9]* && nohup {shlex.join(storage_program)} "
+                     f"{cleanup}nohup {shlex.join(storage_program)} "
                      f"> {shlex.quote(storage_log)} 2>&1 < /dev/null &")
     cmd_storage = shlex.join(['bash', '-lc', storage_start])
     cmd_remote = (
@@ -570,7 +623,6 @@ def start_remote_services_checked(client, primary_build_dir, workload_name, fall
 
     logging.info("Launching storage_pool ...")
     storage_started = launch_remote_background(cmd_storage, "storage_pool")
-    time.sleep(1)
     logging.info("Launching remote_node ...")
     remote_started = launch_remote_background(cmd_remote, "remote_node")
     if not storage_started or not remote_started:
@@ -582,6 +634,7 @@ def start_remote_services_checked(client, primary_build_dir, workload_name, fall
         client,
         storage_log,
         remote_log,
+        reuse_wal_files=reuse_wal_files,
         timeout_sec=1800  # Increase timeout to 30 minutes for large data generation
     )
 
@@ -681,8 +734,9 @@ def collect_compute_debug_snapshot(client, build_dir):
 
 def start_compute_blocking(client, build_dir, args, log_path, compute_output, cancel_event=None):
     compute_dir = os.path.join(build_dir, "compute_server")
+    trace = "HYBRID_TRACE_YES=1 " if os.getenv("HYBRID_TRACE_YES") == "1" else ""
     inner = (f"set -o pipefail; cd {shlex.quote(compute_dir)} && "
-             f"./compute_server {args} 2>&1 | tee {shlex.quote(log_path)}")
+             f"{trace}./compute_server {args} 2>&1 | tee {shlex.quote(log_path)}")
     stdin, stdout, stderr = client.exec_command('bash -lc ' + shlex.quote(inner))
     out_buf, err_buf = deque(maxlen=256), deque(maxlen=256)
     pending_line = ''
@@ -747,6 +801,9 @@ def fetch_node_results(client, node_idx, result_base_dir, build_dir, header=None
     except Exception as e:
         raise FileNotFoundError(f"fetch node{node_idx} result failed: {rp1}") from e
 
+    if os.getenv("HYBRID_TRACE_YES") == "1":
+        for name in ("yes_participants.bin", "yes_replies.bin"):
+            sftp_get(client, f"{build_dir}/compute_server/{name}", os.path.join(node_dir, name))
     if 'stats_page_hold_completed_count' in read_kv(lp1):
         sftp_get(client, f"{build_dir}/compute_server/page_hold.tsv",
                  os.path.join(node_dir, 'page_hold.tsv'))
@@ -913,112 +970,6 @@ def update_hot_rate(client, bench_name, hot_rate):
         data[section][key] = int(hot_rate)
     
     tmp_remote = os.path.join(remote_workspace, 'config', f'.{cfg_name}.tmp')
-    wf = sftp.open(tmp_remote, 'w')
-    wf.write(json.dumps(data, indent=2))
-    wf.flush()
-    wf.close()
-    sftp.close()
-    ssh_exec(client, [f"mv {tmp_remote} {remote_cfg}"], verbose=False)
-
-def update_access_pattern(client, bench_name, use_zipfian_mode, pattern_value, id_reuse_prob=None,
-                          id_reuse_window_size=None):
-    if bench_name == "smallbank":
-        cfg_name = "smallbank_config.json"
-        section = "smallbank"
-        hot_key = "num_hot_rate"
-    elif bench_name == "ycsb":
-        cfg_name = "ycsb_config.json"
-        section = "ycsb"
-        hot_key = "TX_HOT"
-    elif bench_name in ("tatp", "sysbench", "tpcc"):
-        cfg_name = f"{bench_name}_config.json"
-        section = bench_name
-        hot_key = "hot_percent"
-    else:
-        return
-
-    remote_cfg = os.path.join(remote_workspace, 'config', cfg_name)
-    with client.open_sftp() as sftp:
-        with sftp.open(remote_cfg) as source:
-            data = json.loads(source.read())
-        workload = data[section]
-        workload["use_zipfian"] = int(use_zipfian_mode)
-        if id_reuse_prob is not None:
-            workload["id_reuse_prob"] = id_reuse_prob
-        if id_reuse_window_size is not None:
-            workload["id_reuse_window_size"] = int(id_reuse_window_size)
-        if section == "tatp":
-            workload["key_distribution"] = "system"
-        if use_zipfian_mode:
-            workload["zipf_theta"] = float(pattern_value)
-        elif bench_name != "tpcc":
-            workload[hot_key] = int(pattern_value)
-        tmp_remote = os.path.join(remote_workspace, 'config', f'.{cfg_name}.tmp')
-        with sftp.open(tmp_remote, 'w') as target:
-            target.write(json.dumps(data, indent=2))
-    stdin, stdout, stderr = client.exec_command(shlex.join(['mv', tmp_remote, remote_cfg]))
-    with stdin, stdout, stderr:
-        if stdout.channel.recv_exit_status() != 0:
-            raise RuntimeError(f'Failed to install {cfg_name}: {stderr.read().decode().strip()}')
-
-def update_attempt_num(client, bench_name, attempt_num):
-    if bench_name == "smallbank":
-        cfg_name = "smallbank_config.json"
-        section = "smallbank"
-        key = "attempted_num"
-    elif bench_name == "ycsb":
-        cfg_name = "ycsb_config.json"
-        section = "ycsb"
-        key = "attempted_num"
-    elif bench_name in ("tpcc", "tatp", "sysbench"):
-        cfg_name = f"{bench_name}_config.json"
-        section = bench_name
-        key = "attempted_num"
-    else:
-        return
-        
-    remote_cfg = os.path.join(remote_workspace, 'config', cfg_name)
-    sftp = client.open_sftp()
-    
-    try:
-        rf = sftp.open(remote_cfg, 'r')
-        content = rf.read().decode('utf-8')
-        rf.close()
-    except Exception:
-        sftp.close()
-        return
-        
-    data = json.loads(content)
-    if section in data:
-        data[section][key] = int(attempt_num)
-    
-    tmp_remote = os.path.join(remote_workspace, 'config', f'.{cfg_name}.tmp')
-    wf = sftp.open(tmp_remote, 'w')
-    wf.write(json.dumps(data, indent=2))
-    wf.flush()
-    wf.close()
-    sftp.close()
-    ssh_exec(client, [f"mv {tmp_remote} {remote_cfg}"], verbose=False)
-
-def update_remote_compute_config(client, machine_id, hybrid_skew_threshold=None, hot_key_top_n=None, run_case=None, mode=None):
-    remote_cfg = os.path.join(remote_workspace, 'config', 'compute_node_config.json')
-    sftp = client.open_sftp()
-    rf = sftp.open(remote_cfg, 'r')
-    content = rf.read().decode('utf-8')
-    rf.close()
-    data = json.loads(content)
-    if 'local_compute_node' not in data:
-        data['local_compute_node'] = {}
-    data['local_compute_node']['machine_id'] = int(machine_id)
-    set_commit_variant(data, mode)
-    if run_case:
-        for key in ('run_mode', 'run_seconds', 'prewarm_seconds'):
-            data['local_compute_node']['benchmark_' + key] = run_case[key]
-    if hybrid_skew_threshold is not None:
-        data['hybrid_skew_threshold'] = float(hybrid_skew_threshold)
-    if hot_key_top_n is not None:
-        data['hot_key_top_n'] = int(hot_key_top_n)
-    tmp_remote = os.path.join(remote_workspace, 'config', '.compute_node_config.json.tmp')
     wf = sftp.open(tmp_remote, 'w')
     wf.write(json.dumps(data, indent=2))
     wf.flush()
@@ -1203,7 +1154,7 @@ def write_case_stats(directory, metadata):
                 summary.write(f"{key}={value if value is not None else 'N/A'}\n")
         logging.info("\n%s", timing)
 
-    write_stats(directory, metadata, on_mvcc_timing=show_mvcc_timing)
+    return write_stats(directory, metadata, on_mvcc_timing=show_mvcc_timing)
 
 
 def write_summary(result_base_dir, summary_tuple, header=None):
@@ -1260,19 +1211,8 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     combo_dir = str(plan.result_path(result_dir, case, mode))
     build_dir = remote_build_dir
     logging.info(f"Set Account Success for {bench_name}")
-    try:
-        cfg_clients = [ssh_client(h, compute_server_ports[i], compute_server_usernames[i], compute_server_passwords[i]) for i, h in enumerate(compute_server_hostnames)]
-        rs_client = ssh_client(remote_server_host, remote_server_port , remote_server_user, remote_server_passwd)
-    except Exception:
-        logging.error("SSH connect failed; check credentials or REMOTE_* env vars.")
-        raise
-    cfg_clients.append(rs_client)
-
-    for c in cfg_clients:
-        distribute_config_to_node(c, mode)
-        # rebuild_compute_server(c, build_dir)
-        c.close()
-    logging.info("Config Transfer And Build Over")
+    distribute_case_configs(settings['config'], case, mode)
+    logging.info("Case configuration installed on all nodes")
 
     # 重新连接 rs_client 用于启动服务
     try:
@@ -1282,8 +1222,10 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
         raise
     # 启动 remote_server 和 storage_server
     final_replay = settings.get('storage_final_replay', 'drain')
+    prewarm_replay = settings.get('storage_prewarm_replay', 'drain')
     ok = start_remote_services_checked(rs_client, remote_build_dir, bench_name,
-                                       wal_batch_trace=wal_batch_trace, final_replay=final_replay)
+                                       wal_batch_trace=wal_batch_trace, final_replay=final_replay, prewarm_replay=prewarm_replay,
+                                       reuse_wal_files=settings.get('reuse_wal_files', False))
     logging.info("Start Remote Over")
     rs_client.close()
     if not ok:
@@ -1299,25 +1241,13 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     cancel_event = threading.Event()
     def run_node(i, host, port, out_dir):
         try:
-            remote_client = ssh_client(remote_server_host, remote_server_port, remote_server_user, remote_server_passwd)
-            ok_storage = check_service_running(remote_client, "storage_pool")
-            ok_remote = check_service_running(remote_client, "remote_node")
-            remote_client.close()
-            if (not ok_remote or not ok_storage):
-                raise RuntimeError("try to starting computeserver , but remote not ok")
-
             client = ssh_client(host, port, compute_server_usernames[i], compute_server_passwords[i])
             try:
                 ensure_compute_killed(client)
                 remove_remote_compute_outputs(client, build_dir)
-                update_remote_compute_config(client, i, hybrid_skew_threshold=hybrid_skew_threshold, hot_key_top_n=hot_key_top_n, run_case=case, mode=mode)
-                update_access_pattern(client, bench_name, use_zipfian, pattern_value, reuse_prob, reuse_window)
-                update_attempt_num(client, bench_name, current_attempt_num)
-
                 execution_mode = '2pc' if mode in ('2pc-cornus', '2pc-cornus-opt') else mode
                 args = f"{bench_name} {execution_mode} {thread_num} {write_txn_ratio} {local_ratio} {i}"
                 log_path = f"{build_dir}/compute_server/compute_server_{i}.out"
-                time.sleep(handshake_stagger_sec * (i))
                 logging.info(f"Starting ComputeServer , hostname = {host} , args = {args}")
                 node_dir = Path(out_dir, f'node{i}')
                 node_dir.mkdir(parents=True, exist_ok=True)
@@ -1369,6 +1299,9 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
                 while t.is_alive():
                     t.join(timeout=1)
                     check_case_space(build_dir, combo_dir)
+                    if settings.get('reuse_wal_files'):
+                        from tools.benchmark.aliyun_runtime import check_wal_writer
+                        check_wal_writer(Path(build_dir) / 'storage_server')
         except BaseException:
             cancel_event.set()
             for t in threads:
@@ -1380,6 +1313,8 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
 
     fetch_storage_stats(combo_dir, build_dir)
     storage_stats = read_kv(Path(combo_dir, 'storage', 'storage_timing_stats.txt'))
+    if storage_stats.get('storage_prewarm_replay_policy') != prewarm_replay:
+        raise RuntimeError(f'Storage did not confirm the planned {prewarm_replay} prewarm policy')
     if 'storage_final_replay' in settings and storage_stats.get('storage_final_replay_policy') != final_replay:
         raise RuntimeError(f'Storage did not confirm the planned {final_replay} shutdown in {combo_dir}')
     compute_config = settings['config']['compute_node_config.json']
@@ -1527,7 +1462,7 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
 
     local_config = compute_config['local_compute_node']
     metadata = dict(combo_header, status='complete', mvcc_commit_protocol=protocol, case_name=combo_dir_name,
-                    storage_final_replay=final_replay,
+                    storage_final_replay=final_replay, storage_prewarm_replay=prewarm_replay,
                     case_fingerprint=fingerprint(case), planned_case=case,
                     run_mode=case['run_mode'], run_seconds=case['run_seconds'], prewarm_seconds=case['prewarm_seconds'],
                     attempts_per_thread=current_attempt_num,
@@ -1537,11 +1472,11 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
                     run_fingerprint=run_fingerprint,
                     code_revision=settings['code_revision'],
                     source_fingerprint=settings['source_fingerprint'])
-    write_case_stats(combo_dir, metadata)
+    overview = write_case_stats(combo_dir, metadata)
     if not isolated_runtime:
         plan.atomic_json(Path(combo_dir, 'metadata.json'), metadata)
-    cleanup_compute_logs_all_nodes(build_dir)
-    return metadata
+        cleanup_compute_logs_all_nodes(build_dir)
+    return metadata, overview
 
 
 class BenchmarkPlan:
@@ -1736,17 +1671,14 @@ class BenchmarkPlan:
                 old.unlink()
 
     @staticmethod
-    def write_status(root, cases, run_fingerprint):
+    def write_status(root, cases, statuses):
         out = io.StringIO()
         writer = csv.writer(out, delimiter='\t', lineterminator='\n')
         writer.writerow(('case_id', 'workload', 'mode', 'status', 'directory'))
         for case in cases:
             for mode in case['modes']:
-                directory = BenchmarkPlan.result_path(root, case, mode)
-                status = BenchmarkPlan.manifest(directory).get('status', 'pending')
-                if status == 'complete' and (not BenchmarkPlan.complete(root, case, mode, run_fingerprint)):
-                    status = 'incomplete'
-                writer.writerow((case['case_id'], case['workload'], mode, status, str(directory.relative_to(root))))
+                status = statuses.get((case['case_id'], mode), 'pending')
+                writer.writerow((case['case_id'], case['workload'], mode, status, case['directory'] + '/' + mode))
         BenchmarkPlan.atomic_text(Path(root) / 'case_status.tsv', out.getvalue())
 
     @staticmethod
@@ -1766,7 +1698,7 @@ plan = BenchmarkPlan
 
 
 def parse_options(argv=None):
-    parser = argparse.ArgumentParser(description='Persist a case plan, execute it, or resume interrupted cases.')
+    parser = argparse.ArgumentParser(description='Plan or execute a fresh benchmark run.')
     parser.add_argument('--workloads', nargs='+', choices=tuple(attempt_num_by_bench),
                         help='workloads for a new plan (defaults to bench_names)')
     parser.add_argument('--id-reuse-probs', '--id-reuse-prob', type=float, nargs='+',
@@ -1775,113 +1707,99 @@ def parse_options(argv=None):
                         help='worker ID reuse window capacity for YCSB/SmallBank (positive integer)')
     parser.add_argument('--plan-only', action='store_true', help='save case_plan.tsv/md without deployment or SSH')
     parser.add_argument('--dry-run', action='store_true', help='print the plan without running or writing files')
+    parser.add_argument('--reuse-wal-files', action='store_true',
+                        help='reuse WAL capacity across modes/cases in one isolated run. '
+                             'No crash recovery: interrupted modes restart from fresh data.')
     parser.add_argument('--drain-storage-replay', action='store_true',
                         help='wait for final WAL replay and sync data pages for on-disk verification')
     parser.add_argument('--trace-wal', action='store_true', help='save storage WAL batch timings in the isolated benchmark runtime')
     parser.add_argument('--result-dir', type=Path, help='directory for a NEW plan; must not already exist')
-    parser.add_argument('--resume-result-dir', type=Path, default=os.environ.get('RESUME_FROM'),
-                        help='reuse an existing case_plan.tsv and skip verified completed modes')
-    parser.add_argument('--resume-from-case', type=int, default=1, help='start at this case ID (inclusive)')
-    parser.add_argument('--rerun-completed', action='store_true', help='rerun completed modes in the selected range')
+    parser.add_argument('--drain-prewarm-replay', action='store_true',
+                        help='wait for prewarm replay before measurement (old benchmark baseline)')
+    parser.add_argument('--case-ids', type=int, nargs='+', help='run only these case IDs in a new directory')
     parser.add_argument('--run-mode', choices=('count', 'time'), help='count: attempts per worker; time: run seconds per node')
     parser.add_argument('--run-seconds', type=float, help='seconds to run each node in time mode')
     args = parser.parse_args(argv)
-    if args.resume_from_case < 1:
-        parser.error('--resume-from-case must be positive')
-    if args.result_dir and args.resume_result_dir:
-        parser.error('--result-dir and --resume-result-dir are mutually exclusive')
-    if args.id_reuse_probs is not None and args.resume_result_dir:
-        parser.error('Resume uses the ID reuse probabilities in the saved plan')
-    if args.id_reuse_window_size is not None:
-        if args.id_reuse_window_size < 1:
-            parser.error('--id-reuse-window-size must be a positive integer')
-        if args.resume_result_dir:
-            parser.error('Resume uses the ID reuse window size in the saved plan')
+    if args.case_ids is not None:
+        if any(case_id < 1 for case_id in args.case_ids):
+            parser.error('--case-ids must be positive')
+        args.case_ids = list(dict.fromkeys(args.case_ids))
+    if args.id_reuse_window_size is not None and args.id_reuse_window_size < 1:
+        parser.error('--id-reuse-window-size must be a positive integer')
     return args
 
 
 def prepare_plan(args, current):
-    if args.resume_result_dir:
-        root = Path(args.resume_result_dir).resolve()
-        saved_path = root / 'config.json'
-        if not saved_path.is_file():
-            saved_path = root / 'run.json'  # Existing plans created before the rename.
-        if not saved_path.is_file() or not (root / 'case_plan.tsv').is_file():
-            raise ValueError('Cannot resume: config.json and case_plan.tsv are required')
-        saved = json.loads(saved_path.read_text())
-        cases = plan.read_plan(root)
-        if saved.get('plan_fingerprint') != fingerprint(cases):
-            raise ValueError('Saved case plan changed; create a new plan')
-        if saved.get('config') != current['config'] or saved.get('source_fingerprint') != current['source_fingerprint']:
-            raise ValueError('Source or base config differs from the saved plan; restore it or create a new plan')
-        return root, cases, saved, saved['run_fingerprint']
     cases = plan.generate(current, len(compute_server_hostnames))
     root = (args.result_dir or Path(workspace, result_root_name,
             'benchmark_results_' + time.strftime('%Y%m%d_%H%M%S', time.localtime()))).resolve()
-    run_fingerprint = fingerprint(dict(config=current['config'], source=current['source_fingerprint'],
-                                       cases=cases, storage_final_replay=current['storage_final_replay']))
+    identity = dict(config=current['config'], source=current['source_fingerprint'],
+                    cases=cases, storage_final_replay=current['storage_final_replay'],
+                    storage_prewarm_replay=current['storage_prewarm_replay'])
+    if current.get('reuse_wal_files'):
+        identity['reuse_wal_files'] = True
+    run_fingerprint = fingerprint(identity)
     saved = dict(current, plan_fingerprint=fingerprint(cases),
                  run_fingerprint=run_fingerprint)
     if not args.dry_run:
         root.mkdir(parents=True, exist_ok=False)
         plan.write_plan(root, cases)
         plan.atomic_json(root / 'config.json', saved)
-        plan.write_status(root, cases, run_fingerprint)
+        plan.write_status(root, cases, {})
     return root, cases, saved, run_fingerprint
 
 
 def main(argv=None):
     args = parse_options(argv)
     current = run_settings()
+    if args.reuse_wal_files:
+        current['reuse_wal_files'] = True
     if args.id_reuse_probs is not None:
         current['id_reuse_probs'] = args.id_reuse_probs
     if args.id_reuse_window_size is not None:
         current['id_reuse_window_size'] = args.id_reuse_window_size
+    if args.drain_prewarm_replay:
+        current['storage_prewarm_replay'] = 'drain'
     if args.drain_storage_replay:
-        if args.resume_result_dir:
-            raise ValueError('Resume uses the storage shutdown policy in the saved plan')
         current['storage_final_replay'] = 'drain'
     if args.trace_wal:
-        if args.resume_result_dir:
-            raise ValueError('Resume uses the WAL tracing setting in the saved plan')
         current['trace_wal_batches'] = True
     if args.workloads:
-        if args.resume_result_dir:
-            raise ValueError('Resume uses the workloads in the saved plan')
         current['bench_names'] = list(dict.fromkeys(args.workloads))
     for name in ('run_mode', 'run_seconds'):
         value = getattr(args, name)
         if value is not None:
-            if args.resume_result_dir:
-                raise ValueError('Resume uses the saved stop policy; overrides require a new plan')
             current[name] = value
     result_dir, cases, settings, run_fingerprint = prepare_plan(args, current)
-    if args.resume_from_case > len(cases):
-        raise ValueError('--resume-from-case exceeds the last case ID')
+    selected_ids = set(args.case_ids) if args.case_ids else None
+    if selected_ids is not None:
+        unknown = selected_ids - {case['case_id'] for case in cases}
+        if unknown:
+            raise ValueError(f'--case-ids not in the plan: {sorted(unknown)}')
+        logging.info('Selected case IDs: %s', sorted(selected_ids))
     logging.info('Case plan: %s (%d cases, %d mode executions)', result_dir / 'case_plan.tsv',
                  len(cases), sum(len(c['modes']) for c in cases))
     if args.dry_run:
         for case in cases:
-            print(f"{case['directory']}: {','.join(case['modes'])}")
+            if selected_ids is None or case['case_id'] in selected_ids:
+                print(f"{case['directory']}: {','.join(case['modes'])}")
         return
     with plan.execution_lock(result_dir), ExitStack() as deployment:
-        plan.write_status(result_dir, cases, run_fingerprint)
         if args.plan_only:
             logging.info('Plan saved; no deployment or SSH performed.')
             return
-        rerun = args.rerun_completed or os.environ.get('SKIP_COMPLETED', '1') == '0'
-        pending = [(c, m) for c in cases if c['case_id'] >= args.resume_from_case for m in c['modes']
-                   if rerun or not plan.complete(result_dir, c, m, run_fingerprint)]
-        write_comparison(result_dir)
-        if not pending:
-            logging.info('All selected cases are complete; no cluster changes needed.')
-            return
+        statuses = {}
+        rows = []
+        pending = [(c, m) for c in cases if selected_ids is None or c['case_id'] in selected_ids
+                   for m in c['modes']]
         node_count = len(compute_server_hostnames)
         if not node_count or any(len(v) != node_count for v in
                 (compute_server_ports, compute_server_usernames, compute_server_passwords)):
             raise ValueError('Compute SSH configuration does not match the planned nodes')
         if any(c['nodes'] != node_count for c, _ in pending):
             raise ValueError('Node count differs from the saved plan')
+        if settings.get('reuse_wal_files') and not use_isolated_workspace:
+            raise ValueError('--reuse-wal-files requires the isolated benchmark workspace')
         load_ssh_dependency()
         execute_case = run_case_mode
         if use_isolated_workspace:
@@ -1891,21 +1809,31 @@ def main(argv=None):
             bootstrap_cluster()
         for case, mode in pending:
             logging.info('Running case %03d/%03d, mode=%s', case['case_id'], len(cases), mode)
+            key = (case['case_id'], mode)
             plan.begin(result_dir, case, mode, run_fingerprint)
-            plan.write_status(result_dir, cases, run_fingerprint)
-            write_comparison(result_dir)
+            statuses[key] = 'running'
             try:
-                execute_case(result_dir, case, mode, settings, run_fingerprint)
+                plan.write_status(result_dir, cases, statuses)
+                _, overview = execute_case(result_dir, case, mode, settings, run_fingerprint)
                 if not plan.complete(result_dir, case, mode, run_fingerprint):
                     raise RuntimeError('Case output is incomplete or transaction counts do not match the plan')
+                # write_stats already computed this row. Only small, in-memory
+                # summaries are serialized again, never the historical raw data.
+                rows.append(overview)
+                table = io.StringIO()
+                writer = csv.DictWriter(table, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(sorted(rows, key=lambda row: row['source']))
+                plan.atomic_text(result_dir / 'comparison.csv', table.getvalue())
+                statuses[key] = 'complete'
                 logging.info('%s/%s done; see stats.log', case['directory'], mode)
             except BaseException as error:
                 status = 'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed'
+                statuses[key] = status
                 plan.set_state(result_dir, case, mode, run_fingerprint, status, type(error).__name__)
                 raise
             finally:
-                plan.write_status(result_dir, cases, run_fingerprint)
-                write_comparison(result_dir)
+                plan.write_status(result_dir, cases, statuses)
         logging.info('Selected cases completed; results: %s', result_dir)
 
 

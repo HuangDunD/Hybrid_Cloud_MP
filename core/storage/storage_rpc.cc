@@ -37,7 +37,22 @@ namespace storage_service{
             ::google::protobuf::Closure* done) {
         brpc::ClosureGuard done_guard(done);
         prepare_notifier_.Drain();
-        if (log_manager_->log_replay_) log_manager_->log_replay_->Drain();
+        // Workers are paused, WAL flushed and votes drained. Disposable
+        // benchmarks can keep replay running across the statistics boundary.
+        // Never change replay offsets, pending predecessors or per-page fences.
+        const char* setting = std::getenv("HYBRID_BENCHMARK_OVERLAP_REPLAY");
+        overlap_replay_ = sql_writer_count_ == 0 && setting && std::string(setting) == "1";
+        if (auto* replay = log_manager_->log_replay_) {
+            if (!overlap_replay_) {
+                const auto start = std::chrono::steady_clock::now();
+                replay->Drain();
+                reset_replay_wait_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count();
+            }
+            const auto read = replay->ReadBytes();
+            reset_unread_bytes_ = replay->DurableBytes() - read;
+            reset_pending_records_ = replay->PendingRecords();
+        }
         benchmark_stats::storage_undo_redo.Reset();
         benchmark_stats::storage_undo_validate.Reset();
         disk_manager_->ResetBenchmarkStats();
@@ -99,6 +114,10 @@ namespace storage_service{
         if (!out.is_open()) {
             return;
         }
+        out << "storage_prewarm_replay_policy=" << (overlap_replay_ ? "overlap" : "drain") << '\n'
+            << "storage_prewarm_replay_wait_ns=" << reset_replay_wait_ns_.load() << '\n'
+            << "storage_prewarm_unread_bytes=" << reset_unread_bytes_.load() << '\n'
+            << "storage_prewarm_pending_records=" << reset_pending_records_.load() << '\n';
         if (final_replay) {
             out << "storage_final_replay_policy=" << final_replay << '\n'
                 << "storage_final_replay_wait_ns=" << final_replay_ns << '\n';

@@ -27,6 +27,18 @@ public:
     static bool Fits(const twopc_service::PrepareRequest& r) {
         return r.ByteSizeLong() <= LOG_REPLAY_BUFFER_SIZE - kEnvelopeSize;
     }
+    // Bound the *durable* request before reserving a CTS or installing rows.
+    // Values disappear after stamped installs; physical IDs and refs may grow.
+    // Two int32 IDs, their tags and enclosing protobuf length varints fit in 32 B.
+    static bool FitsAfterInstall(const twopc_service::PrepareRequest& r) {
+        size_t bound = r.ByteSizeLong();
+        for (const auto& w : r.writes()) {
+            if (r.decision_rule() != twopc_service::PrepareRequest::LEGACY) bound -= w.value().size();
+            if (r.keys_only()) bound += 32;
+            if (r.has_mvcc() && w.undo().empty()) bound += undo::kRefBytes + 12;
+        }
+        return bound <= LOG_REPLAY_BUFFER_SIZE - kEnvelopeSize;
+    }
     const std::string& payload() const { return payload_; }
     void serialize(char* dest) const override {
         LogRecord::serialize(dest);
@@ -35,7 +47,7 @@ public:
         PutLE(dest + log_tot_len_ - 8, Checksum(dest, log_tot_len_ - 8), 8);
     }
     // Bounded decoder for replay and format checks; never reads an incomplete record.
-    bool Decode(const char* src, size_t available) {
+    bool Decode(const char* src, size_t available, twopc_service::PrepareRequest* parsed = nullptr) {
         if (available < kEnvelopeSize) return false;
         uint32_t length;
         memcpy(&length, src + OFFSET_LOG_TOT_LEN, sizeof(length));
@@ -50,6 +62,7 @@ public:
         if (log_type_ != LogType::PREPARED || log_tid_ != request.transaction_id() ||
             log_node_id_ != request.participant_node() || prev_lsn_ != INVALID_LSN) return false;
         payload_.assign(src + LOG_HEADER_SIZE + 4, payload_size);
+        if (parsed) parsed->Swap(&request);
         return true;
     }
     void deserialize(const char* src) override {

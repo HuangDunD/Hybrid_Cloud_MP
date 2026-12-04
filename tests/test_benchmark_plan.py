@@ -3,6 +3,7 @@ import contextlib
 import io
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import test_multi_node as bench
@@ -34,6 +35,43 @@ class IdReusePlanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bench.plan.write_plan(tmp, cases)
             self.assertEqual(bench.fingerprint(bench.plan.read_plan(tmp)), bench.fingerprint(cases))
+
+    def test_final_node_config_does_not_mutate_plan_or_other_nodes(self):
+        configs = dict(self.settings['config'], **{'compute_node_config.json': {'local_compute_node': {}}})
+        case = bench.plan.generate(dict(self.settings, id_reuse_probs=[0.9]), 2)[0]
+        a = bench.case_configs(configs, case, 'mix', 0)
+        b = bench.case_configs(configs, case, '2pc-cornus', 1)
+        self.assertEqual(configs['compute_node_config.json']['local_compute_node'], {})
+        self.assertEqual(a['compute_node_config.json']['local_compute_node']['machine_id'], 0)
+        self.assertEqual(b['compute_node_config.json']['local_compute_node']['txn_system'], 2)
+        self.assertEqual(a['ycsb_config.json']['ycsb']['id_reuse_prob'], 0.9)
+        self.assertEqual(a['ycsb_config.json']['ycsb']['zipf_theta'], 0.6)
+        self.assertEqual(configs['ycsb_config.json']['ycsb']['id_reuse_prob'], 0.25)
+
+    def test_only_current_result_is_checked_and_failed_mode_is_excluded(self):
+        settings = dict(self.settings, bench_names=['ycsb'], modes=['mix', 'lazy', '2pc-cornus'],
+                        source_fingerprint='test', storage_final_replay='snapshot',
+                        storage_prewarm_replay='overlap')
+        def execute(root, case, mode, settings, fingerprint):
+            return {}, {'source': mode, 'tps': 123}
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp) / 'new'
+            stack.enter_context(patch.multiple(bench, run_settings=lambda: settings.copy(),
+                use_isolated_workspace=False, load_ssh_dependency=lambda: None,
+                bootstrap_cluster=lambda: None, run_case_mode=execute, compute_server_hostnames=['host'],
+                compute_server_ports=[22], compute_server_usernames=['test'], compute_server_passwords=['']))
+            checks = stack.enter_context(patch.object(bench.plan, 'complete', side_effect=[True, True, False]))
+            stack.enter_context(patch('tools.benchmark.report.build_report', side_effect=AssertionError))
+            with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+                bench.main(['--result-dir', str(root)])
+            self.assertEqual([call.args[2] for call in checks.call_args_list], settings['modes'])
+            with (root / 'comparison.csv').open() as f:
+                self.assertEqual([r['source'] for r in csv.DictReader(f)], ['lazy', 'mix'])
+            with (root / 'case_status.tsv').open() as f:
+                self.assertEqual([r['status'] for r in csv.DictReader(f, delimiter='\t')],
+                                 ['complete', 'complete', 'failed'])
+            with self.assertRaises(FileExistsError):
+                bench.main(['--result-dir', str(root)])
 
     def test_legacy_plan_preserves_case_identity(self):
         for missing in [('id_reuse_window_size',), ('id_reuse_prob', 'id_reuse_window_size')]:

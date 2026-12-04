@@ -150,7 +150,7 @@ TPC-C 的仓库从 1 编号，节点号为 `(warehouse_id - 1) % ComputeNodeCoun
 
 性能压测默认在各计算节点完成事务和最终提交屏障后停止后台回放，并保存此时的存储统计。每轮的 `stats.log` 在 `storage_shutdown` 中记录收尾策略、耗时、未读取的 WAL 和等待前驱的记录数。需要校验最终数据页时，新建计划请加 `--drain-storage-replay`，等待 WAL 全量回放并同步数据页和 undo。断点续跑沿用计划中记录的策略。
 
-在压测主机编译 `storage_pool`、`remote_node` 和 `compute_server` 后，可以运行三节点正确性验收。用 `HYBRID_BENCHMARK_WORKSPACE` 指定使用隔离运行目录的仓库，也可以在该机的 `~/.config/hybrid-cloud-mp/aliyun-ssh.json` 中设置 `ISOLATED_WORKSPACE`。结果目录使用尚未创建的路径。
+在压测主机编译 `storage_pool`、`remote_node` 和 `compute_server` 后，可以运行三节点正确性验收。用 `HYBRID_BENCHMARK_WORKSPACE` 指定使用隔离运行目录的仓库（`test_multi_node.py` 顶部也默认写死了本机路径）。结果目录使用尚未创建的路径。
 
 ```bash
 HYBRID_BENCHMARK_WORKSPACE="$PWD" python3 tests/integration/run_native_oltp.py --result-dir result_oltp/check_01
@@ -172,6 +172,7 @@ HYBRID_BENCHMARK_WORKSPACE="$PWD" python3 tests/integration/run_native_oltp.py -
    - 修改 `"local_compute_node"` -> `"machine_num"` 为 `N`。
    - 在 `"remote_compute_nodes"` -> `"remote_compute_node_ips"` 列表中添加新节点 IP。
    - 在 `"remote_compute_nodes"` -> `"remote_compute_node_port"` 列表中添加新节点端口。
+   - 通过 `test_multi_node.py` 运行时，计算节点 IP 以脚本顶部的 `compute_server_hostnames` 为准，`remote_compute_node_ips` 会被运行时覆盖，只需同步补上端口。
 
 2. **`storage_node_config.json`**
    - 在 `"remote_compute_nodes"` -> `"compute_node_ips"` 列表中添加新节点 IP。

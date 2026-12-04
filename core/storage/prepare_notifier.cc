@@ -89,13 +89,9 @@ void DurablePrepareNotifier::ObserveDurableBatch(const std::string& bytes) {
         if (type == LogType::PREPARED) {
             const auto decode_start = benchmark_stats::NowNs();
             PreparedLogRecord record;
-            CHECK(record.Decode(bytes.data() + offset, length));
-            const auto parse_start = benchmark_stats::NowNs();
             twopc_service::PrepareRequest request;
-            CHECK(request.ParseFromString(record.payload()));
-            timing[Parse].ns += benchmark_stats::NowNs() - parse_start;
-            ++timing[Parse].count;
-            timing[Decode].ns += parse_start - decode_start;
+            CHECK(record.Decode(bytes.data() + offset, length, &request));
+            timing[Decode].ns += benchmark_stats::NowNs() - decode_start;
             ++timing[Decode].count;
             if (prepared_2pc::StorageNotifies(request.protocol_version())) {
                 CHECK(request.identity().coordinator_node() < channels_.size())

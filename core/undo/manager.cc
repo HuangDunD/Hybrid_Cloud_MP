@@ -115,8 +115,9 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
     auto segment = Get(txn);
     std::lock_guard<bthread::Mutex> lock(segment->mutex);
     CHECK(!segment->finished);
-    const auto encoded = EncodeRow(old);
-    (void)encoded;
+    // PutRow validates identity, version and refs when encoding the record.
+    // Check the original size before CompactFor can shrink it.
+    CHECK(old.value.size() <= kMaxValueBytes);
     CHECK(old.version.initial || old.version.creator.epoch == epoch_);
     CHECK(old.previous.empty() || old.previous.page.epoch == epoch_);
     Record record{segment->sequence + 1, segment->tail, old};

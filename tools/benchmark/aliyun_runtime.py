@@ -12,10 +12,12 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import stat
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 
 
 # This fragment is also executed on the compute hosts. /proc/<pid>/exe identifies
@@ -75,9 +77,10 @@ GIB = 1024**3
 # Leave room for undo/data growth at startup and for an orderly abort during a run.
 START_HEADROOM = 4 * GIB
 RUN_HEADROOM = 2 * GIB
+WAL_SEGMENT = 16 * 1024**2
 
 
-def wal_startup_bytes(settings):
+def wal_startup_bytes(settings, pool=None):
     config = settings['config']
     nodes = len(config['compute_node_config.json']['remote_compute_nodes']['remote_compute_node_ips'])
     size = config['storage_node_config.json']['local_storage_node'].get('wal_preallocate_size', '0MB')
@@ -87,8 +90,34 @@ def wal_startup_bytes(settings):
     amount = float(match[1]) * {'kB': 1024, 'MB': 1024**2, 'GB': GIB}[match[2]]
     if not math.isfinite(amount) or amount < 0:
         raise ValueError(f'Invalid wal_preallocate_size: {size!r}')
-    segment = 16 * 1024**2
-    return nodes * max(2, ((int(amount) + segment - 1) // segment)) * segment
+    count = max(2, (int(amount) + WAL_SEGMENT - 1) // WAL_SEGMENT)
+    missing = nodes * count
+    if pool is not None:
+        for path in pool.iterdir():
+            match = re.fullmatch(r'BENCH_(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', path.name)
+            info = path.lstat()
+            if (not match or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_size != WAL_SEGMENT):
+                raise ValueError(f'Invalid benchmark WAL segment: {path}')
+            if int(match[1]) < nodes and int(match[2]) < count:
+                missing -= 1
+    return missing * WAL_SEGMENT
+
+
+def wal_startup_stats(report, reuse, required, missing):
+    with (report / 'storage/storage_boot.log').open(errors='replace') as boot:
+        for line in boot:
+            match = re.fullmatch(r'wal_startup reuse=([01]) initialized=(\d+) elapsed_us=(\d+)', line.strip())
+            if match:
+                enabled, initialized, elapsed = map(int, match.groups())
+                if enabled != reuse or initialized * WAL_SEGMENT != missing:
+                    raise RuntimeError('Storage WAL initialization differs from the benchmark plan')
+                return dict(reuse_wal_files=reuse, wal_startup_seconds=elapsed / 1e6,
+                            wal_startup_initialized_segments=initialized,
+                            wal_startup_reused_segments=(required - missing) // WAL_SEGMENT)
+    if reuse:
+        raise RuntimeError('Missing WAL reuse confirmation from storage')
+    return {}  # Older storage binaries have no startup counters.
 
 
 def check_space(directory, required=RUN_HEADROOM):
@@ -96,6 +125,22 @@ def check_space(directory, required=RUN_HEADROOM):
     if free < required:
         raise OSError(errno.ENOSPC, f'Benchmark paused: {free/GIB:.2f} GiB available, '
                       f'{required/GIB:.2f} GiB required', str(directory))
+
+
+def check_wal_writer(storage):
+    """Detect a lost writer even when the compute nodes are blocked on RPC."""
+    if not (storage / '.benchmark-wal-started').is_dir():
+        raise RuntimeError('Storage did not claim the benchmark WAL pool. Check the binary and boot log.')
+    fd = os.open(storage.parents[2] / 'wal-pool', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # Storage holds the exclusive lock.
+        if not (storage / 'storage_timing_stats.txt').is_file():
+            raise RuntimeError('Storage exited before finishing. Restart this mode from fresh data.')
+    finally:
+        os.close(fd)
 
 
 def compress_page_details(report):
@@ -225,8 +270,15 @@ def execution(b, result_dir):
                     raise RuntimeError(f'Compute binary transfer failed on {node[0]}')
 
         def run_case(root, case, mode, settings, fingerprint):
+            started = time.monotonic()
             report = Path(b.plan.result_path(root, case, mode)).resolve()
-            check_space(scratch, wal_startup_bytes(settings) + START_HEADROOM)
+            reuse = settings.get('reuse_wal_files', False)
+            required = missing = wal_startup_bytes(settings)
+            if reuse:
+                pool = slot / 'wal-pool'
+                pool.mkdir(mode=0o700, exist_ok=True)
+                missing = wal_startup_bytes(settings, pool)
+            check_space(scratch, missing + START_HEADROOM)
             check_space(result_dir)
             marker.write_text(str(report.relative_to(result_dir)))
             logging.info('Case runtime %s, report %s', runtime, report)
@@ -256,19 +308,24 @@ def execution(b, result_dir):
                         raise RuntimeError(f'The benchmark host is already running database services: {active}')
                     for name in servers:
                         link_image(build/name, runtime_build/name)
+                    if reuse:
+                        (runtime_build / 'storage_server/.benchmark-wal-ready').touch(exist_ok=False)
                     if case['workload'] == 'tpcc':
                         (runtime/'config').mkdir()
                         shutil.copy2(workspace/'config/tpcc_config.json', runtime/'config')
                         (runtime/'workload').symlink_to(workspace/'workload', target_is_directory=True)
                     parallel(prepare, nodes)
                     b.ensure_compute_killed = stop_compute
-                    metadata = b.run_case_mode(root, case, mode, settings, fingerprint, wal_batch_trace=trace)
+                    metadata, overview = b.run_case_mode(root, case, mode, settings, fingerprint, wal_batch_trace=trace)
                 finally:
                     clear(runtime)
+            startup = wal_startup_stats(report, reuse, required, missing)
+            metadata.update(startup)
+            logging.info('WAL startup: %s', startup)
             compress_page_details(report)
+            metadata['case_mode_wall_seconds'] = time.monotonic() - started
             b.plan.atomic_json(report / 'metadata.json', metadata)
-            if not b.plan.complete(root, case, mode, fingerprint):
-                raise RuntimeError(f'Incomplete results in {report}')
+            return metadata, overview
 
         original = (b.remote_workspace, b.remote_build_dir, b.compute_server_build_dir,
                     b.ensure_compute_killed, b.isolated_runtime)

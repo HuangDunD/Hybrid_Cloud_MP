@@ -491,9 +491,10 @@ void DTX::Abort2PCMvcc() {
     auto locked = MvccWriteSet(false);
     const auto nodes = MvccReleaseNodes(locked);
     auto locked_items = MvccItemMap(locked);
-    // Remote writes are still private. Undo installed lazy rows before any lock is released.
+    // Remote writes are still private. Restore resident lazy rows before
+    // publication. Migrated rows keep their locks for the next writer.
     if (SYSTEM_MODE == 4) RollbackLazyWrites();
-    PersistMvccAbort(context);
+    EnqueueMvccAbort(context);
     compute_server->Mvcc().Snapshots().CertifyAbort(context);
     compute_server->txn_status()->FinishTx(start_ts, TxnStatus{compute_node_service::TXN_ABORTED, 0});
     compute_server->ReleaseMvcc_2pc(context, start_ts, 0, locked_items, nodes, {}, mvcc::State::Aborted,

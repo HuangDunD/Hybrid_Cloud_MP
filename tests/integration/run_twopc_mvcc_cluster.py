@@ -233,22 +233,22 @@ try:
     check(int(n1.cmd(f'OWNER {T} {key0}').split()[1]) == 0, 'first key is owned by node 0')
     check(int(n1.cmd(f'OWNER {T} {key1}').split()[1]) == 1, 'second key is owned by node 1')
 
-    # An explicit empty abort still has a durable, recoverable outcome.
+    # Publication must complete while the abort record is still buffered.
     tx = begin(n0)
     n0.cmd('PAUSE_FLUSH')
-    n0.cmd('FLUSH')
-    before = stats(n0)
-    rid = int(n0.cmd(f"ABORT_ASYNC {tx['handle']}").split()[1])
-    deadline = time.monotonic() + 10
-    while stats(n0)['current_lsn'] == before['current_lsn']:
-        assert time.monotonic() < deadline, 'ABORT was never queued'
-        time.sleep(0.01)
-    check(n0.cmd(f"LOCAL_STATUS 0 {tx['local']}") == 'FOUND ACTIVE 0' and
-          n0.cmd(f'TRY_RESULT {rid}') == 'PENDING', 'abort stays private until its LSN is durable')
-    n0.cmd('RESUME_FLUSH')
-    check(n0.cmd(f'RESULT {rid}') == 'OK 0' and stats(n0)['abort_wal_waits'] == before['abort_wal_waits'] + 1,
-          'one WAL wait for explicit abort')
-    check(n1.cmd(f"QUERY_STATUS 0 {tx['local']}") == 'FOUND ABORTED 0', 'empty abort is published')
+    try:
+        n0.cmd('FLUSH')
+        before = stats(n0)
+        abort(n0, tx)
+        after = stats(n0)
+        check(after['current_lsn'] == before['current_lsn'] + 1 and
+              after['persisted_lsn'] == before['persisted_lsn'] and
+              after['abort_wal_waits'] == before['abort_wal_waits'],
+              'empty abort enqueues one record without waiting for WAL')
+        check(n1.cmd(f"QUERY_STATUS 0 {tx['local']}") == 'FOUND ABORTED 0',
+              'peer sees the buffered abort')
+    finally:
+        n0.cmd('RESUME_FLUSH')
 
     initial = [read_row(n0, T, key0), read_row(n1, T, key1)]
     tx = begin(n0)
@@ -259,8 +259,8 @@ try:
     abort(n0, tx)
     n1.cmd('WAIT_INSTALL_GATE')
     check(n1.cmd(f"QUERY_STATUS 0 {tx['local']}") == 'FOUND ABORTED 0' and
-          stats(n0)['abort_wal_waits'] == before['abort_wal_waits'] + 1,
-          'remote observer and caller know the durable abort with Release still outstanding')
+          stats(n0)['abort_wal_waits'] == before['abort_wal_waits'],
+          'remote observer and caller see the abort with Release still outstanding')
     n1.cmd('RELEASE_INSTALL_GATE')
     n0.cmd('DRAIN_RELEASES')
     if a.mode == 4:
@@ -287,17 +287,29 @@ try:
         tx = begin(n0)
         check(write(n0, tx, T, key0, initial[0] + 1) == 'OK' and
               write(n0, tx, T, key1, initial[1] - 1) == 'OK', 'write both rows before crash')
-        n1.cmd('FLUSH')  # Persist the remote lock, so recovery must actually clear it.
-        n0.cmd('HOLD_INSTALL abort_durable')
-        n0.cmd(f"ABORT_ASYNC {tx['handle']}")
-        n0.cmd('WAIT_INSTALL_GATE')
+        if a.mode == 4:
+            check(write(n0, tx, T, key0, initial[0] + 2) == 'OK', 'overwrite the home row before migration')
+            n1.cmd(f'FETCH_X_MAIN {T} {key0}')
+        n1.cmd('FLUSH')
+        n0.cmd('PAUSE_FLUSH')
+        n0.cmd('FLUSH')  # Includes the earlier empty abort and any MIX installs.
+        before = stats(n0)
+        n1.cmd('HOLD_INSTALL release')
+        abort(n0, tx)
+        n1.cmd('WAIT_INSTALL_GATE')
+        if a.mode == 4:
+            check(n1.cmd(f'LOCAL_X_ROW {T} {key0}') == f"LOCKED {tx['local'] << 8}",
+                  'the migrated home row is still locked before losing the buffered abort')
+        check(stats(n0)['persisted_lsn'] == before['persisted_lsn'] and
+              n0.cmd(f"LOCAL_STATUS 0 {tx['local']}") == 'FOUND ABORTED 0',
+              'abort returned before flush and remote unlock')
         nodes = crash_and_restart(nodes)
         n0, n1 = nodes[:2]
-        for aborted in [empty, tx]:
-            check(n0.cmd(f"LOCAL_STATUS 0 {aborted['local']}") == 'FOUND ABORTED 0',
-                  'WAL recovers the explicit abort even without a cleanup callback')
+        check(n0.cmd(f"LOCAL_STATUS 0 {empty['local']}") == 'FOUND ABORTED 0' and
+              n0.cmd(f"LOCAL_STATUS 0 {tx['local']}") == 'UNKNOWN',
+              'only the flushed abort retains its exact outcome after restart')
         check([read_row(n0, T, key0), read_row(n1, T, key1)] == initial,
-              'both pre-images survive crash before Release dispatch')
+              'both pre-images survive loss of the buffered abort')
         probe = begin(n0)
         check(write(n0, probe, T, key0, initial[0]) == 'OK' and
               write(n0, probe, T, key1, initial[1]) == 'OK', 'both recovered locks are reusable')
@@ -355,6 +367,10 @@ try:
                 n0.cmd('FLUSH')  # All three installs survive, but no stamped commit exists.
                 check(n0.cmd(f'TRY_RESULT {rid}') == 'PENDING', 'unlogged local commit has no client reply')
                 expected_cts = 0
+            if a.mode == 2:
+                check(all(n0.cmd(f'DURABLE_UNDO {T} {key}') == f'DELTA {value}'
+                          for key, value in zip(local_keys, values)),
+                      f'local installs have valid delta undo before crash (committed={committed})')
             nodes = crash_and_restart(nodes)
             n0, n1 = nodes[:2]
             expected = [v + 1 for v in values] if committed else values
@@ -362,6 +378,19 @@ try:
                   f'local recovery restores all three row values (committed={committed})')
             check(n0.cmd(f"TIT 0 {tx['local']}") == f'OK {expected_cts}',
                   f'local recovery restores the exact outcome and CTS (committed={committed})')
+            if a.mode == 2 and committed:
+                check(all(n0.cmd(f'DURABLE_UNDO {T} {key}') == f'DELTA {value}'
+                          for key, value in zip(local_keys, values)),
+                      'committed delta undo still matches all three successors after restart')
+                reader = begin(n1)
+                writer = begin(n0)
+                key = local_keys[0]
+                check(write(n0, writer, T, key, expected[0] + 1) == 'OK' and
+                      commit(n0, writer) > reader['snapshot'], 'overwrite a recovered version')
+                check(read(n1, reader, T, key) == expected[0] and
+                      read_row(n1, T, key) == expected[0] + 1,
+                      'post-restart snapshot reconstructs the committed pre-crash version')
+                abort(n1, reader)
         for cut in ['one_vote', 'all_votes', 'decided']:
             values = [read_row(n0, T, key0), read_row(n1, T, key1)]
             tx = begin(n0)
@@ -382,6 +411,8 @@ try:
                       'first durable YES still excludes a second writer while the other vote is missing')
                 abort(n1, contender)
             reserved = begin(n1)['snapshot']
+            check(n1.cmd(f'DURABLE_UNDO {T} {key1}') == f'DELTA {values[1]}',
+                  f'{cut}: remote prepare installed a valid delta')
             check(n0.cmd(f'TRY_RESULT {rid}') == 'PENDING', f'{cut} before client reply')
             nodes = crash_and_restart(nodes)
             n0, n1 = nodes[:2]
@@ -421,6 +452,9 @@ try:
             if not decided:
                 n1.cmd('FLUSH')  # Persist both row installs without their decision.
             reserved = begin(n1)['snapshot']
+            check(all(n1.cmd(f'DURABLE_UNDO {T} {key}') == f'DELTA {value}'
+                      for key, value in zip(remote_keys[:2], values)),
+                  f'{gate}: remote single writer installed valid deltas')
             check(reserved > other_cts and n0.cmd(f'TRY_RESULT {rid}') == 'PENDING',
                   f'{gate}: CTS reserved, no client acknowledgment')
             nodes = crash_and_restart(nodes)
@@ -454,6 +488,39 @@ try:
         x, cold_page = map(int, n0.cmd(f'ZIPF_ROW {T} 1 {k}').split()[1:])
         check(hot_page == cold_page and x != y and n0.cmd(f'OWNER {T} {x}') == 'OK 1',
               f'remote page {hot_page} has hot key {y} and cold key {x} across the Zipf cutoff')
+        # A cold home grant and a delegated hot grant can migrate on the very
+        # same page. Only the latter requires explicit Release on abort.
+        for delegated in (False, True):
+            vx, vy = read_row(n1, T, x), read_row(n1, T, y)
+            local = read_row(n0, T, key0)
+            reader = begin(n1, 'lazy')
+            tx = begin(n0, None)
+            check(write(n0, tx, T, x, vx + 1) == 'OK' and
+                  write(n0, tx, T, x, vx + 2) == 'OK' and
+                  write(n0, tx, T, key0, local + 1) == 'OK', 'install repeated and resident MIX writes')
+            if delegated:
+                check(write(n0, tx, T, y, vy + 1) == 'OK', 'delegate the adjacent hot row')
+            n1.cmd(f'FETCH_X_MAIN {T} {x}')
+            holder = f"LOCKED {tx['local'] << 8}"
+            check(n1.cmd(f'LOCAL_X_ROW {T} {x}') == holder and
+                  n0.cmd(f'LOCAL_X_ROW {T} {key0}') == holder, 'split the two home grants across nodes')
+            fetches = n0.cmd('MAIN_X_COUNT')
+            abort(n0, tx)
+            n0.cmd('DRAIN_RELEASES')
+            check(n0.cmd('MAIN_X_COUNT') == fetches and n0.cmd(f'LOCAL_X_ROW {T} {key0}') == 'FREE'
+                  and current(n0, T, key0)['value'] == local, 'abort restored the resident row without demand X')
+            check(n1.cmd(f'LOCAL_X_ROW {T} {x}') == holder and n1.cmd(f'LOCAL_X_ROW {T} {y}') == 'FREE',
+                  'aborted home lock stays on the migrated page and any delegated lock is released')
+            check(current(n1, T, x)['value'] == vx + 2 and read(n1, reader, T, x) == vx
+                  and read_row(n1, T, x) == vx and read_row(n1, T, y) == vy,
+                  'old and fresh readers skip both aborted versions')
+            abort(n1, reader)
+            helper_node = n0 if delegated else n1
+            helper = begin(helper_node, '2pc' if delegated else 'lazy')
+            check(write(helper_node, helper, T, x, vx + 3) == 'OK', 'successor resolves the migrated home lock')
+            abort(helper_node, helper)
+            helper_node.cmd('DRAIN_RELEASES')
+            check(current(n1, T, x)['value'] == vx, 'successor preserved the first pre-image')
         if a.crash_recovery:
             vx, vy = read_row(n0, T, x), read_row(n0, T, y)
             tx = begin(n0, None)
@@ -977,6 +1044,9 @@ try:
         n0.cmd(f'EVICT_MAIN {T} {key0}')
     check(read(n1, long, T, key0) == long_val,
           'long snapshot reconstructs ten versions after undo/main cache eviction')
+    if a.mode == 2:
+        check(n0.cmd(f'DURABLE_UNDO {T} {key0}') == f'DELTA {long_val + 9}',
+              'local single-writer YCSB history uses delta undo after eviction')
     latest = begin(n1)
     check(latest['snapshot'] == last_cts, 'Begin after commit uses commit timestamp as its snapshot')
     check(read(n1, latest, T, key0) == long_val + 10,

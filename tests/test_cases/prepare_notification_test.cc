@@ -241,7 +241,8 @@ int main() {
         std::ostringstream ordinary_timing;
         notifier.DumpTiming(ordinary_timing);
         CHECK(ordinary_timing.str().find("storage_prepare_batch_count=2\n") != std::string::npos);
-        CHECK(ordinary_timing.str().find("storage_prepare_parse_count=2\n") != std::string::npos);
+        CHECK(ordinary_timing.str().find("storage_prepare_decode_count=2\n") != std::string::npos);
+        CHECK(ordinary_timing.str().find("storage_prepare_parse_count=0\n") != std::string::npos);
         CHECK(ordinary_timing.str().find("storage_prepare_vote_lock_wait_count=0\n") != std::string::npos);
         CHECK(ordinary_timing.str().find("storage_prepare_encode_ns=0\n") != std::string::npos);
         std::cout << "PASS: unique durable writers, duplicate/late votes, v1 compatibility and vote-map cleanup\n";

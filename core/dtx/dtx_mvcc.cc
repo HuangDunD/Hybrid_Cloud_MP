@@ -256,7 +256,7 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& b
         reinterpret_cast<RmPageHdr*>(page.get_data()), false);
     CHECK(ref.page.writer == uint32_t(compute_server->getNodeID()) && lsn > ref.lsn)
         << "same-writer WAL order: undo redo must precede the main-row redo";
-    // 事务链覆盖所有已安装的写入；纯 Lazy 另保留每行第一次覆盖前的镜像。
+    // Lazy 和 MIX 本地写保留每行第一次覆盖前的镜像。
     mvcc_tail_ = ref;
     ++mvcc_writes_;
     if (SYSTEM_MODE == 4) {
@@ -331,6 +331,15 @@ bool DTX::CommitLazy() {
 
 void DTX::RollbackLazyWrites() {
     auto& runtime = compute_server->Mvcc();
+    if (compute_server->UsesDeferredAbort()) {
+        // Before publishing ABORTED, restore locally accessible rows or cache
+        // their first pre-image. Keep every lock until publication.
+        for (auto& before : lazy_before_)
+            compute_server->TryRollbackLocalRow(std::move(before), start_ts);
+        lazy_before_.clear();
+        if (mvcc_undo_requested_) runtime.Undo().Finish(mvcc_snapshot_->context().id);
+        return;
+    }
     auto ref = mvcc_tail_;
     for (uint64_t sequence = mvcc_writes_; sequence > 0; --sequence) {
         benchmark_stats::ScopedTimer timer(benchmark_stats::undo_rollback_step);
@@ -358,30 +367,24 @@ void DTX::RollbackLazyWrites() {
     if (mvcc_undo_requested_) runtime.Undo().Finish(mvcc_snapshot_->context().id);
 }
 
-void DTX::PersistMvccAbort(const mvcc::Context& context) {
+void DTX::EnqueueMvccAbort(const mvcc::Context& context) {
     CHECK(!mvcc_commit_started_ && context.id.home == compute_server->getNodeID());
-    const auto lsn = compute_server->AppendLogAndWait(
-        new AbortLogRecord(0, context.id.home, context.id.local), benchmark_stats::AbortLog);
+    // No commit or vote can follow. Cold recovery undoes undecided installs
+    // and clears residual locks even if this buffered outcome is lost.
+    const auto lsn = compute_server->AddMetadataLog(
+        new AbortLogRecord(0, context.id.home, context.id.local));
     CHECK_GT(lsn, 0);
-    compute_server->RunMvccGate(context.id, context.id.home, "abort_durable");
 }
 
 // Lazy / NO_WAIT 只就地恢复有本地 X 权限的空闲行。已迁走的行由后续写者依据 TIT 恢复。
-// 先完成本事务的行 redo 和 undo 封口，最后追加 Abort。只有它持久化后才发布结果、清理行锁。
+// 先完成本事务的行 redo 和 undo 封口，Abort 入队后即可发布结果、清理行锁。
 void DTX::AbortLazy() {
     if (tx_status == TXStatus::TX_ABORT) return;
     CHECK(mvcc_snapshot_ && !mvcc_commit_started_);
     const auto began = benchmark_stats::NowNs();
     const auto context = mvcc_snapshot_->context();
-    if (compute_server->UsesDeferredAbort()) {
-        for (auto& before : lazy_before_)
-            compute_server->TryRollbackLocalRow(std::move(before), start_ts);
-        lazy_before_.clear();
-        if (mvcc_undo_requested_) compute_server->Mvcc().Undo().Finish(context.id);
-    } else {
-        RollbackLazyWrites();
-    }
-    PersistMvccAbort(context);
+    RollbackLazyWrites();
+    EnqueueMvccAbort(context);
     compute_server->Mvcc().End(*mvcc_snapshot_, mvcc::State::Aborted);
     mvcc_snapshot_.reset();
     compute_server->txn_status()->FinishTx(start_ts, TxnStatus{compute_node_service::TXN_ABORTED, 0});
