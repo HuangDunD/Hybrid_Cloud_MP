@@ -39,7 +39,7 @@ def analyze(root):
     for node in sorted(root.glob('node[0-9]*')):
         stats = {}
         for line in (node/'result.txt').read_text().splitlines():
-            if line.startswith(('yes_', 'stats_commit_multi_writer_')):
+            if line.startswith(('yes_', 'stats_commit_multi_writer_', 'stats_log_detail_prepare_log_')):
                 k, v = line.split('=')
                 stats[k] = int(v)
         expected.update(stats)
@@ -52,6 +52,7 @@ def analyze(root):
     n = len(transactions)
     assert n and n == expected[prefix+'count'] == expected[prefix+'prepare_sample_count']
     counters = collections.Counter()
+    wal = collections.Counter()
     groups = collections.defaultdict(lambda: [0, [0]*len(STAGES), [0]*len(STAGES)])
     gaps = []
     with gzip.open(root/'yes_pairs.csv.gz', 'wt', compresslevel=1, newline='') as stream:
@@ -66,6 +67,11 @@ def analyze(root):
             for val in times:
                 counters['negative_prepare_residual'] += val[-1] < 0
                 counters['negative_storage_residual'] += val[10] < 0
+                wal['queue_to_rpc_ns'] += sum(val[4:7])
+                wal['rpc_ns'] += sum(val[7:11])
+                wal['write_ns'] += val[7]
+                wal['fdatasync_ns'] += val[8]
+                wal['storage_ns'] += sum(val[7:10])
             diff = [y-x for x,y in zip(times[0],times[-1])]
             gap = b[-1]-a[-1]
             assert sum(diff) == gap
@@ -75,7 +81,8 @@ def analyze(root):
             counters['writers'] += len(replies)
             out.writerow([home,ts,len(replies),a[2],b[2],a[-1],b[-1],gap]+diff)
             locality = 'local_first' if a[2]==home else ('local_last' if b[2]==home else 'both_remote')
-            for key in ['all',str(len(replies))+'_writers',locality,'last_node_'+str(b[2])]:
+            bucket = 'gap_under_1ms' if gap < 1000000 else 'gap_at_least_1ms'
+            for key in ['all',str(len(replies))+'_writers',locality,'last_node_'+str(b[2]),bucket]:
                 g = groups[key]
                 g[0] += 1
                 for j in range(len(STAGES)):
@@ -84,6 +91,9 @@ def analyze(root):
     assert counters['first_ns']==expected[prefix+'prepare_first_ns']
     assert counters['all_ns']==expected[prefix+'prepare_all_ns']
     assert sum(gaps)==expected[prefix+'prepare_tail_ns']
+    wal['count'] = counters['writers']
+    for key, value in wal.items():
+        assert value == expected['stats_log_detail_prepare_log_'+key], key
     gaps.sort()
     result = dict(count=n, counters=counters, unpaired_participants_including_warmup=len(parts),
                   gap_us={str(p):gaps[round(p*(n-1))]/1000 for p in [.5,.9,.95,.99]},
