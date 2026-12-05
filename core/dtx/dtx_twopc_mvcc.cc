@@ -20,7 +20,9 @@ bool DTX::ShouldFetchVia2PC(table_id_t table, itemkey_t key, const Rid& rid, boo
 node_id_t DTX::MixExecutor(table_id_t table, itemkey_t key, const Rid& rid, bool write) {
     const auto home = compute_server->getNodeID();
     auto [entry, first] = mix_access_.try_emplace({table, key}, MixAccess{home});
-    if (first && ShouldFetchVia2PC(table, key, rid, write))
+    if (first && hybrid_rules_)
+        entry->second.executor = hybrid_rules_->Executor(table, key, home);
+    else if (first && ShouldFetchVia2PC(table, key, rid, write))
         entry->second.executor = compute_server->get_node_id_by_page_id(table, rid.page_no_);
     if (first) {
         if (entry->second.executor == home) ++stats_totals.mix_lazy_keys;

@@ -125,7 +125,9 @@ public:
                 result.push_back(std::move(sample));
             };
             const char* names[] = {"read", "write", "upgrade"};
-            for (int k = 0; k < 3; ++k) emit(std::string("acquire_") + names[k], row.lazy[k], row.lazy[k].log_wait_ns);
+            for (int k = 0; k < 3; ++k) {
+                emit(std::string("acquire_") + names[k], row.lazy[k], row.lazy[k].log_wait_ns);
+            }
             for (int k = 0; k < 2; ++k) {
                 emit(std::string("local_") + names[k], row.local[k]);
                 emit(std::string("remote_") + names[k], row.remote[k][0]);
@@ -174,11 +176,14 @@ public:
     // Called while the successful Fetch still holds its page latch. Commit
     // cleanup is excluded by the caller, as in the existing hold statistics.
     void RecordLazy(int table, int page, Kind kind, bool permission_request,
-                    uint64_t ns, uint64_t local_ns, uint64_t log_ns) {
+                    uint64_t ns, uint64_t local_ns, uint64_t log_ns, bool delegated = false) {
         const auto now = NowNs();
         std::lock_guard<std::mutex> guard(Mutex(table, page));
         auto& p = At(table, page);
         ++p.hold.active_accesses;
+        // Costs belong to Home requests. Participant Fetch is already included
+        // in the caller's remote timing; retain only its physical hold access.
+        if (delegated) return;
         // Benchmark hold counters remain independent; detailed costs are on demand.
         const auto id = hybrid::Local().Active();
         if (!id) return;

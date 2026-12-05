@@ -11,11 +11,11 @@ namespace twopc_service {
 namespace {
 // The participant uses the same page-access primitive as its transaction mode.
 Page* FetchPage(ComputeServer& server, table_id_t table, page_id_t page, bool exclusive,
-                benchmark_stats::Stage phase = benchmark_stats::StageCount) {
+                benchmark_stats::Stage phase = benchmark_stats::StageCount, bool delegated = false) {
     if (SYSTEM_MODE == 2)
         return exclusive ? server.local_fetch_x_page(table, page) : server.local_fetch_s_page(table, page);
     CHECK(SYSTEM_MODE == 4);
-    return exclusive ? server.rpc_lazy_fetch_x_page(table, page, phase) : server.rpc_lazy_fetch_s_page(table, page, phase);
+    return exclusive ? server.rpc_lazy_fetch_x_page(table, page, phase, false, delegated) : server.rpc_lazy_fetch_s_page(table, page, phase, delegated);
 }
 void ReleasePage(ComputeServer& server, table_id_t table, page_id_t page, bool exclusive) {
     if (SYSTEM_MODE == 2) {
@@ -596,7 +596,7 @@ undo::RowImage ComputeServer::Read2pcVisibleRow(table_id_t table, const Rid& rid
     const auto hdr = get_file_hdr_cached(table);
     std::optional<mvcc::TxnId> certified;
     for (;;) {
-        auto* page = twopc_service::FetchPage(*this, table, rid.page_no_, false, benchmark_stats::Execute);
+        auto* page = twopc_service::FetchPage(*this, table, rid.page_no_, false, benchmark_stats::Execute, reader.id.home != getNodeID());
         const auto key = twopc_service::KeyAt(page->get_data(), *hdr, rid.slot_no_);
         auto row = mvcc::CopyRow(page->get_data(), *hdr, twopc_service::Identify(table, rid, key));
         const auto* item = twopc_service::ItemAt(page->get_data(), *hdr, rid.slot_no_);
@@ -647,7 +647,7 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
     }
     const auto hdr = get_file_hdr_cached(table_id);
     const auto self = node_->getNodeID();
-    Page* page = twopc_service::FetchPage(*this, table_id, rid.page_no_, true);
+    Page* page = twopc_service::FetchPage(*this, table_id, rid.page_no_, true, benchmark_stats::Execute, requester != getNodeID());
     // A delegated writer may encounter a migrated MIX home lock after commit or abort.
     if (SYSTEM_MODE == 4 &&
         !ResolveFinishedWriter(table_id, rid, tx_id, start_ts, requester, page)) {

@@ -671,7 +671,7 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             single_counts = [total(cluster, "stats_commit_" + p + "_count")
                              for p in ("read_only", "single_local", "single_remote")]
             fast = measured_sum(single_counts)
-        elif mode == "mix":
+        elif mode in ("mix", "hybrid"):
             calls = total(cluster, "hybrid_2pc_commit_count")
             fast = calls - multi if number(calls) and number(multi) else None
         else:
@@ -696,8 +696,8 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             continue
         mode = settings.get('system_name')
         execution_mode = '2pc' if mode in ('2pc-cornus', '2pc-cornus-opt') else mode
-        relevant = ('mix_lazy', 'mix_2pc') if mode == 'mix' else (execution_mode,)
-        if count is None and mode in PATHS + ('mix',) and path not in relevant:
+        relevant = ('mix_lazy', 'mix_2pc') if mode in ('mix', 'hybrid') else (execution_mode,)
+        if count is None and mode in PATHS + ('mix', 'hybrid') and path not in relevant:
             continue
         path_total = total(cluster, prefix + 'total_ns')
         path_stages = [total(cluster, prefix + s + '_ns') for s in STAGES]

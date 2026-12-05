@@ -7,6 +7,7 @@ import argparse
 import time
 import json
 import shlex
+import stat
 import subprocess
 import threading
 import copy
@@ -43,8 +44,14 @@ undo_buffer_pool_size_pages = None  # 默认 1_310_720 页（5 GiB）
 
 # 按 bench_names 的顺序跑负载，每组参数按 modes 顺序跑完。
 modes = ['mix', '2pc-cornus', 'lazy']
+# Add 'hybrid' to modes for one Fusion → random Fixed → optimized run.
+# Use time mode; leave enough run_seconds for all windows plus search/publication (e.g. 60).
+# One chosen distributed commit protocol for the entire Hybrid run.
+hybrid_options = dict(protocol='2pc-cornus', baseline_seconds=5, calibration_seconds=5,
+                      evaluation_seconds=5, random_fraction=0.5, seed=1,
+                      candidate_pages=64, group_size=4, beam_width=8)
 bench_names = ['ycsb', 'smallbank', 'tatp', 'tpcc']
-thread_num = 10
+thread_num = 8
 # YCSB 按每笔事务的操作数分配读写，SmallBank 按事务类型分配读写。
 write_txn_ratios = [0.9, 0.6, 0.3, 0.0]
 local_ratios = [0.9, 0.6, 0.3, 0.0]
@@ -166,6 +173,7 @@ def run_settings():
     config = {p.name: redact(json.loads(p.read_text()))
               for p in sorted(Path(workspace, 'config').glob('*.json'))}
     config['compute_node_config.json'] = redact(load_compute_config())
+    config['compute_node_config.json']['hybrid_pipeline'] = copy.deepcopy(hybrid_options)
     source = hashlib.sha256()
     for directory in ('core', 'compute_server', 'storage_server', 'remote_server', 'common', 'workload'):
         for p in sorted(Path(workspace, directory).rglob('*')):
@@ -390,9 +398,10 @@ def sftp_get(client, remote_path, local_path):
 
 
 def set_commit_variant(config, mode):
-    if mode not in ('2pc', '2pc-cornus', '2pc-cornus-opt', 'mix'):
+    if mode not in ('2pc', '2pc-cornus', '2pc-cornus-opt', 'mix', 'hybrid'):
         return
-    variant = '2pc-cornus' if mode == 'mix' else mode
+    variant = (config['hybrid_pipeline']['protocol'] if mode == 'hybrid'
+               else '2pc-cornus' if mode == 'mix' else mode)
     if mode == 'mix' and (config.get('hybrid_cost_model') or {}).get('enabled', 0) == 1:
         variant = '2pc'  # The online cost model is calibrated for baseline 2PC.
     config['local_compute_node']['two_pc_variant'] = variant
@@ -406,13 +415,14 @@ def case_configs(configs, case, mode, node):
     compute = files['compute_node_config.json']
     local = compute['local_compute_node']
     local['txn_system'] = {'eager': 0, 'lazy': 1, '2pc': 2, '2pc-cornus': 2,
-                           '2pc-cornus-opt': 2, 'single': 3, 'mix': 4}[mode]
+                           '2pc-cornus-opt': 2, 'single': 3, 'mix': 4, 'hybrid': 4}[mode]
+    local['hybrid_enabled'] = mode == 'hybrid'
     set_commit_variant(compute, mode)
+    for key in ('run_mode', 'run_seconds', 'prewarm_seconds'):
+        local['benchmark_' + key] = case[key]
     if node is None:
         return files
     local['machine_id'] = node
-    for key in ('run_mode', 'run_seconds', 'prewarm_seconds'):
-        local['benchmark_' + key] = case[key]
     for key in ('hybrid_skew_threshold', 'hot_key_top_n'):
         compute[key] = case[key]
     bench = case['workload']
@@ -1184,6 +1194,33 @@ def write_header_to_path(file_path, header):
             fw.write(f"{k}={v}\n")
         fw.write(content)
 
+def fetch_hybrid_results(combo_dir, build_dir):
+    """Fetch the result produced autonomously by meta server."""
+    client = ssh_client(remote_server_host, remote_server_port, remote_server_user, remote_server_passwd)
+    try:
+        with client.open_sftp() as sftp:
+            with sftp.open(f'{build_dir}/remote_server/hybrid_reply.json') as source:
+                reply = json.load(source)
+            atomic_json(Path(combo_dir, 'hybrid_reply.json'), reply)
+            if reply.get('directory'):
+                def download(remote, local):
+                    local.mkdir(parents=True, exist_ok=True)
+                    for entry in sftp.listdir_attr(remote):
+                        source = remote + '/' + entry.filename
+                        target = local / entry.filename
+                        if stat.S_ISDIR(entry.st_mode):
+                            download(source, target)
+                        elif stat.S_ISREG(entry.st_mode):
+                            sftp.get(source, str(target))
+                download(reply['directory'], Path(combo_dir, 'hybrid'))
+        if not reply.get('complete'):
+            raise RuntimeError('Hybrid optimization failed: ' + reply.get('error', 'incomplete'))
+        logging.info('Hybrid selected %s pages; phase results: %s/hybrid/phases.tsv',
+                     reply.get('selected_pages', 0), combo_dir)
+    finally:
+        client.close()
+
+
 def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_trace=None):
     bench_name = case['workload']
     reuse_prob = case.get('id_reuse_prob')
@@ -1203,6 +1240,11 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     hot_key_top_n = case['hot_key_top_n']
     combo_dir_name = case['directory']
     combo_dir = str(plan.result_path(result_dir, case, mode))
+    if mode == 'hybrid':
+        options = settings['config']['compute_node_config.json']['hybrid_pipeline']
+        minimum = sum(options[k] for k in ('baseline_seconds', 'calibration_seconds', 'evaluation_seconds')) + 5
+        if case['run_mode'] != 'time' or case['run_seconds'] < minimum:
+            raise ValueError(f'Hybrid requires time mode and run_seconds >= {minimum}; allow extra time for search')
     build_dir = remote_build_dir
     logging.info(f"Set Account Success for {bench_name}")
     distribute_case_configs(settings['config'], case, mode)
@@ -1239,7 +1281,8 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
             try:
                 ensure_compute_killed(client)
                 remove_remote_compute_outputs(client, build_dir)
-                execution_mode = '2pc' if mode in ('2pc-cornus', '2pc-cornus-opt') else mode
+                execution_mode = ('mix' if mode == 'hybrid' else
+                                  '2pc' if mode in ('2pc-cornus', '2pc-cornus-opt') else mode)
                 args = f"{bench_name} {execution_mode} {thread_num} {write_txn_ratio} {local_ratio} {i}"
                 log_path = f"{build_dir}/compute_server/compute_server_{i}.out"
                 logging.info(f"Starting ComputeServer , hostname = {host} , args = {args}")
@@ -1305,6 +1348,8 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     if thread_errors:
         raise RuntimeError(f"{combo_dir_name} mode={mode} failed: {'; '.join(thread_errors)}")
 
+    if mode == 'hybrid':
+        fetch_hybrid_results(combo_dir, build_dir)
     fetch_storage_stats(combo_dir, build_dir)
     storage_stats = read_kv(Path(combo_dir, 'storage', 'storage_timing_stats.txt'))
     if storage_stats.get('storage_prewarm_replay_policy') != prewarm_replay:
@@ -1312,7 +1357,7 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     if 'storage_final_replay' in settings and storage_stats.get('storage_final_replay_policy') != final_replay:
         raise RuntimeError(f'Storage did not confirm the planned {final_replay} shutdown in {combo_dir}')
     compute_config = settings['config']['compute_node_config.json']
-    uses_mvcc = mode in ('lazy', '2pc', '2pc-cornus', '2pc-cornus-opt', 'mix')
+    uses_mvcc = mode in ('lazy', '2pc', '2pc-cornus', '2pc-cornus-opt', 'mix', 'hybrid')
     protocols = set()
     for idx in range(len(compute_server_hostnames)):
         raw = read_kv(Path(combo_dir, f'node{idx}', 'result.txt'))
@@ -1474,7 +1519,7 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
 
 
 class BenchmarkPlan:
-    MODES = ('eager', 'lazy', '2pc', '2pc-cornus', '2pc-cornus-opt', 'single', 'mix')
+    MODES = ('eager', 'lazy', '2pc', '2pc-cornus', '2pc-cornus-opt', 'single', 'mix', 'hybrid')
     FIELDS = ('case_id', 'workload', 'threads', 'nodes', 'attempts', 'local_ratio', 'access_pattern', 'pattern_value', 'id_reuse_prob', 'id_reuse_window_size', 'write_txn_ratio', 'hybrid_skew_threshold', 'hot_key_top_n', 'run_mode', 'run_seconds', 'prewarm_seconds', 'modes', 'directory')
     INT_FIELDS = ('case_id', 'threads', 'nodes', 'attempts', 'hot_key_top_n')
     FLOAT_FIELDS = ('local_ratio', 'pattern_value', 'write_txn_ratio', 'hybrid_skew_threshold', 'run_seconds', 'prewarm_seconds')
@@ -1654,7 +1699,8 @@ class BenchmarkPlan:
         BenchmarkPlan.set_state(root, case, mode, run_fingerprint, 'running')
         directory = BenchmarkPlan.result_path(root, case, mode)
         for pattern in (
-            'summary_human.txt', 'summary_matrix.txt', 'stats.log', 'node*/result.txt',
+            'summary_human.txt', 'summary_matrix.txt', 'stats.log', 'hybrid_reply.json', 'hybrid/**/*.tsv',
+            'hybrid/**/*.json', 'hybrid/**/complete', 'node*/result.txt',
             'node*/effective_config.json', 'node*/compute.out', 'node*/page_hold.tsv',
             'node*/page_cost.tsv', 'node*/page_cost_prewarm.tsv', 'node*/page_*.tsv.gz',
             'node*/page_*.tsv.gz.tmp', 'storage/storage_timing_stats.txt', 'storage/disk_io.jsonl',

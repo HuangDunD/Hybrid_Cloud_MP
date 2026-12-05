@@ -12,7 +12,7 @@ void CollectionNodeImpl::StartCollect(google::protobuf::RpcController*, const Wi
                                      Ack* reply, google::protobuf::Closure* done) {
     brpc::ClosureGuard guard(done);
     std::lock_guard<std::mutex> lock(control_);
-    reply->set_ok(Local().Start(request->hybrid_collect_epoch_id()));
+    reply->set_ok(Local().Start(request->hybrid_collect_epoch_id(), request->rule_version()));
     if (!reply->ok()) reply->set_error("previous collection still active or has unfinished transactions");
 }
 void CollectionNodeImpl::StopCollect(google::protobuf::RpcController*, const Window* request,
@@ -27,6 +27,13 @@ void CollectionNodeImpl::ReadCollected(google::protobuf::RpcController*, const R
                                       ReadReply* reply, google::protobuf::Closure* done) {
     brpc::ClosureGuard guard(done);
     Local().Read(*request, *reply);
+}
+void CollectionNodeImpl::InstallRules(google::protobuf::RpcController*, const RuleSet* request,
+                                     Ack* reply, google::protobuf::Closure* done) {
+    brpc::ClosureGuard guard(done);
+    std::lock_guard<std::mutex> lock(control_);
+    const auto error = install_ ? install_(*request) : "rule installation is unavailable";
+    reply->set_ok(error.empty()); reply->set_error(error);
 }
 
 CollectionCoordinatorImpl::CollectionCoordinatorImpl(const std::vector<std::string>& hosts,
@@ -54,12 +61,21 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
     if (!request->seconds() || request->seconds() > 3600) {
         reply->set_error("seconds must be in [1, 3600]"); return;
     }
+    CollectWindow(controller, *request, *reply);
+}
+
+void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* controller,
+        const CollectRequest& input, CollectReply& output, const std::string& output_directory) {
+    const auto* request = &input;
+    auto* reply = &output;
     const auto id = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     auto index = std::make_shared<WorkloadIndex>(id);
     reply->set_hybrid_collect_epoch_id(id);
     Window window; window.set_hybrid_collect_epoch_id(id);
-    const std::string directory = "hybrid_collection_" + std::to_string(id);
+    window.set_rule_version(request->rule_version());
+    const std::string directory = output_directory.empty()
+        ? "hybrid_collection_" + std::to_string(id) : output_directory;
     std::error_code error;
     std::filesystem::create_directory(directory, error);
     if (error) { reply->set_error(error.message()); return; }
@@ -68,7 +84,7 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
         costs(directory + "/page_costs.tsv"),
         status(directory + "/nodes.tsv");
     if (!tx || !access || !costs || !status) { reply->set_error("cannot create collection files"); return; }
-    tx << "hybrid_collect_epoch_id\thome\ttxn\tmode\tprotocol\tcommitted\tcomplete\texecute_ns\tcommit_ns\tabort_ns\ttotal_ns\twriters\n";
+    tx << "hybrid_collect_epoch_id\thome\ttxn\tmode\tprotocol\tcommitted\tcomplete\texecute_ns\tcommit_ns\tabort_ns\ttotal_ns\twriters\trule_version\n";
     access << "hybrid_collect_epoch_id\thome\ttxn\ttable\tkey\tpage\texecutor\treads\twrites\tchanged\n";
     costs << "hybrid_collect_epoch_id\tnode\ttable\tpage\toperation\tcount\ttotal_ns\tlog_wait_ns\n";
     status << "hybrid_collect_epoch_id\tnode\tstart_ns\tstop_ns\tpending\tdone\n";
@@ -94,10 +110,15 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
             return;
         }
     }
-    bthread_usleep(uint64_t(request->seconds()) * 1000000);
+    const auto until = NowNs() + uint64_t(request->seconds()) * 1000000000;
+    while (NowNs() < until && !workload_finished_ && !(controller && controller->IsCanceled()))
+        bthread_usleep(100000);
     bool stopped = true;
     for (size_t n = 0; n < nodes_.size(); ++n) if (!command(n, false)) stopped = false;
     if (!stopped) return;
+    if (workload_finished_ || (controller && controller->IsCanceled())) {
+        reply->set_error("workload ended or collection canceled before the window completed"); return;
+    }
 
     std::vector<ReadRequest> cursors(nodes_.size());
     std::vector<bool> finished(nodes_.size(), false);
@@ -122,7 +143,7 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
                    << '\t' << t.protocol() << '\t' << t.committed() << '\t' << t.complete()
                    << '\t' << t.execute_ns() << '\t' << t.commit_ns() << '\t' << t.abort_ns() << '\t' << t.total_ns() << '\t';
                 for (int i = 0; i < t.writers_size(); ++i) tx << (i ? "," : "") << t.writers(i);
-                tx << '\n';
+                tx << '\t' << t.rule_version() << '\n';
                 for (const auto& a : t.accesses()) access << id << '\t' << t.home() << '\t' << t.transaction_id()
                     << '\t' << a.table_id() << '\t' << a.key() << '\t' << a.page_id() << '\t' << a.executor()
                     << '\t' << a.reads() << '\t' << a.writes() << '\t' << a.changed() << '\n';
@@ -137,7 +158,9 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
                    << '\t' << rows.pending_transactions() << '\t' << rows.done() << '\n';
             if (rows.done()) { finished[n] = true; --remaining; }
         }
-        if (controller->IsCanceled()) { reply->set_error("collection read canceled; partial output retained"); return; }
+        if (workload_finished_ || (controller && controller->IsCanceled())) {
+            reply->set_error("workload ended or collection read canceled; partial output retained"); return;
+        }
         if (!progress && remaining) bthread_usleep(200000);
     }
     tx.flush(); access.flush(); costs.flush(); status.flush();

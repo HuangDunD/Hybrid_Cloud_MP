@@ -11,7 +11,7 @@ using FixedRules = std::map<WorkloadIndex::PageKey, int>;
 
 struct FixCostTable {
     // Mean cost per logical read/write, including local access when home == target.
-    // PageCost's physical Fetch averages cannot automatically populate this table.
+    // Calibration explicitly uses local Fetch as an approximation for home == target.
     using AccessKey = std::tuple<WorkloadIndex::PageKey, int, int, bool>; // page, home, target, write
     std::map<AccessKey, double> access_ns;
     // Total commit-path cost for a chosen protocol/environment, not per-participant cost.
@@ -50,5 +50,7 @@ public:
     FixEstimate EvaluateFixNewPage(WorkloadIndex::PageKey page, int target_node,
                                   const FixedRules& current_rules,
                                   const FixCostTable& costs) const;
+    // Evaluate a whole candidate against Fusion, charging each affected txn once.
+    FixEstimate EvaluateFixedPages(const FixedRules&, const FixCostTable&) const;
 };
 } // namespace hybrid

@@ -136,6 +136,7 @@ class DTX {
   benchmark_stats::Attempt stats_attempt;
   benchmark_stats::Totals stats_totals;
   hybrid::TransactionObservation hybrid_observation_;
+  std::shared_ptr<const hybrid::Rules> hybrid_rules_;
   void FinishHybridObservation(bool committed, bool complete = true) {
     hybrid_observation_.Finish(committed, stats_attempt.stage_ns[benchmark_stats::Execute],
         stats_attempt.stage_ns[benchmark_stats::Commit], stats_attempt.stage_ns[benchmark_stats::Abort], complete);
@@ -510,6 +511,7 @@ void DTX::TxBegin(tx_id_t txid) {
     clock_gettime(CLOCK_REALTIME, &start_time);
     
     Clean();  // Clean the last transaction states
+    if (compute_server->HybridEnabled()) hybrid_rules_ = compute_server->hybrid_rules_.Snapshot();
     lazy_before_.clear();
     locked_locks_.clear();   // 【修复】清空上个事务的加锁台账
     tx_id = txid;
@@ -532,7 +534,8 @@ void DTX::TxBegin(tx_id_t txid) {
     if (compute_server->UsesMvcc() && hybrid::Local().Active())
       hybrid_observation_.Begin(compute_server->getNodeID(), tx_id, SYSTEM_MODE,
           SYSTEM_MODE == 1 ? "lazy" : compute_server->IsCornusPrepareCommitEnabled() ? "2pc-cornus-opt"
-            : compute_server->UsesCornusCommit() ? "2pc-cornus" : "2pc");
+            : compute_server->UsesCornusCommit() ? "2pc-cornus" : "2pc",
+          hybrid_rules_ ? hybrid_rules_->version : 0);
     clock_gettime(CLOCK_REALTIME, &end_time1);
     tx_get_timestamp_time1 += (end_time1.tv_sec - start_time1.tv_sec) + (double)(end_time1.tv_nsec - start_time1.tv_nsec) / 1000000000;
 
@@ -588,6 +591,7 @@ void DTX::Clean() {
   mvcc_undo_requested_ = false;
   mvcc_writes_=0;mvcc_tail_={};mvcc_write_conflict=false;mvcc_undo_full=false;mvcc_commit_started_=false;
   mvcc_changed_writers_.clear();
+  hybrid_rules_.reset();
   mix_access_.clear();
   mix_fetch_policy_ = {};
   read_only_set.clear();

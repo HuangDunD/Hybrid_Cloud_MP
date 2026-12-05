@@ -18,16 +18,17 @@ class Collector {
     std::mutex mutex_;
     std::atomic<uint64_t> active_{0};
     uint64_t id_ = 0, pending_ = 0, start_ns_ = 0, stop_ns_ = 0;
+    uint64_t rule_version_ = 0;
     bool stopped_ = false;
     std::vector<Transaction> transactions_;
     std::vector<PageCost> costs_;
 public:
     uint64_t Active() const { return active_.load(std::memory_order_relaxed); }
-    bool Start(uint64_t id);
+    bool Start(uint64_t id, uint64_t rule_version = 0);
     bool Stop(uint64_t id, std::vector<PageCost> costs);
     // Close admissions before reading page-cost snapshots.
     bool Close(uint64_t id);
-    uint64_t Begin();
+    uint64_t Begin(uint64_t rule_version = 0);
     void Finish(Transaction transaction);
     void Read(const ReadRequest&, ReadReply&);
 };
@@ -41,7 +42,7 @@ class TransactionObservation {
 public:
     bool Active() const { return row_.hybrid_collect_epoch_id() != 0; }
     uint64_t Id() const { return row_.hybrid_collect_epoch_id(); }
-    void Begin(int home, uint64_t txn, int mode, const std::string& protocol);
+    void Begin(int home, uint64_t txn, int mode, const std::string& protocol, uint64_t rule_version = 0);
     void Visit(int table, uint64_t key, int page, int executor, bool write);
     void Changed(int table, uint64_t key, int page, int executor);
     void Finish(bool committed, uint64_t execute_ns, uint64_t commit_ns, uint64_t abort_ns,

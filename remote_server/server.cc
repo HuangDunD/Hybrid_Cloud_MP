@@ -4,6 +4,7 @@
 #include <brpc/server.h>
 #include <fstream>
 #include <gflags/gflags.h>
+#include <google/protobuf/util/json_util.h>
 #include <thread>
 #include <algorithm>
 
@@ -35,6 +36,24 @@ public:
             compute_node_ips_.push_back(compute_ips.get(index).get_str());
             compute_node_ports_.push_back(compute_ports.get(index).get_int64());
         }
+        hybrid_collection_ = std::make_unique<hybrid::CollectionCoordinatorImpl>(compute_node_ips_, compute_node_ports_);
+        const auto local_compute = compute_config.get("local_compute_node");
+        hybrid_enabled_ = local_compute.get("hybrid_enabled").get_bool(false);
+        const auto prewarm = local_compute.get("benchmark_prewarm_seconds");
+        has_prewarm_ = (prewarm.is_int64() ? double(prewarm.get_int64()) : prewarm.get_double(10)) > 0;
+        if (hybrid_enabled_) {
+            std::remove("hybrid_reply.json");
+            const auto options = compute_config.get("hybrid_pipeline");
+            hybrid_request_.set_protocol(local_compute.get("two_pc_variant").get_str("2pc-cornus"));
+            hybrid_request_.set_baseline_seconds(options.get("baseline_seconds").get_uint64(5));
+            hybrid_request_.set_calibration_seconds(options.get("calibration_seconds").get_uint64(5));
+            hybrid_request_.set_evaluation_seconds(options.get("evaluation_seconds").get_uint64(5));
+            hybrid_request_.set_random_fraction(options.get("random_fraction").get_double(0.5));
+            hybrid_request_.set_seed(options.get("seed").get_uint64(1));
+            hybrid_request_.set_candidate_pages(options.get("candidate_pages").get_uint64(64));
+            hybrid_request_.set_group_size(options.get("group_size").get_uint64(4));
+            hybrid_request_.set_beam_width(options.get("beam_width").get_uint64(8));
+        }
 
         // Start rpc server
         std::thread t([this]{ 
@@ -42,8 +61,7 @@ public:
             // 锁表已下放到各个计算节点，remote_server 不再持有 GlobalLockTable / GlobalValidTable。
             // 这两个 service 现在只为了响应 SendFinish 等少量 RPC 保留，所需的表传 nullptr。
             brpc::Server server;
-            hybrid::CollectionCoordinatorImpl hybrid_collection(compute_node_ips_, compute_node_ports_);
-            CHECK_EQ(server.AddService(&hybrid_collection, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+            CHECK_EQ(server.AddService(hybrid_collection_.get(), brpc::SERVER_DOESNT_OWN_SERVICE), 0);
             page_table_service::PageTableServiceImpl page_table_service_impl(nullptr, nullptr);
             impl_ = &page_table_service_impl;
             if (server.AddService(&page_table_service_impl, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
@@ -83,11 +101,39 @@ public:
 
     ~Server(){}
 
+    void StartHybrid() {
+        if (!hybrid_enabled_ || hybrid_thread_.joinable()) return;
+        hybrid_thread_ = std::thread([this] {
+            hybrid::OptimizeReply reply;
+            hybrid_collection_->Optimize(hybrid_request_, reply);
+            google::protobuf::util::JsonPrintOptions options;
+            options.preserve_proto_field_names = true;
+            std::string result;
+            CHECK(google::protobuf::util::MessageToJsonString(reply, &result, options).ok());
+            std::ofstream out("hybrid_reply.json");
+            out << result << '\n';
+            CHECK(out.good());
+            LOG(INFO) << "Hybrid finished: complete=" << reply.complete()
+                      << " selected_pages=" << reply.selected_pages() << " error=" << reply.error();
+        });
+    }
+    void FinishHybrid() {
+        if (!hybrid_thread_.joinable()) return;
+        // All coordinators finished the workload. End an unfinished window rather
+        // than calibrating the remaining stages against an idle cluster.
+        hybrid_collection_->WorkloadFinished();
+        hybrid_thread_.join();
+    }
+
 public:
     int rpc_port_;
     int meta_port_;
     std::vector<std::string> compute_node_ips_;
     std::vector<int> compute_node_ports_;
+    bool hybrid_enabled_ = false, has_prewarm_ = true;
+    hybrid::OptimizeRequest hybrid_request_;
+    std::unique_ptr<hybrid::CollectionCoordinatorImpl> hybrid_collection_;
+    std::thread hybrid_thread_;
 
     page_table_service::PageTableServiceImpl* impl_;
 };
@@ -149,6 +195,8 @@ int socket_start_server(Server *server) {
 
     // 关闭套接字
     close(serverSocket);
+
+    if (!server->has_prewarm_) server->StartHybrid();
 
     return 0;
 }
@@ -217,8 +265,10 @@ int socket_finish_server(Server *server) {
                 CHECK_EQ(send(fd, "SYN-BEGIN", 9, 0), 9);
                 close(fd);
             }
+            server->StartHybrid();
             continue;
         }
+        if (!drain_round) server->FinishHybrid();
         for (int socket : clientSockets) {
             send(socket, "SYN-FINISH", 10, 0);
             close(socket);

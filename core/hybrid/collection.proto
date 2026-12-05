@@ -25,6 +25,7 @@ message Transaction {
     uint64 abort_ns = 11;
     uint64 total_ns = 12;
     bool complete = 13;
+    uint64 rule_version = 14;
 }
 message PageCost {
     int32 table_id = 1;
@@ -34,7 +35,7 @@ message PageCost {
     uint64 total_ns = 5;
     uint64 log_wait_ns = 6;
 }
-message Window { uint64 hybrid_collect_epoch_id = 1; }
+message Window { uint64 hybrid_collect_epoch_id = 1; uint64 rule_version = 2; }
 message Ack { bool ok = 1; string error = 2; }
 message ReadRequest {
     uint64 hybrid_collect_epoch_id = 1;
@@ -60,8 +61,31 @@ service CollectionNode {
     rpc StartCollect(Window) returns (Ack);
     rpc StopCollect(Window) returns (Ack);
     rpc ReadCollected(ReadRequest) returns (ReadReply);
+    rpc InstallRules(RuleSet) returns (Ack);
 }
-message CollectRequest { uint32 seconds = 1; }
+message KeyRule { int32 table_id = 1; uint64 key = 2; int32 target = 3; }
+message RuleSet { uint64 version = 1; repeated KeyRule keys = 2; string protocol = 3; }
+message OptimizeRequest {
+    uint32 baseline_seconds = 1;
+    uint32 calibration_seconds = 2;
+    uint32 evaluation_seconds = 3;
+    double random_fraction = 4;
+    uint64 seed = 5;
+    uint32 candidate_pages = 6;
+    uint32 group_size = 7;
+    uint32 beam_width = 8;
+    string protocol = 9;
+}
+message OptimizeReply {
+    bool complete = 1;
+    string error = 2;
+    string directory = 3;
+    uint32 sampled_pages = 4;
+    uint32 selected_pages = 5;
+    uint64 rule_version = 6;
+    double estimated_saved_ns = 7;
+}
+message CollectRequest { uint32 seconds = 1; uint64 rule_version = 2; }
 message CollectReply {
     uint64 hybrid_collect_epoch_id = 1;
     bool complete = 2;

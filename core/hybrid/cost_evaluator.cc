@@ -142,4 +142,43 @@ FixEstimate CostEvaluator::EvaluateFixNewPage(WorkloadIndex::PageKey page, int t
         result.net_saved_ns = *result.execution_saved_ns - *result.commit_added_ns;
     return result;
 }
+FixEstimate CostEvaluator::EvaluateFixedPages(const FixedRules& rules, const FixCostTable& costs) const {
+    FixEstimate result;
+    double execution = 0, commit = 0;
+    std::set<size_t> affected;
+    for (const auto& [page, target] : rules) {
+        // Only reuse the execution term here: a single-page commit bucket may be
+        // missing even when the joint configuration has a measured bucket.
+        const auto one = EvaluateFixNewPage(page, target, {}, costs);
+        if (!one.error.empty()) { result.error = one.error; return result; }
+        if (!one.execution_saved_ns) {
+            result.error = "missing page-access calibration"; return result;
+        }
+        execution += *one.execution_saved_ns;
+        const auto& txns = index_.Pages().at(page).transactions;
+        affected.insert(txns.begin(), txns.end());
+    }
+    result.affected_transactions = affected.size();
+    for (size_t number : affected) {
+        const auto& t = index_.Transactions()[number].record;
+        if (!t.committed()) { ++result.aborted_transactions; continue; }
+        ++result.committed_transactions;
+        const auto before = Writers(t, {}), after = Writers(t, rules);
+        if (before == after) continue;
+        ++result.participant_sets_changed;
+        const FixCostTable::CommitKey from{before.size(), before.count(t.home()) != 0};
+        const FixCostTable::CommitKey to{after.size(), after.count(t.home()) != 0};
+        if (from == to) continue;
+        const auto a = costs.commit_ns.find(from), b = costs.commit_ns.find(to);
+        if (a == costs.commit_ns.end() || b == costs.commit_ns.end() ||
+            !ValidCost(a->second) || !ValidCost(b->second)) {
+            result.error = "missing commit-path calibration"; return result;
+        }
+        commit += b->second - a->second;
+    }
+    result.execution_saved_ns = execution;
+    result.commit_added_ns = commit;
+    result.net_saved_ns = execution - commit;
+    return result;
+}
 } // namespace hybrid

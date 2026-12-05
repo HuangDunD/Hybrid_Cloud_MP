@@ -9,7 +9,8 @@
 
 
 // BLink 的多节点索引同步走的也是 lazy ，不需要统计，这个 need_to_record 就是用来隔离 BLink 的
-Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase) {
+// delegated = true 表示是我在帮2pc的home节点去获取页面，在这个mode下不用统计，因为2pc的home节点会统计
+Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase, bool delegated) {
     assert(node_->lazy_local_page_lock_tables[table_id] != nullptr);
     bool need_to_record = (table_id < 10000);
     const bool cost_sample = need_to_record && CostModelActive();
@@ -171,7 +172,7 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
             elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
         if (phase != benchmark_stats::Commit)
             node_->page_cost_stats_.RecordLazy(table_id, page_id, page_cost::Kind::Read, lock_remote,
-                elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
+                elapsed, local_lock_done - access_start, push_stats.log_wait_ns, delegated);
     }
     if (cost_sample && (!cost_state.usable || lock_remote)) {
         page_cost_model_.Observe({table_id, page_id, page_cost::Kind::Read},
@@ -180,7 +181,7 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
     return page;
 }
 
-Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase, bool create_undo) {
+Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase, bool create_undo, bool delegated) {
 #ifdef MVCC_CLUSTER_TEST
     if (table_id < 10000) RunMvccGate({}, getNodeID(), "main_fetch_x");
 #endif
@@ -365,7 +366,7 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
             elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
         if (phase != benchmark_stats::Commit)
             node_->page_cost_stats_.RecordLazy(table_id, page_id, cost_state.upgrade ? page_cost::Kind::Upgrade : page_cost::Kind::Write, lock_remote,
-                elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
+                elapsed, local_lock_done - access_start, push_stats.log_wait_ns, delegated);
     }
     if (cost_sample && (!cost_state.usable || lock_remote)) {
         page_cost_model_.Observe({table_id, page_id, cost_state.upgrade ? page_cost::Kind::Upgrade

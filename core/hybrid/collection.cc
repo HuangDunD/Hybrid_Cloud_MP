@@ -5,13 +5,14 @@
 namespace hybrid {
 Collector& Local() { static Collector collector; return collector; }
 
-bool Collector::Start(uint64_t id) {
+bool Collector::Start(uint64_t id, uint64_t rule_version) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!id) return false;
-    if (id == id_) return Active() == id;
+    if (id == id_) return Active() == id && rule_version_ == rule_version;
     if (Active() || pending_ || (id_ && !stopped_)) return false;
     transactions_.clear(); costs_.clear();
     id_ = id; start_ns_ = NowNs(); stop_ns_ = 0; stopped_ = false;
+    rule_version_ = rule_version;
     active_.store(id, std::memory_order_relaxed);
     return true;
 }
@@ -32,9 +33,10 @@ bool Collector::Stop(uint64_t id, std::vector<PageCost> costs) {
     stopped_ = true;
     return true;
 }
-uint64_t Collector::Begin() {
+uint64_t Collector::Begin(uint64_t rule_version) {
     if (!Active()) return 0;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (rule_version_ && rule_version != rule_version_) return 0;
     const auto id = Active();
     if (id) ++pending_;
     return id;
@@ -65,12 +67,12 @@ void Collector::Read(const ReadRequest& request, ReadReply& reply) {
                    reply.cost_cursor() == costs_.size());
 }
 
-void TransactionObservation::Begin(int home, uint64_t txn, int mode, const std::string& protocol) {
-    const auto id = Local().Begin();
+void TransactionObservation::Begin(int home, uint64_t txn, int mode, const std::string& protocol, uint64_t rule_version) {
+    const auto id = Local().Begin(rule_version);
     if (!id) return;
     row_.Clear(); keys_.clear(); began_ = NowNs();
     row_.set_hybrid_collect_epoch_id(id); row_.set_home(home); row_.set_transaction_id(txn);
-    row_.set_system_mode(mode); row_.set_protocol(protocol);
+    row_.set_system_mode(mode); row_.set_protocol(protocol); row_.set_rule_version(rule_version);
 }
 void TransactionObservation::Visit(int table, uint64_t key, int page, int executor, bool write) {
     if (!Active()) return;

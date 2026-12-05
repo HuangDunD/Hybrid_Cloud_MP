@@ -1,6 +1,7 @@
 #pragma once
 #include "workload/key_partition.h"
 #include "hybrid/collection_rpc.h"
+#include "hybrid/rules.h"
 #include "workload/tpcc/partition.h"
 #include "oltp/catalog.h"
 #include "undo/manager.h"
@@ -275,6 +276,10 @@ public:
         CHECK(rid.page_no_ == INVALID_PAGE_ID || is_partitioned_page(table, rid.page_no_, getNodeID()));
         return rid;
     }
+    hybrid::RuleStore hybrid_rules_;
+    bool hybrid_enabled_ = false;
+    bool HybridEnabled() const { return hybrid_enabled_; }
+
     // MIX only defers home-executed rows. Delegated locks require explicit Release.
     bool UsesDeferredAbort() const { return SYSTEM_MODE == 1 || (SYSTEM_MODE == 4 && WORKLOAD_MODE != 4); }
     bool IsLazyWorkload() const { return SYSTEM_MODE == 1 && WORKLOAD_MODE != 4; }
@@ -291,7 +296,7 @@ public:
     void ResetBenchmarkStats();
     bool CostModelActive() const {
         return SYSTEM_MODE == 4 && (WORKLOAD_MODE == 0 || WORKLOAD_MODE == 2 || oltp::Enabled(WORKLOAD_MODE))
-               && page_cost_model_.config().enabled;
+               && !hybrid_enabled_ && page_cost_model_.config().enabled;
     }
     bool OnlineCostActive() const {
         return CostModelActive() && page_cost_model_.config().online.enabled;
@@ -333,6 +338,7 @@ public:
             auto json_config = JsonConfig::load_file(config_filepath);
             auto local_compute_node = json_config.get("local_compute_node");
             preload_pages = local_compute_node.get("benchmark_preload_pages").get_bool(false);
+            hybrid_enabled_ = SYSTEM_MODE == 4 && local_compute_node.get("hybrid_enabled").get_bool(false);
             two_pc_variant_configured_ = TwoPCVariantConfigured(local_compute_node);
             two_pc_variant_ = ReadTwoPCVariant(local_compute_node, SYSTEM_MODE == 4);
             page_cost_model_.Configure(page_cost::Config::Read(json_config));
@@ -448,6 +454,14 @@ public:
             compute_node_service::ComputeNodeServiceImpl compute_node_service_impl(this);
             hybrid::CollectionNodeImpl hybrid_collection([this](uint64_t id) {
                 return node_->page_cost_stats_.CollectedCosts(id);
+            }, [this](const hybrid::RuleSet& rules) {
+                if (!HybridEnabled()) return std::string("node is not running Hybrid");
+                if (rules.protocol() != two_pc_variant_) return std::string("commit protocol differs");
+                for (const auto& key : rules.keys())
+                    if (key.table_id() < 0 || key.target() < 0 || key.target() >= ComputeNodeCount)
+                        return std::string("invalid key target");
+                hybrid_rules_.Install(rules);
+                return std::string{};
             });
             CHECK_EQ(server.AddService(&hybrid_collection, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
             twopc_service::TwoPCServiceImpl twoPC_service_impl(this);
@@ -1263,8 +1277,8 @@ public:
     // ****************** eager release end *********************
 
     // ****************** for lazy release *********************
-    Page* rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount);
-    Page* rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount, bool create_undo = false);
+    Page* rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount, bool delegated = false);
+    Page* rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount, bool create_undo = false, bool delegated = false);
     void CompleteLazyRecall(table_id_t table, page_id_t page, LRLocalPageLock* local,
                             bool use_push_scheduler);
     void rpc_lazy_release_s_page(table_id_t table_id, page_id_t page_id);
