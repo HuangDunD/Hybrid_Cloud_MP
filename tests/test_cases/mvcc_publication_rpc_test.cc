@@ -9,10 +9,9 @@
 using namespace mvcc;
 int main() {
     EnableFatalChecks();
-    const std::string epoch(16, 'r');
     std::atomic<Timestamp> now{0};
     RemoteTso tso{[&] { return now.load(); }, [&](Timestamp) { return ++now; }};
-    SnapshotNode home(epoch, 0, {0, 1}, tso), peer(epoch, 1, {0, 1}, tso);
+    SnapshotNode home(0, {0, 1}, tso), peer(1, {0, 1}, tso);
     struct Host final : PublicationHost {
         explicit Host(SnapshotNode& node) : node(node) {}
         std::optional<Status> LookupStatus(const TxnId& id) const override { return node.Lookup(id); }

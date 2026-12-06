@@ -5,16 +5,15 @@
 
 namespace mvcc {
 namespace {
-constexpr uint32_t kProtocolVersion = 5;
+constexpr uint32_t kProtocolVersion = 6;
 void Encode(const Context& c, mvcc_wire::Context* wire) {
-    wire->set_epoch(c.id.epoch);
     wire->set_home(c.id.home);
     wire->set_local_id(c.id.local);
     wire->set_snapshot_ts(c.snapshot);
 }
 Context Decode(const mvcc_wire::Context& wire) {
     CHECK(wire.IsInitialized());
-    return {{wire.epoch(), wire.home(), wire.local_id()}, wire.snapshot_ts()};
+    return {{wire.home(), wire.local_id()}, wire.snapshot_ts()};
 }
 mvcc_wire::ContextRequest Request(const Context& c) {
     mvcc_wire::ContextRequest r;
@@ -64,14 +63,14 @@ void PublicationService::ReadCreatorAt(google::protobuf::RpcController*, const m
     brpc::ClosureGuard guard(done);
     CHECK(request->IsInitialized() && request->creator().protocol_version() == kProtocolVersion);
     const auto& id = request->creator();
-    *response = Encode(node_.ReadCreatorAt({id.epoch(), id.home(), id.local_id()}, request->snapshot()));
+    *response = Encode(node_.ReadCreatorAt({id.home(), id.local_id()}, request->snapshot()));
 }
 void PublicationService::QueryStatus(google::protobuf::RpcController*, const mvcc_wire::StatusRequest* request,
                                     mvcc_wire::StatusReply* response, google::protobuf::Closure* done) {
     brpc::ClosureGuard guard(done);
     CHECK(request->IsInitialized() && request->protocol_version() == kProtocolVersion);
-    CHECK(request->epoch().size() == 16 && request->local_id() != 0);
-    *response = Encode(host_.LookupStatus({request->epoch(), request->home(), request->local_id()}));
+    CHECK(request->local_id() != 0);
+    *response = Encode(host_.LookupStatus({request->home(), request->local_id()}));
 }
 bool SendAttach(brpc::Channel& channel, const Context& context) {
     mvcc_wire::PublicationService_Stub stub(&channel);
@@ -96,7 +95,6 @@ namespace {
 mvcc_wire::StatusRequest StatusRequest(const TxnId& id) {
     mvcc_wire::StatusRequest request;
     request.set_protocol_version(kProtocolVersion);
-    request.set_epoch(id.epoch);
     request.set_home(id.home);
     request.set_local_id(id.local);
     return request;

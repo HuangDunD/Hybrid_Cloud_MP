@@ -11,9 +11,9 @@ uint64_t Get(const char* p, size_t n) {
     for (size_t i = 0; i < n; ++i) v |= uint64_t(uint8_t(p[i])) << (8 * i);
     return v;
 }
-constexpr uint32_t kCompactRedo = 2;
-constexpr size_t kLegacyFixed = 4 + 4 + kKeyBytes + 28 + 4 + 4;
-constexpr size_t kCompactFixed = kLegacyFixed - 28;
+constexpr uint32_t kCompactRedo = 4;
+constexpr size_t kLegacyFixed = 4 + 4 + kKeyBytes + kTxnBytes + 4 + 4;
+constexpr size_t kCompactFixed = kLegacyFixed - kTxnBytes;
 
 bool HasRecord(Operation op) {
     return op == Operation::Append || op == Operation::FirstAppend;
@@ -31,7 +31,6 @@ Redo::Redo(Operation op, PageKey key, mvcc::TxnId txn, uint64_t previous, uint32
     record = std::move(r);
     Validate(page);
     Validate(segment);
-    CHECK(page.epoch == segment.epoch);
     prev_lsn_ = previous;
     log_tid_ = segment.local;
     log_node_id_ = page.writer;
@@ -50,10 +49,11 @@ std::string Redo::Payload() const {
     if (legacy_encoding_) {
         out.replace(pos, kKeyBytes, EncodeKey(page));
         pos += kKeyBytes;
-        out.replace(pos, 28, EncodeTxn(segment));
-        pos += 28;
+        out.replace(pos, kTxnBytes, EncodeTxn(segment));
+        pos += kTxnBytes;
     } else {
-        // Shared epoch once. The envelope supplies page.writer and segment.local.
+        // Page identity owns the undo namespace; the transaction ID is numeric.
+        // The envelope supplies page.writer and segment.local.
         Put(&out[pos], uint32_t(page.kind), 4); pos += 4;
         out.replace(pos, 16, page.epoch); pos += 16;
         Put(&out[pos], page.number, 4); pos += 4;
@@ -69,7 +69,7 @@ std::string Redo::Payload() const {
 }
 void Redo::serialize(char* dest) const {
     CHECK(log_type_ == LogType::UNDO_PAGE && lsn_ > prev_lsn_ && log_node_id_ == int(page.writer) &&
-          log_tid_ == segment.local && page.epoch == segment.epoch);
+          log_tid_ == segment.local);
     const auto payload = Payload();
     CHECK(log_tot_len_ == LOG_HEADER_SIZE + payload.size() + 8);
     LogRecord::serialize(dest);
@@ -102,8 +102,8 @@ void Redo::Decode(const char* src, size_t size) {
         CHECK(operation != Operation::FirstAppend);
         page = DecodeKey({src + pos, kKeyBytes});
         pos += kKeyBytes;
-        segment = DecodeTxn({src + pos, 28});
-        pos += 28;
+        segment = DecodeTxn({src + pos, kTxnBytes});
+        pos += kTxnBytes;
     } else {
         page.kind = PageKind(Get(src + pos, 4)); pos += 4;
         page.epoch.assign(src + pos, 16); pos += 16;
@@ -111,7 +111,7 @@ void Redo::Decode(const char* src, size_t size) {
         page.number = Get(src + pos, 4); pos += 4;
         page.generation = Get(src + pos, 8); pos += 8;
         CHECK(Get(src + pos, 4) == 0); pos += 4;
-        segment = {page.epoch, uint32_t(Get(src + pos, 4)), log_tid_};
+        segment = {uint32_t(Get(src + pos, 4)), log_tid_};
         pos += 4;
         Validate(page);
         Validate(segment);
@@ -122,7 +122,7 @@ void Redo::Decode(const char* src, size_t size) {
     pos += 4;
     CHECK(bytes == size - pos - 8);
     CHECK(log_type_ == LogType::UNDO_PAGE && lsn_ > prev_lsn_ && log_node_id_ == int(page.writer) &&
-          log_tid_ == segment.local && page.epoch == segment.epoch);
+          log_tid_ == segment.local);
     if (HasRecord(operation))
         record = DecodeRecord({src + pos, size_t(bytes)});
     else {

@@ -15,7 +15,7 @@ DataItem* RowAt(char* data, const RmFileHdr& file, const undo::RowId& id) {
     auto* item = reinterpret_cast<DataItem*>(data + offset + sizeof(key));
     CHECK(item->table_id == int(id.table) && item->value_size > 0 &&
           size_t(file.record_size_) == sizeof(DataItem) + item->value_size);
-    CHECK(item->mvcc.format == 0x4d564332 && item->mvcc.reserved == 0 && item->mvcc.initial <= 1 &&
+    CHECK(item->mvcc.format == RowFields{}.format && item->mvcc.reserved == 0 && item->mvcc.initial <= 1 &&
           item->valid <= 1);
     return item;
 }
@@ -26,12 +26,9 @@ undo::RowImage RowFromValue(const DataItem& item, const char* value, const undo:
     row.version.initial = item.mvcc.initial;
     row.version.deleted = !item.valid;
     if (row.version.initial) {
-        const std::array<char, 16> empty{};
-        CHECK(item.mvcc.creator_local == 0 && item.mvcc.creator_home == 0 &&
-              item.mvcc.creator_epoch == empty);
+        CHECK(item.mvcc.creator_local == 0 && item.mvcc.creator_home == 0);
     } else
-        row.version.creator = {std::string(item.mvcc.creator_epoch.data(), 16), item.mvcc.creator_home,
-                               item.mvcc.creator_local};
+        row.version.creator = {item.mvcc.creator_home, item.mvcc.creator_local};
     row.previous = undo::DecodeRef({item.mvcc.history.data(), item.mvcc.history.size()});
     CHECK(row.version.initial == row.previous.empty()) << "P3 existing-row lineage";
     CHECK(item.value_size > 0);
@@ -63,7 +60,6 @@ void SetFields(DataItem& item, const undo::RowImage& row) {
         undo::Validate(row.version.creator);
         item.mvcc.creator_home = row.version.creator.home;
         item.mvcc.creator_local = row.version.creator.local;
-        memcpy(item.mvcc.creator_epoch.data(), row.version.creator.epoch.data(), 16);
     }
     const auto ref = undo::EncodeRef(row.previous);
     memcpy(item.mvcc.history.data(), ref.data(), ref.size());

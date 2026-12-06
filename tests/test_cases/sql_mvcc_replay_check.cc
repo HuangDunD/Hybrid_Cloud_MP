@@ -26,7 +26,7 @@ static undo::RowImage Previous(const undo::RowImage& current) {
 
 // Read the actual decision IDs independently of the recovered TIT. Also check
 // that no record in a writer stream uses the transaction ID after its Abort.
-static std::vector<mvcc::TxnId> AbortedWriters(const std::string& epoch, int members) {
+static std::vector<mvcc::TxnId> AbortedWriters(int members) {
     std::vector<mvcc::TxnId> result;
     for (int home = 0; home < members; ++home) {
         const std::string stream = "LOG_FILE_" + std::to_string(home);
@@ -46,7 +46,7 @@ static std::vector<mvcc::TxnId> AbortedWriters(const std::string& epoch, int mem
                 CHECK(record.log_node_id_ == home && !terminal.count(record.log_tid_));
                 if (record.log_type_ == LogType::ABORT) {
                     CHECK(record.log_tid_ && terminal.insert(record.log_tid_).second);
-                    result.push_back({epoch, uint32_t(home), record.log_tid_});
+                    result.push_back({uint32_t(home), record.log_tid_});
                 }
                 i += record.log_tot_len_;
             }
@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
     CHECK(original.value == expected);
     const bool audit = argc > 1 && std::string_view(argv[1]) == "--audit-aborts";
     const int first_peer = audit ? 2 : 1;
-    const auto aborted = audit ? AbortedWriters(current.version.creator.epoch, argc - first_peer)
+    const auto aborted = audit ? AbortedWriters(argc - first_peer)
                                : std::vector<mvcc::TxnId>{};
     for (int i = first_peer; i < argc; ++i) {
         brpc::Channel channel;

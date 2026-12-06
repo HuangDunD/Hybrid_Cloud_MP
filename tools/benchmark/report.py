@@ -249,6 +249,8 @@ def mvcc_timing_report(cluster, storage, attempts):
             calls = total(sources, MVCC_COUNT_KEYS.get(name, name + "_count"))
             ns = total(sources, MVCC_NS_KEYS.get(name, name + "_ns"))
             add(name, calls, ns, meaning)
+    # Begin is expanded in time_details; retain its overview fields for comparison.csv.
+    rows = [row for row in rows if row[0] not in ("txn_begin", "tso_snapshot_rpc")]
     timing = table("mvcc_timing", ("operation", "calls", "total_ms", "us_per_call",
                                     "us_per_attempt", "calls_per_attempt", "scope"), rows)
     timing += ("Times include blocking. Nested operations and background work overlap. "
@@ -360,10 +362,6 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
     sections.append(table("txn_time_breakdown", ("stage", "total_s", "avg_ms_per_attempt", "denominator", "population"), rows))
 
     timing, mvcc_overview = mvcc_timing_report(cluster, storage, attempts)
-    sections.append(timing)
-    sections.append(table("undo_activity", ("metric", "kind", "cluster", *(f.parent.name for f in files), "scope"), [
-        (key, kind, total(cluster, key), *(node.get(key) for node in nodes), scope)
-        for key, kind, scope in UNDO_ACTIVITY]))
     if on_mvcc_timing is not None:
         on_mvcc_timing(timing, mvcc_overview)
 
@@ -392,6 +390,13 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         entered = measured_sum(counts.values())
         single_count = measured_sum([counts["single_local"], counts["single_remote"]])
         detail("transaction_stages", None, None, "coordinator time; count = transactions")
+        begin_ns = total(cluster, "stats_txn_begin_ns")
+        snapshot_ns = total(cluster, "tso_snapshot_rpc_ns")
+        detail("├─ begin", measured, begin_ns, "all completed attempts, including aborts")
+        detail("│  ├─ tso_snapshot_rpc", measured, snapshot_ns,
+               "included in begin; snapshot RPC elapsed time per attempt")
+        detail("│  └─ other", measured, remainder(begin_ns, [snapshot_ns]),
+               "begin minus snapshot RPC; local cleanup, registration and remaining overhead")
         for stage, stem, last in (("execute", "execute_ns", False), ("commit", "total_ns", True)):
             values = {p: total(cluster, "stats_commit_" + p + "_" + stem) for p in paths}
             stage_total = total(cluster, "stats_txn_" + stage + "_ns")
@@ -521,6 +526,10 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         sections.append(table("time_details", ("slice", "total_s", "ms_per_issued_attempt", "included_in"), [
             (label, total(cluster, key), divide(total(cluster, key), attempts, 1000), parent)
             for label, key, parent in slices]))
+    sections.append(timing)
+    sections.append(table("undo_activity", ("metric", "kind", "cluster", *(f.parent.name for f in files), "scope"), [
+        (key, kind, total(cluster, key), *(node.get(key) for node in nodes), scope)
+        for key, kind, scope in UNDO_ACTIVITY]))
     disk = (storage_device_io(directory, files) if complete else None) or {}
     sample_s = disk.get("seconds")
     phases = [

@@ -603,7 +603,7 @@ undo::RowImage ComputeServer::Read2pcVisibleRow(table_id_t table, const Rid& rid
         std::optional<mvcc::TxnId> owner;
         if (item->lock == EXCLUSIVE_LOCKED) {
             CHECK(item->timeStamp && (item->timeStamp & 255) == item->txn_home_node);
-            owner = mvcc::TxnId{reader.id.epoch, item->txn_home_node, item->timeStamp >> 8};
+            owner = mvcc::TxnId{item->txn_home_node, item->timeStamp >> 8};
         }
         twopc_service::ReleasePage(*this, table, rid.page_no_, false);
         // Before Prepare has installed this row, the lock is the only trace of
@@ -734,7 +734,7 @@ LLSN ComputeServer::Install2pcMvccWrite(const twopc_service::PreparedWrite& writ
     const Rid rid{item_id.page_no(), item_id.slot_id()};
     const auto hdr = get_file_hdr_cached(table_id);
     CHECK(value.size() == size_t(hdr->record_size_ - sizeof(DataItem)));
-    CHECK(undo.page.writer == uint32_t(participant) && undo.page.epoch == context.id.epoch);
+    CHECK(undo.page.writer == uint32_t(participant));
     auto key = write.key();
     CHECK(before.id == twopc_service::Identify(table_id, rid, key));
     auto after = before;

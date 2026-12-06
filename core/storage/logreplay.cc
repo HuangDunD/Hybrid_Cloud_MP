@@ -1068,7 +1068,7 @@ void LogReplay::CheckHistory(const LogRecord& log) {
     const std::array<char, sizeof(item.mvcc)> legacy_fields{};
     if (mode == "sql" && update.history == UpdateHistory::Legacy &&
         memcmp(&item.mvcc, legacy_fields.data(), legacy_fields.size()) == 0) return;
-    CHECK(item.mvcc.format == 0x4d564332 && item.value_size > 0);
+    CHECK(item.mvcc.format == mvcc::RowFields{}.format && item.value_size > 0);
     CHECK(update.new_value_.value_size_ == sizeof(DataItem) + item.value_size);
     const auto ref = undo::DecodeRef({item.mvcc.history.data(), item.mvcc.history.size()});
     if (update.history == UpdateHistory::Retain) return;
@@ -1079,9 +1079,7 @@ void LogReplay::CheckHistory(const LogRecord& log) {
             ref.page.writer != uint32_t(log.log_node_id_)) return;
     }
     CHECK(!ref.empty() && !item.mvcc.initial && item.mvcc.creator_local == update.log_tid_);
-    const mvcc::TxnId creator{std::string(item.mvcc.creator_epoch.data(), item.mvcc.creator_epoch.size()),
-                              item.mvcc.creator_home, item.mvcc.creator_local};
-    CHECK(ref.page.epoch == creator.epoch);
+    const mvcc::TxnId creator{item.mvcc.creator_home, item.mvcc.creator_local};
     CHECK(ref.page.writer == uint32_t(log.log_node_id_)) << "new version undo must be in this writer stream";
     CHECK(ref.lsn < log.lsn_);
     // P3 uses one ordered writer stream and synchronous replay. Its undo redo

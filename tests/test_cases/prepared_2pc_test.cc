@@ -156,7 +156,6 @@ static void CheckFormatAndContext(uint32_t version) {
     // P5 idempotency: an applied prepared write set answers the same Commit
     // again, rejects another snapshot, and records exactly one Release.
     twopc_service::PrepareRequest mvcc_request = Request(version);
-    mvcc_request.mutable_mvcc()->set_epoch(std::string(16, 'e'));
     mvcc_request.mutable_mvcc()->set_home(mvcc_request.identity().coordinator_node());
     mvcc_request.mutable_mvcc()->set_local_id(mvcc_request.transaction_id());
     mvcc_request.mutable_mvcc()->set_snapshot_ts(3);
@@ -279,7 +278,6 @@ static void CheckFormatAndContext(uint32_t version) {
     single.set_commit_ts(7);
     single.set_transaction_id(mvcc_request.transaction_id());
     single.set_start_ts(mvcc_request.start_ts());
-    single.mutable_mvcc()->set_epoch(std::string(16, 'e'));
     single.mutable_mvcc()->set_home(0);
     single.mutable_mvcc()->set_local_id(mvcc_request.transaction_id());
     single.mutable_mvcc()->set_snapshot_ts(3);

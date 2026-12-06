@@ -176,8 +176,7 @@ uint64_t Checksum(std::string_view bytes) {
     return h;
 }
 void Validate(const mvcc::TxnId& id) {
-    CHECK(id.epoch.size() == 16 && id.epoch != ZeroBytes<16>() && id.local > 0 &&
-          id.home < MAX_REMOTE_NODE_NUM);
+    CHECK(id.local > 0 && id.home < MAX_REMOTE_NODE_NUM);
 }
 void Validate(const PageKey& k) {
     CHECK(k.kind == PageKind::Undo && k.epoch.size() == 16 && k.epoch != ZeroBytes<16>())
@@ -250,17 +249,15 @@ PageKey DecodeKey(std::string_view bytes) {
 std::string EncodeTxn(const mvcc::TxnId& id) {
     Validate(id);
     Encoder e;
-    e.bytes.reserve(28);
-    e.Raw(id.epoch);
+    e.bytes.reserve(kTxnBytes);
     e.U(id.home, 4);
     e.U(id.local, 8);
     return e.bytes;
 }
 mvcc::TxnId DecodeTxn(std::string_view bytes) {
-    CHECK(bytes.size() == 28);
+    CHECK(bytes.size() == kTxnBytes);
     Decoder d(bytes);
     mvcc::TxnId id;
-    id.epoch = std::string(d.Raw(16));
     id.home = d.U(4);
     id.local = d.U(8);
     d.End();
@@ -279,7 +276,7 @@ static void PutRow(Encoder& e, const RowImage& r, bool include_ref) {
     e.U(r.version.deleted, 1);
     if (r.version.initial) {
         CHECK(r.version.creator == mvcc::TxnId{});
-        e.Raw(ZeroBytes<28>());
+        e.Raw(ZeroBytes<kTxnBytes>());
     } else
         e.Raw(EncodeTxn(r.version.creator));
     if (include_ref) PutRef(e, r.previous);
@@ -305,9 +302,9 @@ static RowImage ReadRow(std::string_view bytes, bool include_ref) {
     CHECK(initial <= 1 && deleted <= 1);
     r.version.initial = initial;
     r.version.deleted = deleted;
-    auto creator = d.Raw(28);
+    auto creator = d.Raw(kTxnBytes);
     if (initial)
-        CHECK(creator == ZeroBytes<28>());
+        CHECK(creator == ZeroBytes<kTxnBytes>());
     else
         r.version.creator = DecodeTxn(creator);
     if (include_ref) r.previous = GetRef(d);
@@ -439,8 +436,7 @@ Header Inspect(const PageBytes& bytes) {
     Header h;
     CHECK(d.U(4) == kPageMagic && d.U(4) == kFormat);
     h.key = DecodeKey(d.Raw(kKeyBytes));
-    h.segment = DecodeTxn(d.Raw(28));
-    CHECK(h.key.epoch == h.segment.epoch);
+    h.segment = DecodeTxn(d.Raw(kTxnBytes));
     h.init_lsn = d.U(8);
     h.lsn = d.U(8);
     h.seal_lsn = d.U(8);
@@ -462,7 +458,7 @@ Header Inspect(const PageBytes& bytes) {
 PageBytes Initialize(const PageKey& k, const mvcc::TxnId& segment, uint64_t lsn) {
     Validate(k);
     Validate(segment);
-    CHECK(k.epoch == segment.epoch && lsn > 0);
+    CHECK(lsn > 0);
     PageBytes bytes{};
     Header h{k, segment, lsn, lsn, 0, 0, uint32_t(kPageHeaderBytes), 0};
     SetHeader(bytes, h);
@@ -479,7 +475,6 @@ void Append(PageBytes& bytes, uint32_t slot, const Record& record, uint64_t prev
     const bool first_append = !h.count && previous == 0 && h.init_lsn == lsn && h.lsn == lsn;
     CHECK(!h.seal_lsn && slot == h.count && (first_append || h.lsn == previous) && lsn > previous);
     CHECK(encoded.size() + kEntryBytes <= PAGE_SIZE - kChecksumBytes - h.used);
-    CHECK(record.old.version.initial || record.old.version.creator.epoch == h.key.epoch);
     CHECK(record.old.previous.empty() || record.old.previous.page.epoch == h.key.epoch);
     if (h.count) {
         const auto previous_entry = EntryAt(bytes, h, h.count - 1);

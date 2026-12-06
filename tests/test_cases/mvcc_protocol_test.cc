@@ -13,7 +13,6 @@
 
 using namespace mvcc;
 namespace {
-const std::string epoch(16, 'm');
 struct TestClock {
     std::atomic<Timestamp> timestamp{0};
     RemoteTso Client() {
@@ -27,8 +26,8 @@ struct TestClock {
 
 struct Cluster {
     TestClock clock;
-    SnapshotNode a{epoch, 0, {0, 1}, clock.Client()};
-    SnapshotNode b{epoch, 1, {0, 1}, clock.Client()};
+    SnapshotNode a{0, {0, 1}, clock.Client()};
+    SnapshotNode b{1, {0, 1}, clock.Client()};
 };
 void RemoteTsoDelayedReply() {
     using namespace std::chrono_literals;
@@ -43,8 +42,8 @@ void RemoteTsoDelayedReply() {
         reply.wait();
         return c;
     }};
-    SnapshotNode home(epoch, 0, {0, 1}, tso);
-    SnapshotNode peer(epoch, 1, {0, 1}, tso);
+    SnapshotNode home(0, {0, 1}, tso);
+    SnapshotNode peer(1, {0, 1}, tso);
     const auto writer = home.Begin(1);
     const Version changed{writer.context().id, false, false};
     const auto old = peer.Begin(1);
@@ -144,15 +143,15 @@ static void RecoveredSnapshot() {
     image.committed = {{0, {{2, 3}, {6, 6}}}, {1, {{2, 2}}}};
     TestClock clock;
     clock.timestamp = image.max_commit_ts;
-    SnapshotNode reader(epoch, 1, {0, 1}, clock.Client(), image);
+    SnapshotNode reader(1, {0, 1}, clock.Client(), image);
     const auto next = reader.Begin(7);
     CHECK(next.context().snapshot == 4);
-    CHECK(reader.Lookup({epoch, 0, 3})->commit_ts == 4);
-    CHECK(reader.Lookup({epoch, 1, 2})->state == State::Committed);
-    CHECK(!reader.Lookup({epoch, 0, 4}) && !reader.Lookup({epoch, 1, 3}));
+    CHECK(reader.Lookup({0, 3})->commit_ts == 4);
+    CHECK(reader.Lookup({1, 2})->state == State::Committed);
+    CHECK(!reader.Lookup({0, 4}) && !reader.Lookup({1, 3}));
     CHECK_EQ(reader.AllocateCommitTs(next.context()), 5);
-    Dies([&] { reader.Lookup({std::string(16, 'x'), 0, 2}); });
-    Dies([&] { reader.Attach({{epoch, 0, 9}, 3}); });
+    Dies([&] { reader.Lookup({2, 2}); });
+    Dies([&] { reader.Attach({{0, 9}, 3}); });
 
     // The missing slot 6 was reserved by a writer that lost its end record.
     // WAL may arrive in different timestamp order, including within one home.
@@ -161,14 +160,14 @@ static void RecoveredSnapshot() {
     image.committed[1].push_back({3, 3, 7});
     image.committed[1].push_back({4, 4, 5});
     clock.timestamp = image.max_commit_ts;
-    SnapshotNode mixed(epoch, 0, {0, 1}, clock.Client(), image);
-    CHECK(mixed.Lookup({epoch, 0, 2})->commit_ts == 4);
-    CHECK(mixed.Lookup({epoch, 0, 8})->commit_ts == 9);
-    CHECK(mixed.Lookup({epoch, 1, 3})->commit_ts == 7);
-    CHECK(mixed.Lookup({epoch, 1, 4})->commit_ts == 5);
+    SnapshotNode mixed(0, {0, 1}, clock.Client(), image);
+    CHECK(mixed.Lookup({0, 2})->commit_ts == 4);
+    CHECK(mixed.Lookup({0, 8})->commit_ts == 9);
+    CHECK(mixed.Lookup({1, 3})->commit_ts == 7);
+    CHECK(mixed.Lookup({1, 4})->commit_ts == 5);
     CHECK(mixed.Begin(20).context().snapshot == 9);
     image.committed[1].push_back({5, 5, 9});
-    Dies([&] { SnapshotNode corrupt(epoch, 1, {0, 1}, clock.Client(), image); });
+    Dies([&] { SnapshotNode corrupt(1, {0, 1}, clock.Client(), image); });
 }
 
 }

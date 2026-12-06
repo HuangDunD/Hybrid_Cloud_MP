@@ -22,7 +22,7 @@ Manager::Manager(std::string epoch, uint32_t node, Wal wal, PageAccess& access,
       wal_(std::move(wal)), access_(access),
       next_page_(recovered_pages), max_pages_(max_pages) {
     CHECK(recovered_pages <= addressable_pages_);
-    Validate(mvcc::TxnId{epoch_, node_, 1});
+    Validate(PageKey{PageKind::Undo, epoch_, node_, 1, 1});
     CHECK(wal_.enqueue);
 }
 bool Manager::AdmitNewWrite(const mvcc::Context& context, std::optional<WriteAddress> slot) {
@@ -75,7 +75,6 @@ Manager::LockedRows Manager::TakeLockedRows(const mvcc::TxnId& txn) {
 }
 std::shared_ptr<Manager::Segment> Manager::BeginWrite(const mvcc::Context& context) {
     Validate(context.id);
-    CHECK(context.id.epoch == epoch_);
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = segments_.find(context.id);
     if (it != segments_.end()) {
@@ -87,7 +86,6 @@ std::shared_ptr<Manager::Segment> Manager::BeginWrite(const mvcc::Context& conte
 }
 std::shared_ptr<Manager::Segment> Manager::Get(const mvcc::TxnId& txn) {
     Validate(txn);
-    CHECK(txn.epoch == epoch_);
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = segments_.find(txn);
     CHECK(it != segments_.end()) << "undo Begin required";
@@ -118,7 +116,6 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
     // PutRow validates identity, version and refs when encoding the record.
     // Check the original size before CompactFor can shrink it.
     CHECK(old.value.size() <= kMaxValueBytes);
-    CHECK(old.version.initial || old.version.creator.epoch == epoch_);
     CHECK(old.previous.empty() || old.previous.page.epoch == epoch_);
     Record record{segment->sequence + 1, segment->tail, old};
     if (successor) record.CompactFor(*successor);

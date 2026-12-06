@@ -151,6 +151,6 @@ struct DataItem {
 
 // const size_t DataItemSize = sizeof(DataItem); // 32 bytes
 
-static_assert(sizeof(DataItem) == 168, "MVC2 row header layout");
+static_assert(sizeof(DataItem) == 152, "MVC3 row header layout");
 
 using DataItemPtr = std::shared_ptr<DataItem>;

@@ -5,9 +5,6 @@
 
 namespace mvcc {
 namespace {
-void ValidEpoch(const std::string& epoch) {
-    CHECK(epoch.size() == 16 && epoch != std::string(16, '\0')) << "invalid MVCC epoch";
-}
 void CheckStatus(const Status& status) {
     switch (status.state) {
         case State::Active: case State::Committing: case State::Committed: case State::Aborted:
@@ -18,22 +15,20 @@ void CheckStatus(const Status& status) {
         << "only COMMITTED has a commit timestamp";
     CHECK(status.state != State::ReadOnlyFinished) << "read-only transaction cannot create a version";
 }
-void CheckVersion(const Snapshot& reader, const Version& v) {
+void CheckVersion(const Version& v) {
     if (v.initial) {
         CHECK(v.creator == TxnId{}) << "initial version must not name a transaction";
     } else {
-        CHECK(v.creator.epoch == reader.context().id.epoch && v.creator.local != 0)
-            << "version creator has invalid identity/epoch";
+        CHECK(v.creator.local != 0) << "version creator has invalid identity";
     }
 }
 }
-SnapshotNode::SnapshotNode(std::string epoch, NodeId self, std::set<NodeId> members,
+SnapshotNode::SnapshotNode(NodeId self, std::set<NodeId> members,
                            RemoteTso remote_tso, const Recovery& recovery)
-    : remote_tso_(std::move(remote_tso)), epoch_(std::move(epoch)), recovered_commits_(recovery.committed),
+    : remote_tso_(std::move(remote_tso)), recovered_commits_(recovery.committed),
       recovered_aborts_(recovery.aborted),
       recovery_floor_(recovery.max_commit_ts), self_(self), members_(std::move(members)) {
     CHECK(remote_tso_.snapshot && remote_tso_.commit);
-    ValidEpoch(epoch_);
     CHECK(members_.count(self_) == 1);
     Timestamp legacy_count = 0;
     std::map<Timestamp, Timestamp> stamped_ranges; // disjoint across all writer streams
@@ -61,11 +56,11 @@ SnapshotNode::SnapshotNode(std::string epoch, NodeId self, std::set<NodeId> memb
     legacy_floor_ = legacy_count;
 }
 void SnapshotNode::Validate(const Context& context) const {
-    CHECK(context.id.epoch == epoch_ && context.id.local != 0 && members_.count(context.id.home))
+    CHECK(context.id.local != 0 && members_.count(context.id.home))
         << "invalid transaction identity";
 }
 Snapshot SnapshotNode::Begin(uint64_t local_id) {
-    Context c{{epoch_, self_, local_id}, remote_tso_.snapshot()};
+    Context c{{self_, local_id}, remote_tso_.snapshot()};
     CHECK(c.snapshot >= recovery_floor_);
     std::lock_guard<std::mutex> guard(mutex_);
     Validate(c);
@@ -286,7 +281,7 @@ std::optional<Status> SnapshotNode::LookupLocked(const TxnId& id) const {
     return std::nullopt; // unknown requires authoritative resolution, never history fallback
 }
 Visibility Visible(const Snapshot& reader, const Version& v, std::optional<Status> s) {
-    CheckVersion(reader, v);
+    CheckVersion(v);
     if (v.initial || v.creator == reader.context().id)
         return v.deleted ? Visibility::NotFound : Visibility::Value;
     if (!s) return Visibility::NeedStatus;
@@ -296,7 +291,7 @@ Visibility Visible(const Snapshot& reader, const Version& v, std::optional<Statu
     return v.deleted ? Visibility::NotFound : Visibility::Value;
 }
 WriteCheck CheckWrite(const Snapshot& writer, const Version& v, std::optional<Status> s) {
-    CheckVersion(writer, v);
+    CheckVersion(v);
     if (v.initial || v.creator == writer.context().id) return WriteCheck::Allowed;
     if (!s) return WriteCheck::NeedStatus;
     CheckStatus(*s);

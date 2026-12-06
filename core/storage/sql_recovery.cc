@@ -29,8 +29,8 @@ void SqlRecovery::Observe(const LogRecord& log) {
         LOG(FATAL) << "distributed transaction in single-writer SQL database";
     if (log.log_type_ == LogType::UNDO_PAGE) {
         const auto& redo = static_cast<const undo::Redo&>(log);
-        if (epoch_.empty()) epoch_ = redo.segment.epoch;
-        CHECK(redo.segment == (mvcc::TxnId{epoch_, home, tid}) && !ended_.count(id));
+        if (epoch_.empty()) epoch_ = redo.page.epoch;
+        CHECK(redo.page.epoch == epoch_ && redo.segment == (mvcc::TxnId{home, tid}) && !ended_.count(id));
         writer.max_page = std::max(writer.max_page, redo.page.number);
         auto& changes = changes_[id];
         if (redo.operation == undo::Operation::Initialize || redo.operation == undo::Operation::FirstAppend)
@@ -63,11 +63,9 @@ void SqlRecovery::Observe(const LogRecord& log) {
             CHECK(update.new_value_.value_size_ >= sizeof(DataItem));
             const auto& item = *reinterpret_cast<const DataItem*>(update.new_value_.value_);
             slot = {item.table_id, update.rid_.page_no_, update.rid_.slot_no_};
-            if (!item.mvcc.initial) creator = {std::string(item.mvcc.creator_epoch.data(), 16),
-                                               item.mvcc.creator_home, item.mvcc.creator_local};
+            if (!item.mvcc.initial) creator = {item.mvcc.creator_home, item.mvcc.creator_local};
         }
         if (creator.local == tid && creator.home == home) {
-            CHECK(creator.epoch == epoch_);
             it->second.rows[slot] = true;
         } else if (it->second.rows.count(slot)) it->second.rows[slot] = false;
     } else if (log.log_type_ == LogType::MVCC_COMMIT || log.log_type_ == LogType::COMMIT || log.log_type_ == LogType::ABORT ||
@@ -112,8 +110,8 @@ void SqlRecovery::ObserveBenchmark(const LogRecord& log) {
         writer.max_id = std::max(writer.max_id, tid);
     } else if (log.log_type_ == LogType::UNDO_PAGE) {
         const auto& redo = static_cast<const undo::Redo&>(log);
-        if (epoch_.empty()) epoch_ = redo.segment.epoch;
-        CHECK(redo.segment.epoch == epoch_ && redo.page.writer == producer && redo.segment.local == tid);
+        if (epoch_.empty()) epoch_ = redo.page.epoch;
+        CHECK(redo.page.epoch == epoch_ && redo.page.writer == producer && redo.segment.local == tid);
         writer.max_page = std::max(writer.max_page, redo.page.number);
         auto& home = writers_[redo.segment.home];
         home.max_id = std::max(home.max_id, tid);
@@ -137,9 +135,9 @@ void SqlRecovery::ObserveBenchmark(const LogRecord& log) {
             if (item.lock == EXCLUSIVE_LOCKED) ObserveLock(item.timeStamp, item.txn_home_node);
             if (update.history != UpdateHistory::Install) return;
             CHECK(!item.mvcc.initial);
-            creator = {std::string(item.mvcc.creator_epoch.data(), 16), item.mvcc.creator_home, item.mvcc.creator_local};
+            creator = {item.mvcc.creator_home, item.mvcc.creator_local};
         }
-        CHECK(creator.local == tid && creator.epoch == epoch_);
+        CHECK(creator.local == tid);
         auto& last = benchmark_installs_.at({creator.home, tid, producer});
         CHECK(log.lsn_ > last);
         last = log.lsn_;
@@ -159,7 +157,7 @@ void SqlRecovery::ObserveBenchmark(const LogRecord& log) {
         twopc_service::PrepareRequest vote;
         CHECK(vote.ParseFromString(static_cast<const PreparedLogRecord&>(log).payload()));
         if (!vote.has_mvcc()) return;
-        CHECK(vote.mvcc().epoch() == epoch_ && vote.participant_node() == log.log_node_id_);
+        CHECK(vote.participant_node() == log.log_node_id_);
         auto& ballot = ballots_[{vote.mvcc().home(), tid}];
         const auto manifest = prepared_2pc::Metadata(vote);
         if (ballot.voters.empty()) ballot.manifest = manifest;
@@ -219,7 +217,7 @@ void SqlRecovery::BeginBoot(const storage_service::OpendbRequest& req, unsigned 
         epoch_ = prior.database_epoch();
     }
     if (epoch_.empty()) epoch_ = req.configured_epoch().empty() ? req.cluster_boot() : req.configured_epoch();
-    undo::Validate(mvcc::TxnId{epoch_, 0, 1});
+    undo::Validate(undo::PageKey{undo::PageKind::Undo, epoch_, 0, 1, 1});
     CHECK(req.configured_epoch().empty() || req.configured_epoch() == epoch_);
     boot_ = req.cluster_boot();
     storage_service::SqlBoot boot;
@@ -289,9 +287,8 @@ bool SqlRecovery::RecoverRow(DataItem& item, const undo::RowId& id, undo::Store&
     bool dirty = false;
     std::set<std::pair<undo::PageKey, uint32_t>> visited;
     while (!item.mvcc.initial) {
-        const mvcc::TxnId creator{std::string(item.mvcc.creator_epoch.data(), 16),
-                                  item.mvcc.creator_home, item.mvcc.creator_local};
-        CHECK(creator.epoch == epoch_ && creator.home < members_ && creator.local);
+        const mvcc::TxnId creator{item.mvcc.creator_home, item.mvcc.creator_local};
+        CHECK(creator.home < members_ && creator.local);
         auto ref = undo::DecodeRef({item.mvcc.history.data(), item.mvcc.history.size()});
         CHECK(!ref.empty() && ref.page.epoch == epoch_ && (benchmark_ ? ref.page.writer < members_ : ref.page.writer == creator.home));
         const std::string_view value{reinterpret_cast<const char*>(&item) + sizeof(item), size_t(item.value_size)};
@@ -308,8 +305,7 @@ bool SqlRecovery::RecoverRow(DataItem& item, const undo::RowId& id, undo::Store&
         dirty = true;
     }
     if (item.mvcc.initial) {
-        CHECK(item.mvcc.creator_epoch == (std::array<char, 16>{}) &&
-              !item.mvcc.creator_home && !item.mvcc.creator_local &&
+        CHECK(!item.mvcc.creator_home && !item.mvcc.creator_local &&
               undo::DecodeRef({item.mvcc.history.data(), item.mvcc.history.size()}).empty());
     }
     if (item.lock == EXCLUSIVE_LOCKED) {

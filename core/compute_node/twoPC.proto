@@ -12,9 +12,9 @@ message ItemID{
 }
 
 // Fixed home Context of the transaction. Every participant request carries the
-// same epoch/home/local_id/snapshot_ts; a participant never re-Begins.
+// same home/local_id/snapshot_ts; a participant never re-Begins.
 message MvccContext {
-    bytes epoch = 1;
+    reserved 1;
     sint32 home = 2;
     uint64 local_id = 3;
     uint64 snapshot_ts = 4;

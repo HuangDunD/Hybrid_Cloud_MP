@@ -9,7 +9,7 @@
 #include "common.h"
 
 namespace undo {
-constexpr uint32_t kFormat = 1;
+constexpr uint32_t kFormat = 3; // Numeric transaction IDs; regenerate old undo pages/records.
 enum class PageKind : uint32_t { Undo = 1 };
 struct PageKey {
     PageKind kind = PageKind::Undo;
@@ -41,7 +41,7 @@ struct RowId {
     }
 };
 // Explicit, portable logical row format. No DataItem, locks, queues or pointers.
-// P3 translates this envelope to/from the fixed MVC2 main-row fields.
+// Translated to/from the fixed MVC3 main-row fields.
 struct RowImage {
     RowId id;
     mvcc::Version version;
@@ -66,7 +66,8 @@ struct Record {
 };
 constexpr size_t kKeyBytes = 40;
 constexpr size_t kRefBytes = kKeyBytes + 4 + 4 + 8;
-constexpr size_t kRowFixedBytes = 4 + 20 + 2 + 28 + kRefBytes + 4;
+constexpr size_t kTxnBytes = 4 + 8;
+constexpr size_t kRowFixedBytes = 4 + 20 + 2 + kTxnBytes + kRefBytes + 4;
 constexpr size_t kRecordFixedBytes = 8 + kRefBytes + kRowFixedBytes;
 constexpr size_t kPageHeaderBytes = 128;
 constexpr size_t kEntryBytes = 32;

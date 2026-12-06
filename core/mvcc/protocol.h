@@ -9,7 +9,6 @@
 #include <optional>
 #include <set>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -18,12 +17,15 @@ using Timestamp = uint64_t;
 using NodeId = uint32_t;
 
 struct TxnId {
-    std::string epoch;
     NodeId home = 0;
     uint64_t local = 0;
-    auto Key() const { return std::tie(epoch, home, local); }
-    bool operator==(const TxnId& x) const { return Key() == x.Key(); }
-    bool operator<(const TxnId& x) const { return Key() < x.Key(); }
+    bool operator==(const TxnId& x) const {
+        return home == x.home && local == x.local;
+    }
+    bool operator<(const TxnId& x) const {
+        if (home != x.home) return home < x.home;
+        return local < x.local;
+    }
 };
 // Pre-upgrade WAL without timestamps shares one recovery floor. Later WAL
 // preserves each exact commit timestamp, including gaps in the TSO sequence.
@@ -67,7 +69,7 @@ struct RemoteTso {
 
 class SnapshotNode {
 public:
-    SnapshotNode(std::string epoch, NodeId self, std::set<NodeId> members,
+    SnapshotNode(NodeId self, std::set<NodeId> members,
                  RemoteTso remote_tso, const Recovery& recovery = {});
     Snapshot Begin(uint64_t local_id);
     uint64_t PendingTitWaiters() const;
@@ -106,7 +108,6 @@ private:
     const RemoteTso remote_tso_;
     std::optional<Status> LookupLocked(const TxnId& id) const;
     void Validate(const Context& context) const;
-    const std::string epoch_;
     const Recovery::IdRanges recovered_commits_, recovered_aborts_;
     const Timestamp recovery_floor_;
     Timestamp legacy_floor_ = 0;

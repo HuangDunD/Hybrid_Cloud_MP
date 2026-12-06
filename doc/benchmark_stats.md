@@ -292,6 +292,10 @@ stats.log 和 comparison.csv 使用 case_id。旧 final_human/final_matrix 的�
 
 ## TSO 和 undo 耗时
 
+事务身份现为 `TxnId = (home, local)`：节点号加本地事务编号。Begin、TIT 查找、版本 creator、参与者 MVCC Context 和 undo 的事务身份均不再保存或比较 epoch 字符串。数据库身份仍用于打开/恢复校验和 undo 物理页命名；同一数据库重启时从恢复结果接续本地事务编号。本轮不改变快照可见性、行锁或 Cache Fusion 协议。
+
+2026-12-06 的数值事务 ID 修改同时缩小了行头：`RowFields` 为 80 字节，`DataItem` 为 152 字节；主行/文件格式为 MVC3/RMV3，undo 页与完整记录格式为 3、紧凑 redo 为 4。各节点需统一更新二进制，旧格式数据需重新生成；不支持用本版直接续跑旧数据文件。
+
 Lazy、2PC 和 mix 的事务均向 `remote_server` 获取时间戳。每笔事务在 home 节点 begin 时取一次快照 S；写事务完成版本安装后，提交时取一次 C。参与节点复用同一事务的 S，只读提交不申请 C。从旧协议升级时整集群停机并统一替换二进制。SQL 重启时沿用数据库 WAL 和 remote_server 工作目录，`mvcc_tso.watermark` 保存预留编号上限。
 
 | 输出字段 | 计时范围 |

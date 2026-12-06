@@ -352,7 +352,7 @@ std::string Dispatch(ClusterNode& node, const std::string& line, bool* quit) {
     if (command == "TIT") {
         uint32_t home; uint64_t tid;
         in >> home >> tid;
-        const auto status = node.server->Mvcc().LookupStatus({node.server->Mvcc().Epoch(), home, tid});
+        const auto status = node.server->Mvcc().LookupStatus({home, tid});
         return "OK " + std::to_string(status && status->state == mvcc::State::Committed ? status->commit_ts : 0);
     }
     if (command == "SNAPSHOT") {
@@ -582,7 +582,7 @@ std::string Dispatch(ClusterNode& node, const std::string& line, bool* quit) {
     if (command == "QUERY_STATUS" || command == "LOCAL_STATUS") {
         uint32_t home; uint64_t local;
         in >> home >> local;
-        const mvcc::TxnId id{node.server->Mvcc().Epoch(), home, local};
+        const mvcc::TxnId id{home, local};
         const auto status = command == "LOCAL_STATUS" ? node.server->Mvcc().Snapshots().Lookup(id)
                                                        : node.server->Mvcc().LookupStatus(id);
         if (!status) return "UNKNOWN";

@@ -85,8 +85,8 @@ using IdentityKey = std::tuple<int, std::string, uint64_t>;
 inline IdentityKey Key(const twopc_service::TxnIdentity& id) {
     return {id.coordinator_node(), id.coordinator_incarnation(), id.local_tx_id()};
 }
-inline IdentityKey Key(const twopc_service::MvccContext& id) {
-    return {id.home(), id.epoch(), id.local_id()};
+inline mvcc::TxnId Key(const twopc_service::MvccContext& id) {
+    return {static_cast<mvcc::NodeId>(id.home()), id.local_id()};
 }
 
 inline twopc_service::AllPreparedRequest Metadata(const twopc_service::PrepareRequest& r) {
@@ -284,7 +284,7 @@ public:
     }
 private:
     mutable std::mutex mutex_;
-    std::map<IdentityKey, std::shared_ptr<Single>> singles_;
+    std::map<mvcc::TxnId, std::shared_ptr<Single>> singles_;
 };
 class Releases {
 public:
@@ -333,8 +333,8 @@ public:
     size_t Finished() const { return finished_.load(); }
 private:
     std::mutex mutex_;
-    std::map<IdentityKey, std::shared_ptr<Entry>> entries_;
-    std::shared_ptr<Entry> Get(const IdentityKey& key) {
+    std::map<mvcc::TxnId, std::shared_ptr<Entry>> entries_;
+    std::shared_ptr<Entry> Get(const mvcc::TxnId& key) {
         std::lock_guard<std::mutex> guard(mutex_);
         auto [it, inserted] = entries_.try_emplace(key);
         if (inserted) it->second = std::make_shared<Entry>();

@@ -70,7 +70,6 @@ public:
         CHECK(target.version.initial == target.previous.empty());
         if (!rollback) {
             CHECK(!target.previous.empty() && target.version.creator.local == log_tid_ &&
-                  target.version.creator.epoch == target.previous.page.epoch &&
                   target.previous.page.writer == uint32_t(log_node_id_) && target.previous.lsn < lsn_);
         }
     }

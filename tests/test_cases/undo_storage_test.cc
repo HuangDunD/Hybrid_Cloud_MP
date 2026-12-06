@@ -35,7 +35,7 @@ struct ManagerAddressLimitTest {
 using namespace std::chrono_literals;
 namespace {
 const std::string epoch(16, 'u');
-const mvcc::TxnId txn{epoch, 0, 1};
+const mvcc::TxnId txn{0, 1};
 const undo::PageKey key{undo::PageKind::Undo, epoch, 0, 1, 1};
 const undo::RowId rid{0, 1, 0, 42};
 std::string Encode(const LogRecord& record) {
@@ -264,7 +264,7 @@ void CheckMainLayout() {
         manager.create_file(table, sizeof(DataItem) + size);
         auto file = manager.open_file(table);
         const auto header = file->get_file_hdr();
-        CHECK(header.format_ == 0x524d5632 && header.num_records_per_page_ > 0);
+        CHECK(header.format_ == RmFileHdr{}.format_ && header.num_records_per_page_ > 0);
         CHECK(sizeof(RmPageHdr) + header.bitmap_size_ +
                   header.num_records_per_page_ * (header.record_size_ + sizeof(itemkey_t)) <=
               PAGE_SIZE);
@@ -314,7 +314,7 @@ void CheckMainLayout() {
         });
         disk.close_file(fd);
     }
-    std::cout << "PASS MVC2 layout: real loader page boundary, max workload row, copy/serialize, creator "
+    std::cout << "PASS MVC3 layout: real loader page boundary, max workload row, copy/serialize, creator "
                  "distinct from owner, 9 death checks\n";
 }
 class Server {
@@ -528,7 +528,7 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
         replay.Drain();
     }
     disk.close_file(fd);
-    std::cout << "PASS MVC2 main redo: ordered WAL, storage RPC replay wait, orphan unchanged, rebuild "
+    std::cout << "PASS MVC3 main redo: ordered WAL, storage RPC replay wait, orphan unchanged, rebuild "
                  "and duplicate replay\n";
 }
 void CheckPinnedFrameWait(bool drop) {
@@ -573,7 +573,7 @@ void CheckLastUndoPage() {
     const auto writer = undo::PageIdentity(epoch, last).writer;
     undo::Manager manager(epoch, writer, {[&](std::unique_ptr<LogRecord>) { return ++lsn; }}, pages);
     undo::ManagerAddressLimitTest::LeaveOnePage(manager);
-    const mvcc::TxnId other{epoch, 1, 2};
+    const mvcc::TxnId other{1, 2};
     const mvcc::Context ctx{txn, 0}, other_ctx{other, 0};
     const undo::Manager::WriteSlot first{0, 1, 0}, second{0, 1, 1};
     CHECK(manager.AdmitNewWrite(ctx, first));
@@ -637,7 +637,7 @@ void CheckCompactWal() {
         }
     }
 
-    const mvcc::TxnId remote{epoch, 1, 37};
+    const mvcc::TxnId remote{1, 37};
     undo::Record first_record{1, {}, Old(undo::kMaxValueBytes)};
     undo::Redo first(undo::Operation::FirstAppend, key, remote, 0, 0, first_record);
     first.lsn_ = 10;
@@ -657,7 +657,7 @@ void CheckCompactWal() {
     auto put = [&](uint64_t value, size_t width) {
         for (size_t i = 0; i < width; ++i) legacy.push_back(char(value >> (8 * i)));
     };
-    put(1, 4);
+    put(undo::kFormat, 4);
     put(uint32_t(undo::Operation::Seal), 4);
     legacy += undo::EncodeKey(key) + undo::EncodeTxn(remote);
     put(0, 4);
@@ -668,7 +668,7 @@ void CheckCompactWal() {
     undo::Redo old_seal;
     old_seal.Decode(legacy.data(), legacy.size());
     CHECK(old_seal.page == key && old_seal.segment == remote && Encode(old_seal) == legacy &&
-          old_seal.log_tot_len_ == seal.log_tot_len_ + 28);
+          old_seal.log_tot_len_ == seal.log_tot_len_ + undo::kTxnBytes);
     old_seal.Apply(page, true);
     const auto sealed = page;
     decoded.Apply(page, true);

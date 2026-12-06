@@ -7,7 +7,7 @@ LazyRuntime::LazyRuntime(std::string epoch, NodeId node, std::set<NodeId> member
                          uint64_t undo_capacity, const Recovery& recovery)
     : epoch_(std::move(epoch)), node_(node), members_(std::move(members)), channels_(channels),
       next_txn_(recovery.last_local),
-      snapshots_(epoch_, node, members_, std::move(remote_tso), recovery),
+      snapshots_(node, members_, std::move(remote_tso), recovery),
       undo_(epoch_, node, std::move(wal), pages, undo_capacity, recovery.undo_pages) {
     CHECK(channels_);
 }
@@ -23,7 +23,7 @@ void LazyRuntime::RemoteFinished(const Context& context, NodeId participant) {
     snapshots_.RemoteFinished(context, participant);
 }
 Snapshot LazyRuntime::Participant(const Context& context) {
-    CHECK(context.id.epoch == epoch_ && context.id.local != 0 &&
+    CHECK(context.id.local != 0 &&
           members_.count(context.id.home) == 1);
     if (context.id.home == node_) return snapshots_.Local(context);
     CHECK(snapshots_.Attach(context))
@@ -31,7 +31,7 @@ Snapshot LazyRuntime::Participant(const Context& context) {
     return snapshots_.Imported(context);
 }
 void LazyRuntime::SealParticipantUndo(const TxnId& id) {
-    CHECK(id.epoch == epoch_ && id.local != 0);
+    CHECK(id.local != 0);
     undo_.Finish(id);
 }
 void LazyRuntime::FinishParticipant(const Context& context) {
