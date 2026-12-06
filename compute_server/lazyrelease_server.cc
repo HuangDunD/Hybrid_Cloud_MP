@@ -1,3 +1,4 @@
+#include "undo_create_stats.h"
 #include "server.h"
 
 #include "thread"
@@ -185,7 +186,46 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
 #ifdef MVCC_CLUSTER_TEST
     if (table_id < 10000) RunMvccGate({}, getNodeID(), "main_fetch_x");
 #endif
-    CHECK(!create_undo || table_id == UNDO_TABLE_ID);
+    if (create_undo) {
+        // A new Undo page is managed by its sole writer. Execute the same
+        // local X grant as LRPXLock_Localcall, without temporary protobuf objects
+        // or repeated lookups in the overflow lock/validity tables.
+        using namespace undo_create_stats;
+        uint64_t marks[Parts + 1];
+        marks[LocalLock] = benchmark_stats::NowNs();
+        CHECK(table_id == UNDO_TABLE_ID);
+        auto* local = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id);
+        const bool needs_grant = local->LockExclusive();
+        CHECK(needs_grant) << "undo page identity reused";
+        marks[Request] = benchmark_stats::NowNs();
+        const auto writer = node_->node_id;
+        CHECK(get_node_id_by_page_id(table_id, page_id) == writer);
+        ++undo_permission_transfers_;
+        marks[Permission] = benchmark_stats::NowNs();
+        auto* valid = global_valid_table_list_->at(table_id)->GetValidInfo(page_id);
+        auto* global = global_page_lock_table_list_->at(table_id)->LR_GetLock(page_id);
+        const bool granted = global->LockExclusive(writer, table_id, valid, false);
+        CHECK(granted) << "new Undo page has a pending grant";
+        bool missing = false;
+        const auto newest = valid->GetValid(writer, missing);
+        const auto lsn = global->getLsnIDNoBlock();
+        global->UnlockMutex();
+        marks[Blank] = benchmark_stats::NowNs();
+        CHECK(missing && newest == INVALID_NODE_ID) << "undo page identity reused";
+        CHECK(lsn == 0) << "new undo page already has a WAL history";
+        // put_page_into_buffer copies the source, including on eviction.
+        static constexpr char zeros[PAGE_SIZE]{};
+        marks[Buffer] = benchmark_stats::NowNs();
+        auto* page = put_page_into_buffer(table_id, page_id, zeros, 1);
+        marks[Granted] = benchmark_stats::NowNs();
+        local->LockRemoteOK(writer);
+        marks[Cleanup] = benchmark_stats::NowNs();
+        CHECK(page && page->get_page_id().page_no == page_id &&
+              page->get_page_id().table_id == table_id);
+        marks[Parts] = benchmark_stats::NowNs();
+        undo_create_stats::Record(page_id / MAX_REMOTE_NODE_NUM, marks);
+        return page;
+    }
     assert(node_->lazy_local_page_lock_tables[table_id] != nullptr);
     bool need_to_record = (table_id < 10000);
     const bool cost_sample = need_to_record && CostModelActive();
@@ -207,7 +247,6 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
     const auto local_lock_done = need_to_record ? benchmark_stats::NowNs() : 0;
     
     if (!lock_remote){
-        CHECK(!create_undo) << "undo page identity reused";
         if (need_to_record){
             node_->fetch_from_local_cnt++;
         }
@@ -259,7 +298,6 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
         else if (response->newest_node() == page_belong_node) access_path = benchmark_stats::OwnerManager;
         else access_path = benchmark_stats::ForwardedPage;
         bool need_fetch_from_storage = response->need_storage_fetch();
-        CHECK(!create_undo || (need_fetch_from_storage && !response->wait_lock_release()));
 
         /*
          * 捋一捋，有几种情况不需要等待：
@@ -274,10 +312,7 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
                 LLSN lsn = response->lsn();
                 assert(lsn != (LLSN)-1);
                 std::string data;
-                if (create_undo) {
-                    CHECK(lsn == 0) << "new undo page already has a WAL history";
-                    data.assign(PAGE_SIZE, '\0');
-                } else if (PageUsesWal(table_id)) {
+                if (PageUsesWal(table_id)) {
                     data = rpc_fetch_page_from_storage_with_lsn(table_id, page_id, lsn);
                 } else {
                     data = rpc_fetch_page_from_storage(table_id, page_id);

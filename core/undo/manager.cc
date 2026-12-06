@@ -2,6 +2,7 @@
 #include "dtx/benchmark_stats.h"
 #include <butil/logging.h>
 #include <limits>
+#include <ostream>
 namespace undo {
 namespace {
 struct OpTimer {
@@ -91,7 +92,46 @@ std::shared_ptr<Manager::Segment> Manager::Get(const mvcc::TxnId& txn) {
     CHECK(it != segments_.end()) << "undo Begin required";
     return it->second;
 }
-uint64_t Manager::Apply(Redo redo, PageBytes& bytes, Page* frame, bool exists) {
+struct Manager::AppendTimer {
+    Manager& owner;
+    uint64_t shard;
+    uint64_t start = benchmark_stats::NowNs(), last = start;
+    Path path = Rejected;
+    std::array<uint64_t, Parts> ns{};
+    void End(Part part, uint64_t now = benchmark_stats::NowNs()) {
+        ns[part] += now - last;
+        last = now;
+    }
+    ~AppendTimer() {
+        End(Other);  // Includes local destruction and segment unlock, even on rejection.
+        auto& row = owner.append_stats_[shard % owner.append_stats_.size()][path];
+        for (size_t i = 0; i < Parts; ++i)
+            row.ns[i].fetch_add(ns[i], std::memory_order_relaxed);
+        row.count.fetch_add(1, std::memory_order_relaxed);
+        owner.append_ns_.fetch_add(last - start, std::memory_order_relaxed);
+        owner.append_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+void Manager::DumpAppendStats(std::ostream& out) const {
+    constexpr const char* paths[] = {"first", "existing", "rollover", "rejected"};
+    constexpr const char* parts[] = {"prepare", "fetch", "fit", "build_redo", "enqueue",
+                                     "page_apply", "release", "other"};
+    for (size_t p = 0; p < Paths; ++p) {
+        uint64_t count = 0;
+        std::array<uint64_t, Parts> ns{};
+        for (const auto& shard : append_stats_) {
+            count += shard[p].count.load();
+            for (size_t i = 0; i < Parts; ++i) ns[i] += shard[p].ns[i].load();
+        }
+        const auto prefix = std::string("undo_append_") + paths[p] + "_";
+        out << prefix << "count=" << count << '\n';
+        for (size_t i = 0; i < Parts; ++i)
+            out << prefix << parts[i] << "_ns=" << ns[i] << '\n';
+    }
+}
+
+uint64_t Manager::Apply(Redo redo, PageBytes& bytes, Page* frame, bool exists, AppendTimer* timer) {
     CHECK(redo.page.writer == node_ && redo.page.epoch == epoch_);
     CHECK(frame->get_page_id().table_id == UNDO_TABLE_ID &&
           frame->get_page_id().page_no == PageNumber(redo.page));
@@ -103,13 +143,19 @@ uint64_t Manager::Apply(Redo redo, PageBytes& bytes, Page* frame, bool exists) {
     redo.Apply(bytes, exists);
     memcpy(frame->get_data(), bytes.data(), PAGE_SIZE);
     frame->set_dirty(true);  // normal Lazy eviction/push waits for this page's WAL
-    benchmark_stats::undo_page_apply.Add(benchmark_stats::NowNs() - enqueued);
+    const auto applied = benchmark_stats::NowNs();
+    if (timer) {
+        timer->End(BuildRedo, enqueue_start);
+        timer->End(Enqueue, enqueued);
+        timer->End(PageApply, applied);
+    }
+    benchmark_stats::undo_page_apply.Add(applied - enqueued);
     benchmark_stats::undo_redo_enqueue.Add(enqueued - enqueue_start);
     return lsn;
 }
 Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
                     std::optional<std::string_view> successor) {
-    OpTimer timer{benchmark_stats::NowNs(), append_ns_, append_count_};
+    AppendTimer timer{*this, txn.local};
     auto segment = Get(txn);
     std::lock_guard<bthread::Mutex> lock(segment->mutex);
     CHECK(!segment->finished);
@@ -119,6 +165,7 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
     CHECK(old.previous.empty() || old.previous.page.epoch == epoch_);
     Record record{segment->sequence + 1, segment->tail, old};
     if (successor) record.CompactFor(*successor);
+    timer.path = segment->page ? Existing : First;
     for (;;) {
         const bool create = !segment->page;
         if (create) {
@@ -128,6 +175,8 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
                 --reserved_pages_;
             } else if (next_page_.load() + reserved_pages_ >= addressable_pages_) {
                 ++capacity_rejects_;
+                timer.path = Rejected;
+                timer.End(Prepare);
                 return {};  // no new main-row reference or transaction tail was installed
             }
             if (segment->admitted) {
@@ -140,26 +189,37 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
             (void)PageNumber(*segment->page);  // enforce the shared page-ID boundary
         }
         const auto key = *segment->page;
+        timer.End(Prepare);
         Page* frame = access_.FetchUndoPage(key, true, create);
-        PageBytes bytes{};
+        if (create) timer.End(Fetch);
+        // Existing pages are copied in full. FirstAppend initializes the full image.
+        PageBytes bytes;
         uint64_t previous = 0;
         uint32_t slot = 0;
         if (!create) {
             memcpy(bytes.data(), frame->get_data(), PAGE_SIZE);
             const auto h = Inspect(bytes);
             CHECK(h.key == key && h.segment == txn && !h.seal_lsn);
+            timer.End(Fetch);
             if (!Fits(bytes, record)) {
-                Apply(Redo(Operation::Seal, key, txn, h.lsn), bytes, frame, true);
+                timer.path = Rollover;
+                timer.End(Fit);
+                Apply(Redo(Operation::Seal, key, txn, h.lsn), bytes, frame, true, &timer);
+                timer.End(Other);
                 access_.ReleaseUndoPage(key, true);
+                timer.End(Release);
                 segment->page.reset();
                 continue;
             }
             previous = h.lsn;
             slot = h.count;
         }
+        timer.End(create ? Other : Fit);
         const auto op = create ? Operation::FirstAppend : Operation::Append;
-        const auto lsn = Apply(Redo(op, key, txn, previous, slot, record), bytes, frame, !create);
+        const auto lsn = Apply(Redo(op, key, txn, previous, slot, record), bytes, frame, !create, &timer);
+        timer.End(Other);
         access_.ReleaseUndoPage(key, true);
+        timer.End(Release);
         segment->sequence = record.sequence;
         segment->tail = {key, slot, 1, lsn};
         return segment->tail;

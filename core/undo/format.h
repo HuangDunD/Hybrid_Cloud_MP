@@ -91,6 +91,8 @@ mvcc::TxnId DecodeTxn(std::string_view bytes);
 std::pair<size_t, size_t> ChangedSpan(std::string_view before, std::string_view after);
 std::string EncodeRow(const RowImage& row);
 RowImage DecodeRow(std::string_view bytes);
+// Validate the same fields as EncodeRecord without allocating the wire image.
+size_t EncodedRecordSize(const Record& record);
 std::string EncodeRecord(const Record& record);
 Record DecodeRecord(std::string_view bytes);
 std::string SpaceFile(const PageKey& key);

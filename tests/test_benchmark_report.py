@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.benchmark.report import write_stats
+from tools.benchmark.report import CREATE_PARTS, create_breakdown, APPEND_PARTS, APPEND_PATHS, mvcc_timing_report, write_stats
 
 
 def rows(report, section):
@@ -25,6 +25,39 @@ class MvccReportTest(unittest.TestCase):
                 (node / "result.txt").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
             write_stats(case, {"node_count": expected, "system_name": mode})
             return (case / "stats.log").read_text()
+
+    def test_create_breakdown(self):
+        self.assertEqual(create_breakdown([{}]), "")
+        node = dict(undo_create_count=2, undo_append_first_count=2, undo_append_rollover_count=0,
+                    undo_append_first_fetch_ns=16000)
+        node.update({"undo_create_" + part + "_ns": 2000 for part in CREATE_PARTS})
+        detail = rows(create_breakdown([node, node]), "undo_create_details")
+        self.assertEqual(detail["wrapper"][:2], ["4", "1.000"])
+        self.assertEqual(detail["first_fetch"][:2], ["4", "8.000"])
+        self.assertIn("incomplete", create_breakdown([node, {}]))
+        node["undo_append_rollover_count"] = 1
+        self.assertIn("do not reconcile", create_breakdown([node]))
+        node["undo_append_first_count"] = 1
+        self.assertNotIn("wrapper", create_breakdown([node]))
+
+    def test_append_partition_and_legacy_lazy(self):
+        node = {"undo_append_count": 4, "undo_append_ns": 32000}
+        def render(nodes):
+            return mvcc_timing_report(nodes, {}, 2, execution_details=True, lazy=True)[0]
+        legacy = render([node])
+        self.assertIn("undo_append", rows(legacy, "mvcc_timing"))
+        self.assertNotIn("undo_append_details", legacy)
+        for path in APPEND_PATHS:
+            prefix = "undo_append_" + path + "_"
+            node[prefix + "count"] = 1
+            for part in APPEND_PARTS:
+                node[prefix + part + "_ns"] = 1000
+        detail = rows(render([node, node]), "undo_append_details")
+        self.assertEqual(detail["all"][:4], ["8", "4.000", "32.000", "8.000"])
+        self.assertEqual(detail["rollover"][4:], ["1.000"] * 8)
+        self.assertIn("incomplete counters", render([node, {}]))
+        node["undo_append_ns"] += 1
+        self.assertIn("do not reconcile", render([node]))
 
     def test_cluster_values_and_zero_calls(self):
         report = self.report([

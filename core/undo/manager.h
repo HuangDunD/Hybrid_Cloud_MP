@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <iosfwd>
 #include <functional>
 #include <memory>
 #include <map>
@@ -20,7 +22,8 @@ class PageAccess {
 public:
     virtual ~PageAccess() = default;
     // Implemented by ComputeServer with rpc_lazy_fetch/release_*_page.
-    // The returned frame remains protected until ReleaseUndoPage.
+    // The returned frame remains protected until ReleaseUndoPage. The caller
+    // must inspect the snapshot and check its key before using an existing page.
     virtual Page* FetchUndoPage(const PageKey&, bool exclusive, bool create = false) = 0;
     virtual void ReleaseUndoPage(const PageKey&, bool exclusive) = 0;
     virtual void ClearUndoCache() = 0;
@@ -64,7 +67,13 @@ public:
     uint64_t ReadNs() const { return read_ns_.load(); }
     uint64_t SealCount() const { return seal_count_.load(); }
     uint64_t SealNs() const { return seal_ns_.load(); }
+    void DumpAppendStats(std::ostream&) const;
     void ResetBenchmarkStats() {
+        for (auto& paths : append_stats_)
+            for (auto& path : paths) {
+                path.count = 0;
+                for (auto& ns : path.ns) ns = 0;
+            }
         capacity_rejects_ = 0;
         append_count_ = 0;
         append_ns_ = 0;
@@ -91,7 +100,17 @@ private:
     std::shared_ptr<Segment> BeginWrite(const mvcc::Context& context);
     std::shared_ptr<Segment> Get(const mvcc::TxnId& txn);
     PageBytes LoadRef(const Ref& ref);
-    uint64_t Apply(Redo redo, PageBytes& bytes, Page* frame, bool exists);
+    enum Path { First, Existing, Rollover, Rejected, Paths };
+    enum Part { Prepare, Fetch, Fit, BuildRedo, Enqueue, PageApply, Release, Other, Parts };
+    struct alignas(64) AppendStats {
+        std::atomic<uint64_t> count{0};
+        std::array<std::atomic<uint64_t>, Parts> ns{};
+    };
+    // Spread writes across cache lines instead of serializing all workers on each part.
+    std::array<std::array<AppendStats, Paths>, 32> append_stats_{};
+    struct AppendTimer;
+    uint64_t Apply(Redo redo, PageBytes& bytes, Page* frame, bool exists,
+                   AppendTimer* timer = nullptr);
     const std::string epoch_;
     const uint32_t node_;
     const uint64_t addressable_pages_;

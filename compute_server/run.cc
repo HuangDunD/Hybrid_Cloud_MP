@@ -1,3 +1,4 @@
+#include "undo_create_stats.h"
 #include "common/fatal_checks.h"
 #include "yes_trace.h"
 // Author: Chunyue Huang
@@ -134,6 +135,7 @@ int main(int argc, char* argv[]) {
             if (g_compute_server->IsMvccWorkload()) {
                 result_file << "mvcc_commit_protocol=remote_tso_tit" << '\n';
                 benchmark_stats::DumpMvccTimings(result_file);
+                undo_create_stats::Dump(result_file);
                 result_file << "mvcc_epoch=" << g_compute_server->Mvcc().Epoch() << '\n';
                 result_file << "undo_pages=" << g_compute_server->Mvcc().Undo().AllocatedPages() << '\n';
                 result_file << "undo_evictions=" << g_compute_server->UndoEvictions() << '\n';
@@ -145,6 +147,7 @@ int main(int argc, char* argv[]) {
                 result_file << "undo_wal_wait_ns=" << g_compute_server->undo_wal_wait_ns_.load() << '\n';
                 result_file << "undo_fetch_count=" << g_compute_server->undo_fetch_count_.load() << '\n';
                 result_file << "undo_fetch_ns=" << g_compute_server->undo_fetch_ns_.load() << '\n';
+                g_compute_server->Mvcc().Undo().DumpAppendStats(result_file);
                 result_file << "undo_append_count=" << g_compute_server->Mvcc().Undo().AppendCount() << '\n';
                 result_file << "undo_append_ns=" << g_compute_server->Mvcc().Undo().AppendNs() << '\n';
                 result_file << "undo_read_count=" << g_compute_server->Mvcc().Undo().ReadCount() << '\n';

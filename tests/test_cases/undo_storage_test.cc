@@ -1,3 +1,5 @@
+#include <cstring>
+#include <sstream>
 #include "storage/row_unlock_log.h"
 #include "storage/row_update_log.h"
 #include "common/fatal_checks.h"
@@ -76,9 +78,11 @@ void CheckDeltaChain() {
             if (txn_ref) { r.sequence = 2; r.previous_txn = nonempty; }
             if (row_ref) r.old.previous = nonempty;
             const auto bytes = undo::EncodeRecord(r);
+            CHECK(undo::EncodedRecordSize(r) == bytes.size());
             const auto decoded = undo::DecodeRecord(bytes);
             CHECK(decoded.previous_txn == r.previous_txn && decoded.old.previous == r.old.previous);
             r.fixed_refs_on_disk = true;
+            CHECK(undo::EncodedRecordSize(r) == undo::EncodeRecord(r).size());
             CHECK(undo::EncodeRecord(r).size() - bytes.size() ==
                   (txn_ref && row_ref ? 0 : (!txn_ref + !row_ref) * undo::kRefBytes - 1));
         }
@@ -92,6 +96,7 @@ void CheckDeltaChain() {
         if (i == 1) { next.value[20] = '\0'; next.value[29] = 'z'; }
         if (i == 2) next.version.deleted = true;
         record.CompactFor(next.value);
+        CHECK(undo::EncodedRecordSize(record) == undo::EncodeRecord(record).size());
         CHECK(bool(record.delta) == (i != 0));
         if (i == 1) CHECK(record.old.value.size() == 10 && record.delta->offset == 20);
         if (i == 2) CHECK(record.old.value.empty());
@@ -100,12 +105,27 @@ void CheckDeltaChain() {
         auto wal = Encode(append);
         undo::Redo replay;
         replay.Decode(wal.data(), wal.size());
+        const auto start = undo::Inspect(page).used + undo::kEntryBytes;
+        auto relocated = page;
+        replay.Apply(relocated, true);  // cached tail must work at a different address
         replay.Apply(page, true);
+        CHECK(page == relocated);
+        const auto wire = undo::EncodeRecord(record);
+        CHECK(undo::Inspect(page).used == start + wire.size());
+        CHECK(std::memcmp(page.data() + start, wire.data(), wire.size()) == 0);
         replay.Apply(page, true);
         next.previous = {key, i, 1, i + 2};
         next.version.creator = txn;
         next.version.initial = false;
     }
+    Death([&] {
+        undo::Inspect(page);
+        // Even with a matching checksum, a changed non-tail slot must be revalidated.
+        page[undo::kPageHeaderBytes + 12] ^= 1;
+        auto hash = undo::Checksum({page.data(), PAGE_SIZE - 8});
+        for (size_t j = 0; j < 8; ++j) page[PAGE_SIZE - 8 + j] = char(hash >> (8 * j));
+        undo::Inspect(page);
+    });
     auto top = undo::Read(page, next.previous, rid);
     Death([&] { auto bad = next; bad.value.front() ^= 1; top.RestorePrevious(bad, next.previous); });
     Death([&] { auto bad = next; ++bad.id.key; top.RestorePrevious(bad, next.previous); });
@@ -586,6 +606,16 @@ void CheckLastUndoPage() {
     const auto ref = manager.Append(other, old);
     CHECK(!ref.empty() && undo::PageNumber(ref.page) == last);
     CHECK(manager.Append(other, old).empty());
+    std::ostringstream stats;
+    manager.DumpAppendStats(stats);
+    CHECK(manager.AppendCount() == 2);
+    CHECK(stats.str().find("undo_append_first_count=1\n") != std::string::npos);
+    CHECK(stats.str().find("undo_append_rejected_count=1\n") != std::string::npos);
+    manager.ResetBenchmarkStats();
+    std::ostringstream reset;
+    manager.DumpAppendStats(reset);
+    CHECK(manager.AppendCount() == 0 && manager.AppendNs() == 0);
+    CHECK(reset.str().find("undo_append_rejected_count=0\n") != std::string::npos);
     CHECK(manager.Tail(other) == ref);
     manager.Finish(other);
     CHECK(manager.ReadRollback(ref, other, 1).old.value == old.value);

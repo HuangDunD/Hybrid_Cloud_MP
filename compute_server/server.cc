@@ -1,3 +1,4 @@
+#include "undo_create_stats.h"
 #include "mvcc/row.h"
 #include "storage/row_unlock_log.h"
 #include "storage/row_update_log.h"
@@ -36,6 +37,7 @@ std::atomic<int64_t> ownership_transfer_time_total{0};
 
 void ComputeServer::ResetBenchmarkStats() {
     benchmark_stats::ResetBenchmarkStats();
+    undo_create_stats::Reset();
     node_->ResetBenchmarkStats();
     if (UsesMvcc()) Mvcc().ResetBenchmarkStats();
     undo_evictions_ = 0;
@@ -1273,11 +1275,8 @@ Page* ComputeServer::FetchUndoPage(const undo::PageKey& key, bool exclusive, boo
         ? rpc_lazy_fetch_x_page(UNDO_TABLE_ID, number, benchmark_stats::StageCount, create)
         : rpc_lazy_fetch_s_page(UNDO_TABLE_ID, number);
     CHECK(page->get_page_id().table_id == UNDO_TABLE_ID && page->get_page_id().page_no == number);
-    if (!create) {
-        undo::PageBytes bytes;
-        memcpy(bytes.data(), page->get_data(), PAGE_SIZE);
-        CHECK(undo::Inspect(bytes).key == key);
-    }
+    // Manager copies the protected frame and checks Inspect(image).key before
+    // using it (Append, Finish, LoadRef). Avoid a second throwaway snapshot.
     undo_fetch_count_.fetch_add(1, std::memory_order_relaxed);
     undo_fetch_ns_.fetch_add(benchmark_stats::NowNs() - fetch_start, std::memory_order_relaxed);
     return page;

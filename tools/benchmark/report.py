@@ -224,6 +224,90 @@ MVCC_COUNT_KEYS = {"mvcc_visible": "mvcc_visible_reads", "undo_wal_wait": "undo_
 MVCC_NS_KEYS = {"storage_page_replay_wait": "storage_page_replay_wait_time_ns"}
 
 
+APPEND_PATHS = ("first", "existing", "rollover", "rejected")
+APPEND_PARTS = {
+    "prepare": "segment lookup/lock, old value compaction and page ID allocation",
+    "fetch": "Undo page acquisition, snapshot copy and validation",
+    "fit": "check encoded record size and available space on existing page",
+    "build_redo": "construct redo including payload sizing and pre-enqueue checks",
+    "enqueue": "copy redo into WAL queue and obtain LSN",
+    "page_apply": "apply redo, encode entry, update checksum and copy back",
+    "release": "release Undo page",
+    "other": "scratch setup, accounting, chain update, destruction and unlock",
+}
+
+
+def append_breakdown(cluster, attempts):
+    # Older nodes lack these counters. Never silently aggregate a partial cluster.
+    if not any("undo_append_first_count" in node for node in cluster):
+        return ""
+    counts, times = {}, {}
+    for path in APPEND_PATHS:
+        prefix = "undo_append_" + path + "_"
+        counts[path] = total(cluster, prefix + "count")
+        times[path] = [total(cluster, prefix + part + "_ns") for part in APPEND_PARTS]
+        if counts[path] is None or None in times[path]:
+            return "\nUndo append breakdown unavailable (incomplete counters).\n"
+    counts["all"] = sum(counts.values())
+    times["all"] = list(map(sum, zip(*times.values())))
+    if (counts["all"] != total(cluster, "undo_append_count") or
+            sum(times["all"]) != total(cluster, "undo_append_ns")):
+        return "\nUndo append breakdown unavailable (counts or times do not reconcile).\n"
+    rows = []
+    for path in ("all", *APPEND_PATHS):
+        count = counts[path]
+        if not count and path != "all":
+            continue
+        ns = sum(times[path])
+        rows.append((path, count, divide(count, attempts), divide(ns, attempts, 1e-3),
+                     divide(ns, count, 1e-3), *(divide(t, count, 1e-3) for t in times[path])))
+    return ("\n\nUndo append only. Phase columns partition us_per_call. "
+            "First creates the initial page, existing reuses it, rollover includes sealing "
+            "a full page and creating the next, rejected includes work before failure. "
+            "Zero-call paths omitted. Final segment seal and reads excluded.\n" +
+            table("undo_append_details", ("path", "calls", "calls_per_attempt", "us_per_attempt",
+                  "us_per_call", *APPEND_PARTS), rows) +
+            "\n".join(f"  {part} = {scope}" for part, scope in APPEND_PARTS.items()) + "\n")
+
+
+CREATE_PARTS = {
+    "local_lock": "look up or create local lock and start exclusive acquisition",
+    "request": "prepare local permission request and resolve owner",
+    "permission": "register global lock and validity, grant exclusive access locally",
+    "blank": "check grant and WAL history, prepare zero source",
+    "buffer": "obtain frame, install blank page and pin (includes replacement if needed)",
+    "granted": "confirm exclusive grant on local lock",
+    "cleanup": "request cleanup and final checks",
+}
+
+
+def create_breakdown(cluster):
+    if not any("undo_create_count" in node for node in cluster):
+        return ""
+    counts = [total(cluster, k) for k in
+              ("undo_create_count", "undo_append_first_count", "undo_append_rollover_count")]
+    ns = [total(cluster, "undo_create_" + part + "_ns") for part in CREATE_PARTS]
+    if None in counts or None in ns:
+        return "\nUndo create breakdown unavailable (incomplete counters).\n"
+    count, first, rollover = counts
+    if count != first + rollover:
+        return "\nUndo create breakdown unavailable (counts do not reconcile).\n"
+    rows = [("acquisition", count, divide(sum(ns), count, 1e-3),
+             "fresh acquisitions only, including rollover")]
+    rows.extend((part, count, divide(t, count, 1e-3), scope)
+                for (part, scope), t in zip(CREATE_PARTS.items(), ns))
+    # Rollover fetch also includes the old full page, so only reconcile first-only runs.
+    outer = total(cluster, "undo_append_first_fetch_ns")
+    if not rollover and number(outer):
+        if outer < sum(ns):
+            return "\nUndo create breakdown unavailable (times do not reconcile).\n"
+        rows.append(("wrapper", count, divide(outer - sum(ns), count, 1e-3),
+                     "caller checks and publishing counters, outside acquisition"))
+        rows.append(("first_fetch", count, divide(outer, count, 1e-3),
+                     "acquisition + wrapper, included in first append fetch"))
+    return "\n" + table("undo_create_details", ("step", "calls", "us_per_create", "scope"), rows)
+
+
 def mvcc_timing_report(cluster, storage, attempts, *, execution_details=False, lazy=False):
     rows, overview = [], {}
     def add(name, calls, ns, meaning):
@@ -250,17 +334,17 @@ def mvcc_timing_report(cluster, storage, attempts, *, execution_details=False, l
             ns = total(sources, MVCC_NS_KEYS.get(name, name + "_ns"))
             add(name, calls, ns, meaning)
     # Begin is expanded in time_details; retain its overview fields for comparison.csv.
-    duplicates = {"txn_begin", "txn_commit", "tso_snapshot_rpc"}
+    duplicates = {"txn_begin", "txn_commit"}
+    if execution_details:
+        duplicates.add("tso_snapshot_rpc")
     if all("stats_log_detail_commit_log_count" in n for n in cluster):
         duplicates.add("commit_wal_wait")
-    if execution_details and lazy:
-        duplicates.add("undo_append")  # home execution undo is shown under update_record
     rows = [row for row in rows if row[0] not in duplicates]
     timing = table("mvcc_timing", ("operation", "calls", "total_ms", "us_per_call",
                                     "us_per_attempt", "calls_per_attempt", "scope"), rows)
     timing += ("Times include blocking. Nested operations and background work overlap. "
                "Per-attempt values divide cumulative work by all issued attempts, including aborts.")
-    return timing, overview
+    return timing + append_breakdown(cluster, attempts) + create_breakdown(cluster), overview
 
 
 def home_commit_wal_report(cluster):

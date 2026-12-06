@@ -27,9 +27,27 @@ template<size_t N> constexpr std::array<char, N> kZeros{};
 template<size_t N> constexpr std::string_view ZeroBytes() {
     return {kZeros<N>.data(), N};
 }
+template<class Sink>
+void PutKey(Sink& e, const PageKey& k) {
+    Validate(k);
+    e.U(uint32_t(k.kind), 4);
+    e.Raw(k.epoch);
+    e.U(k.writer, 4);
+    e.U(k.number, 4);
+    e.U(k.generation, 8);
+    e.U(0, 4);
+}
+template<class Sink>
+void PutTxn(Sink& e, const mvcc::TxnId& id) {
+    Validate(id);
+    e.U(id.home, 4);
+    e.U(id.local, 8);
+}
 class Encoder {
 public:
     std::string bytes;
+    void Key(const PageKey& key) { PutKey(*this, key); }
+    void Txn(const mvcc::TxnId& txn) { PutTxn(*this, txn); }
     void U(uint64_t value, size_t n) {
         char field[sizeof(value)];
         CHECK(n <= sizeof(field));
@@ -37,6 +55,33 @@ public:
         bytes.append(field, n);
     }
     void Raw(std::string_view value) { bytes.append(value.data(), value.size()); }
+};
+// Writes only to the private scratch image, never directly to a shared frame.
+struct PageEncoder {
+    char* data;
+    size_t capacity;
+    size_t size = 0;
+    void U(uint64_t value, size_t n) {
+        CHECK(n <= sizeof(value) && n <= capacity - size);
+        for (size_t i = 0; i < n; ++i) data[size + i] = char(value >> (8 * i));
+        size += n;
+    }
+    void Raw(std::string_view value) {
+        CHECK(value.size() <= capacity - size);
+        std::memcpy(data + size, value.data(), value.size());
+        size += value.size();
+    }
+    void Key(const PageKey& key) { PutKey(*this, key); }
+    void Txn(const mvcc::TxnId& txn) { PutTxn(*this, txn); }
+};
+// Run the same field traversal for length-only callers, including validation
+// of omitted references and delta metadata. No temporary strings are needed.
+struct SizeEncoder {
+    size_t size = 0;
+    void U(uint64_t, size_t n) { CHECK(n <= sizeof(uint64_t)); size += n; }
+    void Raw(std::string_view value) { size += value.size(); }
+    void Key(const PageKey& key) { Validate(key); size += kKeyBytes; }
+    void Txn(const mvcc::TxnId& txn) { Validate(txn); size += kTxnBytes; }
 };
 class Decoder {
 public:
@@ -59,13 +104,14 @@ private:
     std::string_view bytes_;
     size_t pos_ = 0;
 };
-void PutRef(Encoder& e, const Ref& ref) {
+template<class Sink>
+void PutRef(Sink& e, const Ref& ref) {
     Validate(ref);
     if (ref.empty()) {
         e.Raw(ZeroBytes<kRefBytes>());
         return;
     }
-    e.Raw(EncodeKey(ref.page));
+    e.Key(ref.page);
     e.U(ref.slot, 4);
     e.U(ref.generation, 4);
     e.U(ref.lsn, 8);
@@ -91,6 +137,8 @@ struct LastImage {
     uint64_t checksum;
     bool valid;
     std::optional<Header> verified_header;
+    // Offset only: identical images may live in different scratch buffers.
+    size_t tail_offset = 0;
 };
 LastImage& InspectPayload(const PageBytes& bytes) {
     static thread_local LastImage last{};
@@ -118,24 +166,20 @@ LastImage& InspectPayload(const PageBytes& bytes) {
     return last;
 }
 void SetHeader(PageBytes& bytes, const Header& h) {
-    Encoder e;
-    e.bytes.reserve(kPageHeaderBytes);
+    PageEncoder e{bytes.data(), kPageHeaderBytes};
     e.U(kPageMagic, 4);
     e.U(kFormat, 4);
-    e.Raw(EncodeKey(h.key));
-    e.Raw(EncodeTxn(h.segment));
+    e.Key(h.key);
+    e.Txn(h.segment);
     e.U(h.init_lsn, 8);
     e.U(h.lsn, 8);
     e.U(h.seal_lsn, 8);
     e.U(h.seal_previous, 8);
     e.U(h.used, 4);
     e.U(h.count, 4);
-    CHECK(e.bytes.size() <= kPageHeaderBytes);
-    e.bytes.resize(kPageHeaderBytes, '\0');
-    std::copy(e.bytes.begin(), e.bytes.end(), bytes.begin());
-    Encoder checksum;
+    std::memset(bytes.data() + e.size, 0, kPageHeaderBytes - e.size);
+    PageEncoder checksum{bytes.data() + PAGE_SIZE - kChecksumBytes, kChecksumBytes};
     checksum.U(InspectPayload(bytes).checksum, 8);
-    std::copy(checksum.bytes.begin(), checksum.bytes.end(), bytes.end() - kChecksumBytes);
 }
 struct Entry {
     uint64_t lsn, previous;
@@ -220,15 +264,9 @@ bool ValidRefBytes(std::string_view bytes) {
 std::string EncodeRef(const Ref& ref) { Encoder e; PutRef(e,ref); return e.bytes; }
 Ref DecodeRef(std::string_view bytes) { CHECK(bytes.size()==kRefBytes); Decoder d(bytes); auto ref=GetRef(d); d.End(); return ref; }
 std::string EncodeKey(const PageKey& k) {
-    Validate(k);
     Encoder e;
     e.bytes.reserve(kKeyBytes);
-    e.U(uint32_t(k.kind), 4);
-    e.Raw(k.epoch);
-    e.U(k.writer, 4);
-    e.U(k.number, 4);
-    e.U(k.generation, 8);
-    e.U(0, 4);
+    PutKey(e, k);
     CHECK(e.bytes.size() == kKeyBytes);
     return e.bytes;
 }
@@ -247,11 +285,9 @@ PageKey DecodeKey(std::string_view bytes) {
     return k;
 }
 std::string EncodeTxn(const mvcc::TxnId& id) {
-    Validate(id);
     Encoder e;
     e.bytes.reserve(kTxnBytes);
-    e.U(id.home, 4);
-    e.U(id.local, 8);
+    PutTxn(e, id);
     return e.bytes;
 }
 mvcc::TxnId DecodeTxn(std::string_view bytes) {
@@ -264,7 +300,8 @@ mvcc::TxnId DecodeTxn(std::string_view bytes) {
     Validate(id);
     return id;
 }
-static void PutRow(Encoder& e, const RowImage& r, bool include_ref) {
+template<class Sink>
+static void PutRow(Sink& e, const RowImage& r, bool include_ref) {
     CHECK(r.id.table < 10000 && r.id.page > 0 && r.id.page < uint32_t(std::numeric_limits<int32_t>::max()) &&
           r.id.slot < PAGE_SIZE && r.value.size() <= kMaxValueBytes);
     e.U(kFormat, 4);
@@ -278,7 +315,7 @@ static void PutRow(Encoder& e, const RowImage& r, bool include_ref) {
         CHECK(r.version.creator == mvcc::TxnId{});
         e.Raw(ZeroBytes<kTxnBytes>());
     } else
-        e.Raw(EncodeTxn(r.version.creator));
+        e.Txn(r.version.creator);
     if (include_ref) PutRef(e, r.previous);
     else Validate(r.previous);
     e.U(r.value.size(), 4);
@@ -350,11 +387,9 @@ RowImage Record::RestorePrevious(const RowImage& successor, const Ref& ref) cons
     restored.value.replace(delta->offset, old.value.size(), old.value);
     return restored;
 }
-std::string EncodeRecord(const Record& r) {
+template<class Sink>
+static void PutRecord(Sink& e, const Record& r) {
     CHECK(r.sequence > 0 && ((r.sequence == 1) == r.previous_txn.empty()));
-    Encoder e;
-    CHECK(r.old.value.size() <= kMaxValueBytes);
-    e.bytes.reserve(kRecordFixedBytes + r.old.value.size() + (r.delta ? kDeltaHeaderBytes : 0));
     e.U(r.sequence, 8);
     const bool txn_ref = !r.previous_txn.empty(), row_ref = !r.old.previous.empty();
     const bool compact = !r.fixed_refs_on_disk && (!txn_ref || !row_ref);
@@ -369,7 +404,18 @@ std::string EncodeRecord(const Record& r) {
         e.U(r.delta->successor_crc, 4);
     }
     PutRow(e, r.old, !compact || row_ref);
-    return e.bytes;
+}
+size_t EncodedRecordSize(const Record& r) {
+    SizeEncoder e;
+    PutRecord(e, r);
+    return e.size;
+}
+std::string EncodeRecord(const Record& r) {
+    Encoder e;
+    CHECK(r.old.value.size() <= kMaxValueBytes);
+    e.bytes.reserve(kRecordFixedBytes + r.old.value.size() + (r.delta ? kDeltaHeaderBytes : 0));
+    PutRecord(e, r);
+    return std::move(e.bytes);
 }
 Record DecodeRecord(std::string_view bytes) {
     CHECK(bytes.size() >= kMinRecordBytes);
@@ -427,11 +473,14 @@ std::string SpaceFile(const PageKey& k) {
     }
     return "UNDO_" + hex + "_" + std::to_string(k.writer) + ".pages";
 }
-Header Inspect(const PageBytes& bytes) {
+static Header InspectWithTail(const PageBytes& bytes, size_t* tail_offset) {
     Decoder checksum({bytes.data() + PAGE_SIZE - kChecksumBytes, kChecksumBytes});
     auto& image = InspectPayload(bytes);
     CHECK(checksum.U(8) == image.checksum) << "undo page checksum mismatch";
-    if (image.verified_header) return *image.verified_header;
+    if (image.verified_header) {
+        if (tail_offset) *tail_offset = image.tail_offset;
+        return *image.verified_header;
+    }
     Decoder d({bytes.data(), kPageHeaderBytes});
     Header h;
     CHECK(d.U(4) == kPageMagic && d.U(4) == kFormat);
@@ -448,13 +497,19 @@ Header Inspect(const PageBytes& bytes) {
     CHECK(h.count <= (PAGE_SIZE - kPageHeaderBytes) / (kEntryBytes + kMinRecordBytes));
     CHECK(h.seal_lsn ? (h.seal_lsn == h.lsn && h.seal_previous >= h.init_lsn && h.seal_previous < h.seal_lsn)
                      : h.seal_previous == 0);
-    if (h.count)
-        EntryAt(bytes, h, 0);
-    else
+    image.tail_offset = 0;
+    if (h.count) {
+        // EntryAt checks every entry and the final used boundary regardless of slot.
+        const auto tail = EntryAt(bytes, h, h.count - 1);
+        image.tail_offset = tail.record.data() - bytes.data();
+    } else {
         CHECK(h.used == kPageHeaderBytes);
+    }
+    if (tail_offset) *tail_offset = image.tail_offset;
     image.verified_header = h;
     return h;
 }
+Header Inspect(const PageBytes& bytes) { return InspectWithTail(bytes, nullptr); }
 PageBytes Initialize(const PageKey& k, const mvcc::TxnId& segment, uint64_t lsn) {
     Validate(k);
     Validate(segment);
@@ -466,35 +521,38 @@ PageBytes Initialize(const PageKey& k, const mvcc::TxnId& segment, uint64_t lsn)
 }
 bool Fits(const PageBytes& bytes, const Record& record) {
     auto h = Inspect(bytes);
-    auto encoded = EncodeRecord(record);
-    return !h.seal_lsn && encoded.size() + kEntryBytes <= PAGE_SIZE - kChecksumBytes - h.used;
+    const auto size = EncodedRecordSize(record);
+    return !h.seal_lsn && size + kEntryBytes <= PAGE_SIZE - kChecksumBytes - h.used;
 }
 void Append(PageBytes& bytes, uint32_t slot, const Record& record, uint64_t previous, uint64_t lsn) {
-    auto h = Inspect(bytes);
-    auto encoded = EncodeRecord(record);
+    size_t tail_offset;
+    auto h = InspectWithTail(bytes, &tail_offset);
     const bool first_append = !h.count && previous == 0 && h.init_lsn == lsn && h.lsn == lsn;
     CHECK(!h.seal_lsn && slot == h.count && (first_append || h.lsn == previous) && lsn > previous);
-    CHECK(encoded.size() + kEntryBytes <= PAGE_SIZE - kChecksumBytes - h.used);
+    CHECK(kEntryBytes <= PAGE_SIZE - kChecksumBytes - h.used);
     CHECK(record.old.previous.empty() || record.old.previous.page.epoch == h.key.epoch);
     if (h.count) {
-        const auto previous_entry = EntryAt(bytes, h, h.count - 1);
-        const Ref expected{h.key, h.count - 1, 1, previous_entry.lsn};
+        // On an unsealed page the validated final entry ends at h.used and has h.lsn.
+        const std::string_view tail(bytes.data() + tail_offset, h.used - tail_offset);
+        const Ref expected{h.key, h.count - 1, 1, h.lsn};
         CHECK(record.previous_txn == expected &&
-              record.sequence == DecodeRecord(previous_entry.record).sequence + 1);
+              record.sequence == DecodeRecord(tail).sequence + 1);
     }
     if (!record.previous_txn.empty())
         CHECK(record.previous_txn.page.epoch == h.key.epoch &&
               record.previous_txn.page.writer == h.key.writer && record.previous_txn.lsn < lsn);
-    Encoder entry;
-    entry.U(encoded.size(), 4);
+    PageEncoder payload{bytes.data() + h.used + kEntryBytes,
+                        PAGE_SIZE - kChecksumBytes - h.used - kEntryBytes};
+    PutRecord(payload, record);
+    PageEncoder entry{bytes.data() + h.used, kEntryBytes};
+    entry.U(payload.size, 4);
     entry.U(kEntryComplete, 4);
     entry.U(1, 4);
     entry.U(slot, 4);
     entry.U(lsn, 8);
     entry.U(previous, 8);
-    entry.Raw(encoded);
-    std::copy(entry.bytes.begin(), entry.bytes.end(), bytes.begin() + h.used);
-    h.used += entry.bytes.size();
+    CHECK(entry.size == kEntryBytes);
+    h.used += entry.size + payload.size;
     ++h.count;
     h.lsn = lsn;
     SetHeader(bytes, h);

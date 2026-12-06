@@ -34,7 +34,9 @@ Redo::Redo(Operation op, PageKey key, mvcc::TxnId txn, uint64_t previous, uint32
     prev_lsn_ = previous;
     log_tid_ = segment.local;
     log_node_id_ = page.writer;
-    log_tot_len_ = LOG_HEADER_SIZE + Payload().size() + 8;
+    CHECK(HasRecord(op) || op == Operation::Initialize || op == Operation::Seal);
+    // New envelopes use the compact header. serialize() still checks the actual length.
+    if (HasRecord(op)) log_tot_len_ += EncodedRecordSize(record);
     CHECK(log_tot_len_ <= LOG_REPLAY_BUFFER_SIZE);
 }
 std::string Redo::Payload() const {
