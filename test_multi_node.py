@@ -75,7 +75,7 @@ attempt_num_by_bench = {
 }
 # 集群地址：直接在这里填各台机器，按列表顺序分配计算节点编号 0、1、2、3。
 # storage_pool 和 remote_node 同机部署；运行时自动把这些地址写进各节点的 JSON。
-# 新增节点时，还要在 config/compute_node_config.json 的 remote_compute_node_port 里补一个端口。
+# 节点数以此列表为准。RPC 端口按节点编号沿用 JSON，多余的忽略，缺少的从最大端口往后补。
 compute_server_hostnames = ['172.16.208.3', '172.16.208.4', '172.16.208.5']
 remote_server_host = '172.16.208.2'  # storage_pool 和 remote_node 所在的机器
 use_rdma = True
@@ -135,11 +135,19 @@ def load_compute_config():
     if undo_buffer_pool_size_pages is not None:
         config_data['undo_buffer_pool_size_pages'] = undo_buffer_pool_size_pages
     config_data['use_rdma'] = use_rdma
-    config_data['remote_compute_nodes']['remote_compute_node_ips'] = list(compute_server_hostnames)
-    compute_ports = config_data['remote_compute_nodes'].get('remote_compute_node_port', [])
-    if len(compute_ports) != len(compute_server_hostnames):
-        raise ValueError(f'remote_compute_node_port has {len(compute_ports)} entries, '
-                         f'but {len(compute_server_hostnames)} compute hosts are configured')
+    nodes = config_data.setdefault('remote_compute_nodes', {})
+    nodes['remote_compute_node_ips'] = list(compute_server_hostnames)
+    count = len(compute_server_hostnames)
+    ports = nodes.get('remote_compute_node_port', [])[:count]
+    if any(type(port) is not int or not 1 <= port <= 65535 for port in ports):
+        raise ValueError('Compute RPC ports must be integers between 1 and 65535')
+    if len(ports) < count:
+        start = max(ports) + 1 if ports else 28688
+        stop = start + count - len(ports)
+        if stop > 65536:
+            raise ValueError('Generated compute RPC port exceeds 65535')
+        ports.extend(range(start, stop))
+    nodes['remote_compute_node_port'] = ports
     config_data['remote_server_nodes']['remote_server_node_ips'] = [remote_server_host]
     config_data['remote_storage_nodes']['remote_storage_node_ips'] = [remote_server_host]
     return config_data
@@ -155,10 +163,10 @@ def load_compute_server_ssh_config():
 
     def normalize(raw_values, default_value, cast_fn):
         if isinstance(raw_values, list):
-            if len(raw_values) == node_count:
-                return [cast_fn(v) for v in raw_values]
             if len(raw_values) == 1:
                 return [cast_fn(raw_values[0]) for _ in range(node_count)]
+            return [cast_fn(raw_values[i] if i < len(raw_values) else default_value)
+                    for i in range(node_count)]
         return [cast_fn(default_value) for _ in range(node_count)]
 
     ssh_ports = normalize(remote_compute_nodes.get('remote_compute_node_ssh_ports', []), compute_default_ssh_port, int)

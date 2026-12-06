@@ -1,12 +1,37 @@
 import csv
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 
 import test_multi_node as bench
+
+
+class NodeConfigTest(unittest.TestCase):
+    def test_python_hosts_determine_node_count(self):
+        hosts = ['a', 'b', 'c']
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+                bench, workspace=tmp, compute_server_hostnames=hosts):
+            path = Path(tmp, 'config', 'compute_node_config.json')
+            path.parent.mkdir()
+            for ports, expected in [([30101, 30102, 30103, 30104], [30101, 30102, 30103]),
+                                    ([30102, 30101], [30102, 30101, 30103]),
+                                    ([], [28688, 28689, 28690])]:
+                raw = json.dumps(dict(remote_server_nodes={}, remote_storage_nodes={},
+                    remote_compute_nodes=dict(remote_compute_node_port=ports,
+                        remote_compute_node_ssh_ports=[2201, 2202, 2203, 2204],
+                        remote_compute_node_ssh_usernames=['alice', 'bob'])))
+                path.write_text(raw)
+                nodes = bench.load_compute_config()['remote_compute_nodes']
+                self.assertEqual(nodes['remote_compute_node_ips'], hosts)
+                self.assertEqual(nodes['remote_compute_node_port'], expected)
+                _, ssh_ports, users, _ = bench.load_compute_server_ssh_config()
+                self.assertEqual(ssh_ports, [2201, 2202, 2203])
+                self.assertEqual(users, ['alice', 'bob', bench.compute_default_ssh_user])
+                self.assertEqual(path.read_text(), raw)
 
 
 class IdReusePlanTest(unittest.TestCase):
