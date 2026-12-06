@@ -32,6 +32,9 @@ from tools.benchmark.report import atomic_text, atomic_json, result_complete, re
 
 
 # ==================== 实验配置：日常修改这里，然后直接运行 ====================
+# 计算节点的编译优化级别，可填 O0、O1、O2，均保留 Debug 检查。
+compile_opt_level = "O2"
+
 # 运行方式：count 按每线程事务尝试数停止；time 按运行秒数停止。
 run_mode = 'time'
 run_seconds = 20               # time 模式下正式测量秒数（不含预热）
@@ -43,25 +46,25 @@ buffer_pool_size_pages = None       # 默认 500_000 页（约 1.91 GiB），数
 undo_buffer_pool_size_pages = None  # 默认 1_310_720 页（5 GiB）
 
 # 按 bench_names 的顺序跑负载，每组参数按 modes 顺序跑完。
-modes = ['mix', '2pc-cornus', 'lazy']
+modes = ['lazy']
 # Add 'hybrid' to modes for one Fusion → random Fixed → optimized run.
 # Use time mode; leave enough run_seconds for all windows plus search/publication (e.g. 60).
 # One chosen distributed commit protocol for the entire Hybrid run.
 hybrid_options = dict(protocol='2pc-cornus', baseline_seconds=5, calibration_seconds=5,
                       evaluation_seconds=5, random_fraction=0.5, seed=1,
                       candidate_pages=64, group_size=4, beam_width=8)
-bench_names = ['ycsb', 'smallbank', 'tatp', 'tpcc']
+bench_names = ['ycsb']
 thread_num = 8
 # YCSB 按每笔事务的操作数分配读写，SmallBank 按事务类型分配读写。
-write_txn_ratios = [0.9, 0.6, 0.3, 0.0]
-local_ratios = [0.9, 0.6, 0.3, 0.0]
+write_txn_ratios = [0.6]
+local_ratios = [0.5]
 use_zipfian = True
-zipfian_theta = [0.95, 0.85, 0.60]
-id_reuse_probs = [0.9, 0.5, 0.0]  # YCSB / SmallBank 记录 ID 复用概率；None = 沿用各自 JSON
+zipfian_theta = [0.6]
+id_reuse_probs = [0.9]  # YCSB / SmallBank 记录 ID 复用概率；None = 沿用各自 JSON
 id_reuse_window_size = 64         # 每个 worker 的 ID 复用窗口容量（LRU 中保留的不同 ID 数）
 tx_hot_list = [90 , 50 , 10]  #热点访问比例
 hybrid_skew_thresholds = [0.2]   # mix 模式下判断是否走 2PC 的偏斜阈值
-hot_key_top_ns = [400]           # 热点 key 统计 Top-N
+hot_key_top_ns = [100]           # 热点 key 统计 Top-N
 # count 模式下，每个工作线程的事务尝试数；time 模式忽略此上限。
 attempt_num_by_bench = {
     "ycsb":10000,
@@ -86,7 +89,7 @@ use_isolated_workspace = bool(isolated_workspace and Path(isolated_workspace).ex
 remote_workspace = '/usr/local/exper/Hybrid_Cloud_MP'
 remote_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build'
 # 结果根目录名，可用 RESULT_ROOT 切换（单节点实验用 result_single_node，避免与多节点同名 combo 混淆）
-result_root_name = os.environ.get('RESULT_ROOT', 'result_1124')
+result_root_name = os.environ.get('RESULT_ROOT', 'result')
 
 compute_server_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build/compute_server'
 compute_default_ssh_port = int(os.environ.get('COMPUTE_SSH_PORT', 22))
@@ -184,7 +187,7 @@ def run_settings():
         source.update(Path(workspace, name).read_bytes())
     revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=workspace,
                               capture_output=True, text=True).stdout.strip() or 'unknown'
-    return dict(config=config, code_revision=revision, source_fingerprint=source.hexdigest(),
+    return dict(config=config, compile_opt_level=compile_opt_level, code_revision=revision, source_fingerprint=source.hexdigest(),
                 storage_final_replay='snapshot',
                 storage_prewarm_replay='overlap' if use_isolated_workspace else 'drain',
                 modes=modes, bench_names=bench_names, thread_num=thread_num,
@@ -322,7 +325,7 @@ def bootstrap_cluster():
     configure_cmd = (f"rm -rf {shlex.quote(remote_build_dir)} && "
                      f"cmake -S {shlex.quote(remote_project_dir)} -B {shlex.quote(remote_build_dir)}")
     build_cmd = f"cmake --build {shlex.quote(remote_build_dir)} -j8 --target"
-    default_build_cmd = f"{configure_cmd} && {build_cmd} compute_server"
+    default_build_cmd = f"{configure_cmd} {compute_opt_arg()} && {build_cmd} compute_server"
     storage_build_cmd = f"{configure_cmd} && {build_cmd} storage_pool remote_node"
     run_parallel_hosts(deploy_hosts, cleanup_host, "cleanup")
     run_parallel_hosts(deploy_hosts, copy_host, "copy")
@@ -466,7 +469,7 @@ def distribute_case_configs(configs, case, mode):
 
 def rebuild_compute_server(client, build_dir):
     cmds = [
-        f"cd {build_dir} && cmake ..",
+        f"cd {build_dir} && cmake .. {compute_opt_arg()}",
         f"cd {build_dir} && make -j14"
     ]
     ssh_exec(client, cmds , verbose=True)
@@ -1776,6 +1779,8 @@ def prepare_plan(args, current):
                     storage_prewarm_replay=current['storage_prewarm_replay'])
     if current.get('reuse_wal_files'):
         identity['reuse_wal_files'] = True
+    if 'compile_opt_level' in current:
+        identity['compile_opt_level'] = current['compile_opt_level']
     run_fingerprint = fingerprint(identity)
     saved = dict(current, plan_fingerprint=fingerprint(cases),
                  run_fingerprint=run_fingerprint)
@@ -1787,8 +1792,44 @@ def prepare_plan(args, current):
     return root, cases, saved, run_fingerprint
 
 
+def compute_opt_arg():
+    if compile_opt_level not in ('O0', 'O1', 'O2'):
+        raise ValueError('compile_opt_level must be O0, O1 or O2')
+    return f'-DCOMPILE_OPT_LEVEL:STRING={compile_opt_level}'
+
+
+def configure_compute_build(build):
+    arg = compute_opt_arg()
+    cache = build / 'CMakeCache.txt'
+    if not cache.exists() or f'COMPILE_OPT_LEVEL:STRING={compile_opt_level}' not in cache.read_text().splitlines():
+        subprocess.run(['cmake', '-S', workspace, '-B', str(build), arg], check=True)
+
+
+def prepare_compute_build(result_dir):
+    """Refresh the benchmark host's compute executable before distributing it."""
+    build = Path(workspace, 'build')
+    configure_compute_build(build)
+    subprocess.run(['cmake', '--build', str(build), '--target', 'compute_server',
+                    '--parallel', '4'], check=True)
+    binary = build / 'compute_server/compute_server'
+    flags_file = build / 'compute_server/CMakeFiles/compute_server.dir/flags.make'
+    flags = next(line.partition('=')[2].strip() for line in flags_file.read_text().splitlines()
+                 if line.startswith('CXX_FLAGS ='))
+    options = [arg for arg in shlex.split(flags) if arg.startswith('-O')]
+    if options != [f'-{compile_opt_level}'] or '-DNDEBUG' in flags or '-DDEBUG' not in flags:
+        raise RuntimeError(f'Expected -{compile_opt_level} compute build with checks, got {flags}')
+    digest = hashlib.sha256()
+    with binary.open('rb') as image:
+        for chunk in iter(lambda: image.read(1024 * 1024), b''):
+            digest.update(chunk)
+    atomic_json(result_dir / 'compute_build.json',
+                dict(binary=str(binary), compile_opt_level=compile_opt_level, sha256=digest.hexdigest(), cxx_flags=flags))
+    logging.info('Compute build %s (-%s, SHA256 %s)', binary, compile_opt_level, digest.hexdigest())
+
+
 def main(argv=None):
     args = parse_options(argv)
+    compute_opt_arg()  # Reject a typo before creating results or deploying.
     current = run_settings()
     if args.reuse_wal_files:
         current['reuse_wal_files'] = True
@@ -1842,6 +1883,7 @@ def main(argv=None):
         execute_case = run_case_mode
         if use_isolated_workspace:
             from tools.benchmark.aliyun_runtime import execution
+            prepare_compute_build(result_dir)
             execute_case = deployment.enter_context(execution(sys.modules[__name__], result_dir))
         elif os.environ.get('AUTO_BOOTSTRAP', '1') != '0':
             bootstrap_cluster()
