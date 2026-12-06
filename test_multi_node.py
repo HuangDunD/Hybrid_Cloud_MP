@@ -73,9 +73,9 @@ attempt_num_by_bench = {
 # 集群地址：直接在这里填各台机器，按列表顺序分配计算节点编号 0、1、2、3。
 # storage_pool 和 remote_node 同机部署；运行时自动把这些地址写进各节点的 JSON。
 # 新增节点时，还要在 config/compute_node_config.json 的 remote_compute_node_port 里补一个端口。
-compute_server_hostnames = ['172.16.0.118', '172.16.0.119', '172.16.0.120', '172.16.0.121']
-remote_server_host = '172.16.0.114'  # storage_pool 和 remote_node 所在的机器
-use_rdma = False
+compute_server_hostnames = ['172.16.208.3', '172.16.208.4', '172.16.208.5']
+remote_server_host = '172.16.208.2'  # storage_pool 和 remote_node 所在的机器
+use_rdma = True
 
 workspace = str(Path(__file__).resolve().parent)
 # 隔离压测运行目录：本仓库在这个路径下运行时，每个 case 使用临时目录和临时数据库，跑完清理。
@@ -91,11 +91,11 @@ result_root_name = os.environ.get('RESULT_ROOT', 'result_1124')
 compute_server_build_dir = '/usr/local/exper/Hybrid_Cloud_MP/build/compute_server'
 compute_default_ssh_port = int(os.environ.get('COMPUTE_SSH_PORT', 22))
 compute_default_ssh_user = os.environ.get('COMPUTE_SSH_USER', 'root')
-compute_default_ssh_passwd = os.environ.get('COMPUTE_SSH_PASS', '123456')
+compute_default_ssh_passwd = os.environ.get('COMPUTE_SSH_PASS', '20001010@@HcY')
 
 remote_server_port = int(os.environ.get('REMOTE_PORT', 22))
 remote_server_user = os.environ.get('REMOTE_USER', 'root')
-remote_server_passwd = os.environ.get('REMOTE_PASS', '123456')
+remote_server_passwd = os.environ.get('REMOTE_PASS', '20001010@@HcY')
 remote_key_path = os.environ.get('REMOTE_KEY', None)
 
 # ==================== 以下为实现代码，无需修改 ====================
@@ -1156,7 +1156,6 @@ def write_case_stats(directory, metadata):
         with (Path(directory) / 'summary_human.txt').open('a', encoding='utf-8') as summary:
             for key, value in per_attempt.items():
                 summary.write(f"{key}={value if value is not None else 'N/A'}\n")
-        logging.info("\n%s", timing)
 
     return write_stats(directory, metadata, on_mvcc_timing=show_mvcc_timing)
 
