@@ -26,6 +26,7 @@ bool DTX::TxExe(bool fail_abort, FetchOrder order){
     tx_status = TXStatus::TX_EXE;
   }
   const auto stats_begin = benchmark_stats::NowNs();
+  stats_attempt.execution.Start(stats_begin);
   compute_server->OnTxnExecuted();
   // 存储要真正去读和写的任务
   FetchTasks ro_fetch_tasks, rw_fetch_tasks;
@@ -218,7 +219,7 @@ bool DTX::TxExe(bool fail_abort, FetchOrder order){
   tx_exe_time += (end_time.tv_sec - start_time.tv_sec) + (double)(end_time.tv_nsec - start_time.tv_nsec) / 1000000000;
 
   // Step 4: Check if the transaction is still valid
-  stats_attempt.Add(benchmark_stats::Execute, stats_begin);
+  stats_attempt.ExecuteFinished(stats_begin);
   if (tx_status == TXStatus::TX_ABORTING) {
     if (fail_abort) TxAbortWorkLoad();
     return false;

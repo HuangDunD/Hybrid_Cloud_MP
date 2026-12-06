@@ -48,6 +48,7 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
     };
     bool aborted = false;
     auto consume = [&](size_t index, const Rid& rid, Result result) {
+        benchmark_stats::ExecutionTiming::Scope check(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Check);
         auto& [key, item] = items[index];
         const auto table = item.item_ptr->table_id;
         hybrid_observation_.Visit(table, key, result.observed_page > 0 ? result.observed_page : rid.page_no_, item.node_id, write);
@@ -100,6 +101,7 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
             return;
         }
         if (!item.update || aborted) return;
+        benchmark_stats::ExecutionTiming::Scope update(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Update);
         item.update(*item.item_ptr);
         item.update = {};
         item.update_done = true;
@@ -170,12 +172,15 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
             CHECK(thread_pool);
             pending.push_back(thread_pool->enqueue(std::move(fetch)));
         } else {
-            consume(index, rid, fetch());
+            auto result = stats_attempt.execution.Measure(node == home ? benchmark_stats::ExecutionTiming::LocalRecord : benchmark_stats::ExecutionTiming::Remote, fetch);
+            consume(index, rid, std::move(result));
             if (aborted) break;
         }
     }
-    for (size_t i = 0; i < pending.size(); ++i)
-        consume(tasks[i].first, tasks[i].second, pending[i].get());
+    for (size_t i = 0; i < pending.size(); ++i) {
+        auto result = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::ParallelWait, [&] { return pending[i].get(); });
+        consume(tasks[i].first, tasks[i].second, std::move(result));
+    }
     if (aborted) tx_status = TXStatus::TX_ABORTING;
 }
 

@@ -13,8 +13,10 @@ namespace {
 struct HeldWritePage {
     ComputeServer& server;
     Page& frame;
+    benchmark_stats::ExecutionTiming* timing = nullptr;
     ~HeldWritePage() {
         const auto id = frame.get_page_id();
+        benchmark_stats::ExecutionTiming::Scope release(timing, benchmark_stats::ExecutionTiming::Release);
         server.ReleaseXPage(id.table_id, id.page_no);
     }
 };
@@ -58,6 +60,7 @@ bool DTX::ExecuteLazy(bool fail_abort) {
     CHECK(insert_set.empty() && delete_set.empty())
         << "P3 supports existing-row updates and valid tombstones";
     const auto began = benchmark_stats::NowNs();
+    stats_attempt.execution.Start(began);
     compute_server->OnTxnExecuted();
     tx_status = TXStatus::TX_EXE;
     for (size_t index = 0; index < read_only_set.size(); ++index) {
@@ -84,14 +87,19 @@ bool DTX::ExecuteLazy(bool fail_abort) {
         if (private_row)
             row = *private_row;
         else if (SYSTEM_MODE == 4) {
-            row = compute_server->Read2pcVisibleRow(table, rid, *mvcc_snapshot_);
+            row = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::LocalRecord, [&] {
+                return compute_server->Read2pcVisibleRow(table, rid, *mvcc_snapshot_);
+            });
             CHECK(row.id.key == key);
         } else {
             const auto hdr = compute_server->get_file_hdr_cached(table);
-            auto* data = compute_server->FetchSPage(table, rid.page_no_, -1, benchmark_stats::Execute);
+            auto* data = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Acquire, [&] {
+                return compute_server->FetchSPage(table, rid.page_no_, -1, benchmark_stats::Execute);
+            });
+            benchmark_stats::ExecutionTiming::Scope check(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Check);
             row = mvcc::CopyRow(data, *hdr, MvccIdentity(table, rid, key));
             // 当前值和版本信息已经复制出来，先放主页面锁，再去查可能需要取页的 undo 链。
-            ReleaseSPage(table, rid.page_no_);
+            stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Release, [&] { ReleaseSPage(table, rid.page_no_); });
             row = compute_server->Mvcc().VisibleRow(*mvcc_snapshot_, std::move(row));
         }
         mvcc::CopyToItem(*item.item_ptr, row);
@@ -123,7 +131,7 @@ bool DTX::ExecuteLazy(bool fail_abort) {
             break;
         }
     }
-    stats_attempt.Add(benchmark_stats::Execute, began);
+    stats_attempt.ExecuteFinished(began);
     tx_exe_time += (benchmark_stats::NowNs() - began) / 1e9;
     if (tx_status == TXStatus::TX_ABORTING) {
         if (fail_abort) TxAbortWorkLoad();
@@ -136,6 +144,7 @@ bool DTX::ExecuteLazy(bool fail_abort) {
 // 行锁冲突直接返回 false；SI 冲突也返回 false，已拿到的锁由 Abort 释放。
 // 有更新回调就立即执行并安装到主行；没有回调则先交出私有副本，后续修改在提交时写回。
 bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
+    benchmark_stats::ExecutionTiming::Scope check(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Check);
     auto& item = read_write_set[index].second;
     const auto table = item.item_ptr->table_id;
     const auto id = MvccIdentity(table, rid, key);
@@ -145,14 +154,16 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
     auto private_row = PrivateMvcc(table, key);
     for (;;) {
         // 页 X 权限保护锁字段的检查和修改；留下的行写锁负责阻止其他事务覆盖这一行。
-        Page* page = compute_server->FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute);
+        Page* page = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Acquire, [&] {
+            return compute_server->FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute);
+        });
         const bool resolved = compute_server->ResolveFinishedWriter(table, rid, tx_id, start_ts,
-                                                                    home, page);
+                                                                    home, page, &stats_attempt.execution);
         CHECK(resolved);
         auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
         if (disk->lock == UNLOCKED ||
             (disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp == start_ts && disk->txn_home_node == home)) {
-            HeldWritePage held{*compute_server, *page};
+            HeldWritePage held{*compute_server, *page, &stats_attempt.execution};
             if (disk->lock == UNLOCKED) {
                 disk->lock = EXCLUSIVE_LOCKED;
                 disk->timeStamp = start_ts;
@@ -179,13 +190,14 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
                 return true;
             }
             if (!item.update) return true;
+            benchmark_stats::ExecutionTiming::Scope update(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Update);
             item.update(*item.item_ptr);
             item.update = {};
             item.update_done = true;
             return InstallLockedMvcc(item, rid, before, *page, *disk);
         }
         CHECK(disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp > 0);
-        ReleaseXPage(table, rid.page_no_);
+        stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Release, [&] { ReleaseXPage(table, rid.page_no_); });
         return false;   // 行锁冲突：本事务立即失败，由调用方回滚
     }
 }
@@ -198,7 +210,7 @@ bool DTX::InstallMvcc(DataSetItem& item, itemkey_t key, const Rid& rid) {
     const auto table = item.item_ptr->table_id;
     const auto hdr = compute_server->get_file_hdr_cached(table);
     auto* page = compute_server->FetchXPage(table, rid.page_no_, -1, benchmark_stats::Commit);
-    HeldWritePage held{*compute_server, *page};
+    HeldWritePage held{*compute_server, *page, &stats_attempt.execution};
     const auto id = MvccIdentity(table, rid, key);
     auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
     CHECK(disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp == start_ts &&
@@ -219,6 +231,7 @@ bool DTX::AdmitLazyUndo() {
 
 bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& before,
                             Page& page, DataItem& disk) {
+    benchmark_stats::ExecutionTiming::Scope update(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Update);
     itemkey_t key = before.id.key;
     const auto table = item.item_ptr->table_id;
     // 同一行可能被加入读写集合多次。安装后同步当前及更早条目的副本和基准，
@@ -242,7 +255,9 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& b
     }
     // Append 会先把 undo 页的 redo 放入本节点 WAL，主行引用它的 redo 必须排在后面。
     if (!AdmitLazyUndo()) return false;
-    const auto ref = compute_server->Mvcc().Undo().Append(mvcc_snapshot_->context().id, before, after.value);
+    const auto ref = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Undo, [&] {
+        return compute_server->Mvcc().Undo().Append(mvcc_snapshot_->context().id, before, after.value);
+    });
     if (ref.empty()) {
         mvcc_undo_full = true;
         return false;

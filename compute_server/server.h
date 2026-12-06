@@ -1756,7 +1756,8 @@ public:
     // Returns with page X held, including on failure. May release/re-fetch only
     // when a foreign record lock requires a home-node status query.
     bool ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_id_t tx_id,
-                               uint64_t start_ts, node_id_t home, Page*& page);
+                               uint64_t start_ts, node_id_t home, Page*& page,
+                               benchmark_stats::ExecutionTiming* timing = nullptr);
     void TryCleanCommittedRecord(table_id_t table, const Rid& rid, itemkey_t key,
                                  tx_id_t tx_id, uint64_t start_ts, uint64_t commit_ts,
                                  std::optional<node_id_t> participant_txn_home = std::nullopt);

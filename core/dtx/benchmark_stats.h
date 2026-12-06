@@ -341,12 +341,47 @@ inline void DumpLogWaits(std::ostream& out) {
     }
 }
 
+// Home-thread elapsed time, partitioned by the innermost operation. No TLS:
+// a coroutine may yield, and participant/parallel worker time must not be added.
+struct ExecutionTiming {
+    enum Part { Locate, Acquire, Check, Update, Undo, Release, Remote,
+                LocalRecord, ParallelWait, Other, Count };
+    static constexpr std::array<const char*, Count> names{
+        "locate_record", "acquire_page", "check_record", "update_record", "undo",
+        "release_page", "remote_access", "local_record_access", "parallel_fetch_wait", "other"};
+    std::array<uint64_t, Count> ns{};
+    bool active = false;
+    Part current = Other;
+    uint64_t last = 0;
+    void Start(uint64_t now) { active = true; current = Other; last = now; }
+    void Switch(Part next, uint64_t now) {
+        ns[current] += now - last; last = now; current = next;
+    }
+    void Stop(uint64_t now) { Switch(Other, now); active = false; }
+    struct Scope {
+        ExecutionTiming* timing;
+        Part previous = Other;
+        Scope(ExecutionTiming* value, Part part) : timing(value && value->active ? value : nullptr) {
+            if (timing) { previous = timing->current; timing->Switch(part, NowNs()); }
+        }
+        ~Scope() { if (timing) timing->Switch(previous, NowNs()); }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+    };
+    template<class F> decltype(auto) Measure(Part part, F&& call) {
+        Scope scope(this, part);
+        return call();
+    }
+};
+
 struct Totals {
+    std::array<uint64_t, ExecutionTiming::Count> execution_ns{};
     uint64_t mix_lazy_keys = 0, mix_remote_keys = 0;
     std::array<Row, 6> rows{};
     std::array<CommitRow, CommitPathCount> commits{};
     std::map<unsigned, CommitRow> writers;
     void Merge(const Totals& other) {
+        for (size_t i = 0; i < execution_ns.size(); ++i) execution_ns[i] += other.execution_ns[i];
         mix_lazy_keys += other.mix_lazy_keys;
         mix_remote_keys += other.mix_remote_keys;
         for (size_t i = 0; i < rows.size(); ++i) rows[i].Merge(other.rows[i]);
@@ -354,6 +389,8 @@ struct Totals {
         for (const auto& entry : other.writers) writers[entry.first].Merge(entry.second);
     }
     void Dump(std::ostream& out) const {
+        for (size_t i = 0; i < execution_ns.size(); ++i)
+            out << "stats_execute_" << ExecutionTiming::names[i] << "_ns=" << execution_ns[i] << '\n';
         out << "stats_schema_version=1\n"
             << "stats_mix_lazy_keys=" << mix_lazy_keys << '\n'
             << "stats_mix_remote_keys=" << mix_remote_keys << '\n';
@@ -369,13 +406,19 @@ struct Totals {
     }
 };
 struct Attempt {
+    ExecutionTiming execution;
     bool remote_row_fetch = false;
     bool active = false;
     uint64_t start_ns = 0;
     std::array<uint64_t, StageCount> stage_ns{};
     std::array<uint64_t, 3> commit_part_ns{};
     PrepareSample prepare;
-    void Start() { remote_row_fetch = false; active = true; start_ns = NowNs(); stage_ns.fill(0); commit_part_ns.fill(0); prepare = {}; }
+    void Start() { execution = {}; remote_row_fetch = false; active = true; start_ns = NowNs(); stage_ns.fill(0); commit_part_ns.fill(0); prepare = {}; }
+    void ExecuteFinished(uint64_t start) {
+        const auto now = NowNs();
+        execution.Stop(now);
+        if (active) stage_ns[Execute] += now - start;
+    }
     void CommitFinished(Totals& totals, CommitPath path, uint64_t start, unsigned writers) {
         if (!active) return;
         const auto elapsed = NowNs() - start;
@@ -399,6 +442,7 @@ struct Attempt {
         if (success) { ++row.committed; row.committed_ns += elapsed; }
         else { ++row.aborted; row.aborted_ns += elapsed; }
         for (int i = 0; i < StageCount; ++i) row.stage_ns[i] += stage_ns[i];
+        for (size_t i = 0; i < execution.ns.size(); ++i) totals.execution_ns[i] += execution.ns[i];
         active = false;
     }
 };

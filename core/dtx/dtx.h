@@ -300,6 +300,7 @@ class DTX {
   // 【修复】解锁定位：优先用登记过的真实 Rid，查不到才退化成 B-link 反推
   ALWAYS_INLINE
   Rid RidForUnlock(table_id_t table_id, itemkey_t key) {
+    benchmark_stats::ExecutionTiming::Scope timing(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Locate);
     auto it = locked_locks_.find(LockLedgerKey{table_id, key});
     if (it != locked_locks_.end()) return it->second;
     return GetRidFromBLink(table_id, key);

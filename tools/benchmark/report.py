@@ -224,7 +224,7 @@ MVCC_COUNT_KEYS = {"mvcc_visible": "mvcc_visible_reads", "undo_wal_wait": "undo_
 MVCC_NS_KEYS = {"storage_page_replay_wait": "storage_page_replay_wait_time_ns"}
 
 
-def mvcc_timing_report(cluster, storage, attempts):
+def mvcc_timing_report(cluster, storage, attempts, *, execution_details=False, lazy=False):
     rows, overview = [], {}
     def add(name, calls, ns, meaning):
         per_attempt = divide(ns, attempts, 1e-3)
@@ -250,7 +250,12 @@ def mvcc_timing_report(cluster, storage, attempts):
             ns = total(sources, MVCC_NS_KEYS.get(name, name + "_ns"))
             add(name, calls, ns, meaning)
     # Begin is expanded in time_details; retain its overview fields for comparison.csv.
-    rows = [row for row in rows if row[0] not in ("txn_begin", "tso_snapshot_rpc")]
+    duplicates = {"txn_begin", "txn_commit", "tso_snapshot_rpc"}
+    if all("stats_log_detail_commit_log_count" in n for n in cluster):
+        duplicates.add("commit_wal_wait")
+    if execution_details and lazy:
+        duplicates.add("undo_append")  # home execution undo is shown under update_record
+    rows = [row for row in rows if row[0] not in duplicates]
     timing = table("mvcc_timing", ("operation", "calls", "total_ms", "us_per_call",
                                     "us_per_attempt", "calls_per_attempt", "scope"), rows)
     timing += ("Times include blocking. Nested operations and background work overlap. "
@@ -361,7 +366,11 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         rows += [("other", None, None, attempts, "not measured"), ("total", None, None, attempts, "not measured")]
     sections.append(table("txn_time_breakdown", ("stage", "total_s", "avg_ms_per_attempt", "denominator", "population"), rows))
 
-    timing, mvcc_overview = mvcc_timing_report(cluster, storage, attempts)
+    execution_parts = ("locate_record", "acquire_page", "check_record", "update_record", "undo",
+                       "release_page", "remote_access", "local_record_access", "parallel_fetch_wait", "other")
+    execution_details = all(all("stats_execute_" + p + "_ns" in n for p in execution_parts) for n in cluster)
+    timing, mvcc_overview = mvcc_timing_report(cluster, storage, attempts,
+        execution_details=execution_details, lazy=settings.get("system_name") == "lazy")
     if on_mvcc_timing is not None:
         on_mvcc_timing(timing, mvcc_overview)
 
@@ -397,43 +406,71 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
                "included in begin; snapshot RPC elapsed time per attempt")
         detail("│  └─ other", measured, remainder(begin_ns, [snapshot_ns]),
                "begin minus snapshot RPC; local cleanup, registration and remaining overhead")
-        for stage, stem, last in (("execute", "execute_ns", False), ("commit", "total_ns", True)):
-            values = {p: total(cluster, "stats_commit_" + p + "_" + stem) for p in paths}
-            stage_total = total(cluster, "stats_txn_" + stage + "_ns")
-            detail(("└─ " if last else "├─ ") + stage,
-                   entered if last else measured, stage_total,
-                   "entered commit" if last else "all completed attempts, including execution aborts")
-            prefix = "   " if last else "│  "
-            detail(prefix + "├─ read_only", counts["read_only"], values["read_only"], "0 write participants")
-            detail(prefix + "├─ single_writer", single_count, measured_sum([values["single_local"], values["single_remote"]]), "1 write participant")
-            detail(prefix + "│  ├─ local", counts["single_local"], values["single_local"], "writer is home; includes Lazy writes")
-            detail(prefix + "│  └─ remote", counts["single_remote"], values["single_remote"], "writer is remote")
-            detail(prefix + ("└─ " if last else "├─ ") + "multi_writer", counts["multi_writer"], values["multi_writer"],
-                   ">1 write participants")
-            if last:
-                parts = {p: total(cluster, "stats_commit_multi_writer_" + p + "_ns")
-                         for p in ("prepare", "decision_log", "final_commit")}
-                parts["other"] = remainder(values["multi_writer"], parts.values())
-                for i, (part, ns) in enumerate(parts.items()):
-                    detail(prefix + "   " + ("└─ " if i == 3 else "├─ ") + part,
-                           counts["multi_writer"], ns, "per multi-writer transaction; sequential phase")
-                    if part == "prepare":
-                        samples = total(cluster, "stats_commit_multi_writer_prepare_sample_count")
-                        if samples:
-                            first = total(cluster, "stats_commit_multi_writer_prepare_first_ns")
-                            tail = total(cluster, "stats_commit_multi_writer_prepare_tail_ns")
-                            all_yes = total(cluster, "stats_commit_multi_writer_prepare_all_ns")
-                            detail(prefix + "   │  ├─ first_yes", samples, first, "start of fanout to first durable YES callback")
-                            detail(prefix + "   │  ├─ first_to_last_yes", samples, tail, "last callback minus first; not full 2PC premium")
-                            detail(prefix + "   │  └─ setup_and_join", samples, ns - all_yes,
-                                   "request construction and remaining coordinator work")
-                            if first + tail != all_yes or samples != counts["multi_writer"] or ns < all_yes:
-                                warnings.append("Prepare first/tail timing does not reconcile with the measured phase.")
-                if measured_sum(values.values()) != stage_total or (number(parts["other"]) and parts["other"] < 0):
-                    warnings.append("Commit path/phase timing does not reconcile with coordinator commit time.")
-            else:
-                detail(prefix + "└─ before_commit_abort", remainder(measured, [entered]),
-                       remainder(stage_total, values.values()), "attempts that never entered commit")
+        execute_ns = total(cluster, "stats_txn_execute_ns")
+        detail("├─ execute", measured, execute_ns, "all completed attempts; child rows partition home-thread elapsed time")
+        execution = {p: total(cluster, "stats_execute_" + p + "_ns") for p in execution_parts}
+        if not execution_details:
+            # Old observations cannot reconstruct exclusive index/check/release time.
+            execution = dict.fromkeys(execution_parts)
+            if all("stats_lazy_page_execute_local_ready_ns" in n for n in cluster):
+                execution["acquire_page"] = sum(total(cluster, "stats_lazy_page_execute_" + p + "_ns")
+                    for p in ("local_ready", "local_manager", "owner_manager", "forwarded_page", "local_upgrade", "storage_page"))
+            warnings.append("Old binary: execute process breakdown was not collected; N/A is not zero. Existing MVCC diagnostics overlap and cannot reconstruct missing steps.")
+        meanings = {
+            "locate_record": "home index lookup and RID resolution; index pages included",
+            "acquire_page": "home business-page acquisition, including re-fetches; excludes record work and release",
+            "remote_access": "sequential delegated request through reply; includes participant work",
+            "local_record_access": "2PC same-node record service, including its lookup/page/check/release work",
+            "parallel_fetch_wait": "home waiting for parallel fetch results; not the sum of worker RPC durations",
+            "check_record": "row copies, visibility/SI checks, record locks and old-lock repair; excludes re-fetch/release",
+            "update_record": "business callback, undo, main-row install and redo, private-copy synchronization",
+            "release_page": "home page release/unpin, including handoff work performed by this caller",
+            "other": "remaining home execution work; excludes workload generation outside TxExe",
+        }
+        order = ("locate_record", "acquire_page", "remote_access", "local_record_access", "parallel_fetch_wait",
+                 "check_record", "update_record", "release_page", "other")
+        for part in order:
+            value = execution[part]
+            if part in ("remote_access", "local_record_access", "parallel_fetch_wait") and execution_details and not value:
+                continue
+            if part == "update_record":
+                value = measured_sum([value, execution["undo"]])
+            detail("│  " + ("└─ " if part == "other" else "├─ ") + part, measured, value, meanings[part])
+            if part == "update_record":
+                detail("│  │  ├─ undo", measured, execution["undo"], "execution-time Undo.Append; includes undo-page access and redo")
+                detail("│  │  └─ other", measured, execution[part], "callback, main-row install/redo and private copies; excludes undo")
+        if execution_details and sum(execution.values()) != execute_ns:
+            warnings.append("Execute process times do not reconcile with total execute time.")
+        values = {p: total(cluster, "stats_commit_" + p + "_total_ns") for p in paths}
+        stage_total = total(cluster, "stats_txn_commit_ns")
+        detail("└─ commit", entered, stage_total, "entered commit")
+        prefix = "   "
+        detail(prefix + "├─ read_only", counts["read_only"], values["read_only"], "0 write participants")
+        detail(prefix + "├─ single_writer", single_count, measured_sum([values["single_local"], values["single_remote"]]), "1 write participant")
+        detail(prefix + "│  ├─ local", counts["single_local"], values["single_local"], "writer is home; includes Lazy writes")
+        detail(prefix + "│  └─ remote", counts["single_remote"], values["single_remote"], "writer is remote")
+        detail(prefix + "└─ multi_writer", counts["multi_writer"], values["multi_writer"],
+               ">1 write participants")
+        parts = {p: total(cluster, "stats_commit_multi_writer_" + p + "_ns")
+                 for p in ("prepare", "decision_log", "final_commit")}
+        parts["other"] = remainder(values["multi_writer"], parts.values())
+        for i, (part, ns) in enumerate(parts.items()):
+            detail(prefix + "   " + ("└─ " if i == 3 else "├─ ") + part,
+                   counts["multi_writer"], ns, "per multi-writer transaction; sequential phase")
+            if part == "prepare":
+                samples = total(cluster, "stats_commit_multi_writer_prepare_sample_count")
+                if samples:
+                    first = total(cluster, "stats_commit_multi_writer_prepare_first_ns")
+                    tail = total(cluster, "stats_commit_multi_writer_prepare_tail_ns")
+                    all_yes = total(cluster, "stats_commit_multi_writer_prepare_all_ns")
+                    detail(prefix + "   │  ├─ first_yes", samples, first, "start of fanout to first durable YES callback")
+                    detail(prefix + "   │  ├─ first_to_last_yes", samples, tail, "last callback minus first; not full 2PC premium")
+                    detail(prefix + "   │  └─ setup_and_join", samples, ns - all_yes,
+                           "request construction and remaining coordinator work")
+                    if first + tail != all_yes or samples != counts["multi_writer"] or ns < all_yes:
+                        warnings.append("Prepare first/tail timing does not reconcile with the measured phase.")
+        if measured_sum(values.values()) != stage_total or (number(parts["other"]) and parts["other"] < 0):
+            warnings.append("Commit path/phase timing does not reconcile with coordinator commit time.")
         if not all("stats_log_detail_commit_log_count" in n for n in cluster):
             wait_names = ("commit_log", "prepare_log", "decision_log", "page_log", "abort_log")
             wait_counts = [total(cluster, "stats_log_wait_" + p + "_count") for p in wait_names]
@@ -466,13 +503,7 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             if remote != total(cluster, "ownership_transfer_count"):
                 warnings.append("Lazy acquisition paths do not reconcile with ownership transfer count.")
             if accesses:
-                detail("lazy_page_access", accesses, page_ns, "request-side calls; includes local lock; overlaps stages")
-                used = [ph for ph in page_phases if sum(page[ph, path, "count"] for path in page_paths)]
-                for j, ph in enumerate(used):
-                    detail(("└─ " if j == len(used)-1 else "├─ ") + ph,
-                           sum(page[ph, path, "count"] for path in page_paths),
-                           sum(page[ph, path, "ns"] for path in page_paths), "same page calls grouped by transaction phase")
-                detail("lazy_page_paths", accesses, page_ns, "same calls grouped by route; NOT extra time or measured RTTs")
+                detail("lazy_page_paths", accesses, page_ns, "internal Fetch timings grouped by route; overlaps acquire_page; NOT measured RTTs")
                 used = list(page_paths) if transfer_waits else [path for path in page_paths if sum(page[ph, path, "count"] for ph in page_phases)]
                 for j, path in enumerate(used):
                     count = sum(page[ph, path, "count"] for ph in page_phases)

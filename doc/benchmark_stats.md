@@ -393,8 +393,10 @@ page_access_stats 只展示操作总次数及每次事务尝试的平均次数�
 
 time_details 在同一张表内以树形缩进展示三个根节点，不新增表，summary_human.txt 保持原格式：
 
-- transaction_stages：协调者 execute / commit 时间。只读为 0 个实际写参与者；单写分 local / remote；多写为超过 1 个实际写参与者。Lazy 的写事务实际在 home 提交，因此属于 single_writer/local，不能按之前接触过的页面所属节点数误归为多写。
-- execute 按最终进入的提交路径分组，另列 before_commit_abort，容纳未进入提交阶段就回滚的尝试。commit 只统计进入 TxCommit 的事务，包含该函数内失败收尾；不把执行期回滚填成某条提交路径。
+- transaction_stages：协调者 begin / execute / commit 时间。execute 按处理步骤分解，commit 保留写参与者分类：只读为 0 个实际写参与者；单写分 local / remote；多写为超过 1 个实际写参与者。Lazy 的写事务实际在 home 提交，因此属于 single_writer/local，不能按之前接触过的页面所属节点数误归为多写。
+- execute 包含成功与失败尝试，分为 locate_record（索引/RID）、acquire_page（业务页获取）、check_record（复制、锁及可见性/SI 检查）、update_record（业务回调、undo、安装及 redo）、release_page 和 other。update_record 下再列 undo 与 other。新增 `stats_execute_*_ns` 在 home 的 DTX 中累计，以最内层操作归属计时；例如检查旧锁时重新取页/释放页面，会暂停检查计时，不重复相加。commit 只统计进入 TxCommit 的事务，包含该函数内失败收尾。
+- 2PC 的顺序代执行计为 remote_access（请求至返回）；同节点记录服务计为 local_record_access，包含其内部定位、取页、检查和释放，不冒充纯取页。并行取数只计 home 的 parallel_fetch_wait，不把工作线程的 RPC 时间之和加到执行延迟。参与者在 prepare 中安装更新，因此其 undo 仍保留在底层诊断中。
+- 新分项的 count 均为全部完成尝试数，avg_ms 是每事务分摊，所有一级执行分项之和等于 execute，update_record 的两个子项之和等于该项。旧数据缺少分项时显示 N/A，不能从重叠诊断反推。取页路径分析保留在 lazy_page_paths，移除重复的 lazy_page_access 及其按阶段子行；内部计时边界比包围整个 Fetch 调用的 acquire_page 略窄，原始计数不变。
 - multi_writer 的 commit 再分 prepare、decision_log、final_commit、other。前三项使用单调时钟测量互不重叠的实际代码区间；other 为总提交时间减去这三项，包含提交时间戳获取和其余协调工作。Cornus 的 decision_log 为零。
 - log_waits：所有节点同步 wait_log_flush 调用的累计等待，细分 commit_log / prepare_log / decision_log / page_log / abort_log。page_log 来自纯同步页面日志等待，不使用混有页面接收/锁等待的旧 wait_log_flush_push_page_time。所有 LSN 等待调用都必须显式指定分类；异步推页调度器挂起时间不包含在该组。
 - overlapping_diagnostics：保留原来的取页、锁等待、所有权转移等诊断量。这些行可能互相重叠，不能与事务阶段或日志等待相加。
@@ -402,6 +404,8 @@ time_details 在同一张表内以树形缩进展示三个根节点，不新增�
 列为 slice、count、total_s、avg_ms、meaning。事务组 count 为对应路径事务数；Prepare 等子阶段同除以多写事务数；日志组 count 为实际同步等待调用次数（包括目标 LSN 已持久化而快速返回的调用）；诊断组仍按 issued attempts 归一化。零次数时 avg_ms 为 N/A。
 父子关系要求 total_s 对账，路径的 avg_ms 需按次数加权；多写提交的子阶段因分母相同，avg_ms 才能直接相加。日志等待有独立的原始总次数和总纳秒计数，与各分类合计校验；参与者可并行等待，因此不能把这一组当成协调者的串行提交时间。
 旧结果缺少这些分类耗时和调用次数时保留原 time_details 展示，不从旧的 single_txn_count（包含只读）推算新分类。原始 result.txt 字段继续保留，新增 stats_commit_* 和 stats_log_wait_* 字段。
+
+`mvcc_timing` 不再重复显示已在主表中的 txn_begin、txn_commit、tso_snapshot_rpc；已有日志分解时也不重复 commit_wal_wait。新版 Lazy 把执行期 undo 放到 update_record 下，不再重复 undo_append。更细的版本状态查询、undo 取页/编码/应用及存储回放计时继续保留；这些是重叠诊断，不能再次加到 execute。
 
 旧二进制仅有累计阶段计时：可计算每次 issued attempt 的阶段时间；端到端、other、
 按执行路径的时间均为 N/A。不可从现有几项凑出 total。
