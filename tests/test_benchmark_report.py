@@ -63,7 +63,7 @@ class MvccReportTest(unittest.TestCase):
         node["stats_lazy_page_execute_wait_release_count"] = 1
         self.assertIn("└─ wait_release", rows(self.report([node], 1), "lazy_page_access"))
 
-    def test_check_detail_requires_reconciled_node_counters(self):
+    def test_check_details_are_validated_but_hidden(self):
         stages = ("locate_record", "acquire_page", "check_record", "update_record", "undo",
                   "release_page", "remote_access", "local_record_access", "parallel_fetch_wait", "other")
         node = {"stats_execute_" + k + "_ns": 0 for k in stages}
@@ -73,7 +73,8 @@ class MvccReportTest(unittest.TestCase):
         names = ("read_visibility", "old_writer", "write_lock", "write_conflict_check", "row_copy", "other")
         node.update({"stats_check_" + k + "_ns": 10000 for k in names})
         detail = rows(self.report([node], 1), "time_details")
-        self.assertEqual(detail["│  │  ├─ read_visibility"][2], "0.005")
+        labels = list(detail)
+        self.assertEqual(labels[labels.index("│  ├─ check_record") + 1], "│  ├─ update_record")
         self.assertEqual(detail["│  ├─ check_record"][2], "0.030")
         node["stats_check_row_copy_ns"] = 0
         self.assertIn("do not sum to the parent", self.report([node], 1))
