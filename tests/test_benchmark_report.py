@@ -31,6 +31,8 @@ class MvccReportTest(unittest.TestCase):
         node = dict(undo_create_count=2, undo_append_first_count=2, undo_append_rollover_count=0,
                     undo_append_first_fetch_ns=16000)
         node.update({"undo_create_" + part + "_ns": 2000 for part in CREATE_PARTS})
+        summary, _ = mvcc_timing_report([node, node], {}, 4)
+        self.assertNotIn("undo_create_details", summary)
         detail = rows(create_breakdown([node, node]), "undo_create_details")
         self.assertEqual(detail["wrapper"][:2], ["4", "1.000"])
         self.assertEqual(detail["first_fetch"][:2], ["4", "8.000"])
@@ -45,16 +47,22 @@ class MvccReportTest(unittest.TestCase):
         def render(nodes):
             return mvcc_timing_report(nodes, {}, 2, execution_details=True, lazy=True)[0]
         legacy = render([node])
-        self.assertIn("undo_append", rows(legacy, "mvcc_timing"))
+        self.assertIn("undo_append", rows(legacy, "mvcc_undo_write"))
         self.assertNotIn("undo_append_details", legacy)
         for path in APPEND_PATHS:
             prefix = "undo_append_" + path + "_"
             node[prefix + "count"] = 1
             for part in APPEND_PARTS:
                 node[prefix + part + "_ns"] = 1000
-        detail = rows(render([node, node]), "undo_append_details")
-        self.assertEqual(detail["all"][:4], ["8", "4.000", "32.000", "8.000"])
-        self.assertEqual(detail["rollover"][4:], ["1.000"] * 8)
+        report = render([node, node])
+        self.assertNotIn("undo_append_details", report)
+        detail = rows(report, "mvcc_undo_write")
+        start = list(detail).index("undo_append")
+        self.assertEqual(list(detail)[start:start + 5],
+                         ["undo_append", "├─ first", "├─ existing", "├─ rollover", "└─ rejected"])
+        self.assertEqual(detail["undo_append"][:4], ["32.000", "4.000", "8.000", "8"])
+        self.assertEqual(detail["├─ rollover"][:4], ["8.000", "1.000", "8.000", "2"])
+        self.assertIn("fetch=1.000", detail["├─ rollover"][-1])
         self.assertIn("incomplete counters", render([node, {}]))
         node["undo_append_ns"] += 1
         self.assertIn("do not reconcile", render([node]))
@@ -66,9 +74,12 @@ class MvccReportTest(unittest.TestCase):
             {"tso_snapshot_rpc_count": 3, "tso_snapshot_rpc_ns": 15000, "tso_commit_rpc_count": 0,
              "tso_commit_rpc_ns": 0, "undo_pages": 6, "undo_evictions": 0},
         ], expected=2)
-        timings = rows(report, "mvcc_timing")
-        self.assertEqual(timings["tso_snapshot_rpc"][:3], ["4", "0.016", "4.000"])
-        self.assertEqual(timings["tso_commit_rpc"][:3], ["0", "0.000", "N/A"])
+        timings = rows(report, "mvcc_begin")
+        self.assertEqual(timings["tso_snapshot_rpc"][2:5], ["4.000", "4", "0.016"])
+        self.assertNotIn("tso_commit_rpc", rows(report, "mvcc_commit"))
+        self.assertEqual(sum(line.split("|")[1].strip() == "operation" for line in report.splitlines()
+                             if line.startswith("title") and "|" in line and "calls_per_attempt" in line), 1)
+        self.assertIn("Zero calls: tso_commit_rpc.", report)
         activity = rows(report, "undo_activity")
         self.assertEqual(set(activity), {"undo_pages", "undo_evictions", "undo_permission_transfers",
                          "undo_remote_fetches", "undo_capacity_rejects", "undo_admitted_reservations",
@@ -81,7 +92,7 @@ class MvccReportTest(unittest.TestCase):
         incomplete = self.report([{"undo_pages": 7}], expected=2)
         self.assertEqual(rows(incomplete, "undo_activity")["undo_pages"][:3], ["end gauge", "N/A", "7"])
         legacy = self.report([{}], expected=1, mode="eager")
-        self.assertEqual(rows(legacy, "mvcc_timing")["tso_snapshot_rpc"][:3], ["N/A"] * 3)
+        self.assertEqual(rows(legacy, "mvcc_begin")["tso_snapshot_rpc"][:3], ["N/A"] * 3)
         self.assertEqual(rows(legacy, "undo_activity")["undo_evictions"][:3], ["counter", "N/A", "N/A"])
 
 

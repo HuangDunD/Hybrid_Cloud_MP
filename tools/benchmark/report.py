@@ -187,13 +187,13 @@ MVCC_COMPUTE_TIMINGS = {
     "tso_commit_rpc": "Commit: caller elapsed time to fetch writer timestamp C from remote_server",
     "commit_wal_wait": "physical writer, stamped commit record enqueue through durable WAL acknowledgement",
     "tit_local_commit": "publish the durable commit decision in the writer home TIT",
-    "tit_status_rpc": "remote creator status lookup at its home, including any pending wait",
+    "tit_status_rpc": "creator status RPC for reads and write checks; includes any pending wait",
     "tit_pending_wait": "home TIT wait for a creator whose decision affects the reader snapshot",
     "tit_lock_local": "same-node lookup of a deferred record-lock owner in the home TIT, no RPC",
     "tit_lock_rpc": "cross-node lookup of a deferred record-lock owner over ComputeNodeService::QueryTxnStatus",
     "remote_release_completion": "remote Release dispatch through all replies and home cleanup, including aborts; overlaps foreground work",
     "undo_begin": "create transaction undo segment (older builds also time begin/reuse), including participants",
-    "undo_admit": "check or reserve undo capacity for a write",
+    "undo_admit": "check or reserve undo capacity for a write; includes undo_begin",
     "undo_append": "append a previous version, including page access and redo",
     "undo_redo_enqueue": "create and enqueue one undo-page redo record on the writer",
     "undo_page_apply": "apply one undo redo and dirty the writer's page",
@@ -238,36 +238,30 @@ APPEND_PARTS = {
 
 
 def append_breakdown(cluster, attempts):
-    # Older nodes lack these counters. Never silently aggregate a partial cluster.
     if not any("undo_append_first_count" in node for node in cluster):
-        return ""
-    counts, times = {}, {}
+        return [], ""
+    rows = []
+    calls_sum = 0
+    ns_sum = 0
     for path in APPEND_PATHS:
         prefix = "undo_append_" + path + "_"
-        counts[path] = total(cluster, prefix + "count")
-        times[path] = [total(cluster, prefix + part + "_ns") for part in APPEND_PARTS]
-        if counts[path] is None or None in times[path]:
-            return "\nUndo append breakdown unavailable (incomplete counters).\n"
-    counts["all"] = sum(counts.values())
-    times["all"] = list(map(sum, zip(*times.values())))
-    if (counts["all"] != total(cluster, "undo_append_count") or
-            sum(times["all"]) != total(cluster, "undo_append_ns")):
-        return "\nUndo append breakdown unavailable (counts or times do not reconcile).\n"
-    rows = []
-    for path in ("all", *APPEND_PATHS):
-        count = counts[path]
-        if not count and path != "all":
-            continue
-        ns = sum(times[path])
-        rows.append((path, count, divide(count, attempts), divide(ns, attempts, 1e-3),
-                     divide(ns, count, 1e-3), *(divide(t, count, 1e-3) for t in times[path])))
-    return ("\n\nUndo append only. Phase columns partition us_per_call. "
-            "First creates the initial page, existing reuses it, rollover includes sealing "
-            "a full page and creating the next, rejected includes work before failure. "
-            "Zero-call paths omitted. Final segment seal and reads excluded.\n" +
-            table("undo_append_details", ("path", "calls", "calls_per_attempt", "us_per_attempt",
-                  "us_per_call", *APPEND_PARTS), rows) +
-            "\n".join(f"  {part} = {scope}" for part, scope in APPEND_PARTS.items()) + "\n")
+        count = total(cluster, prefix + "count")
+        parts = [total(cluster, prefix + part + "_ns") for part in APPEND_PARTS]
+        if count is None or None in parts:
+            return [], "Undo append breakdown unavailable (incomplete counters)."
+        elapsed = sum(parts)
+        calls_sum += count
+        ns_sum += elapsed
+        if count:
+            scope = ", ".join(f"{part}={ns / count / 1000:.3f}"
+                              for part, ns in zip(APPEND_PARTS, parts))
+            rows.append((path, divide(elapsed, attempts, 1e-3), divide(count, attempts),
+                         divide(elapsed, count, 1e-3), count, divide(elapsed, 1e6),
+                         "us/call: " + scope))
+    if calls_sum != total(cluster, "undo_append_count") or ns_sum != total(cluster, "undo_append_ns"):
+        return [], "Undo append breakdown unavailable (counts or times do not reconcile)."
+    return rows, ""
+
 
 
 CREATE_PARTS = {
@@ -282,6 +276,7 @@ CREATE_PARTS = {
 
 
 def create_breakdown(cluster):
+    """Render the optional fresh-page diagnostic from saved node counters."""
     if not any("undo_create_count" in node for node in cluster):
         return ""
     counts = [total(cluster, k) for k in
@@ -308,8 +303,24 @@ def create_breakdown(cluster):
     return "\n" + table("undo_create_details", ("step", "calls", "us_per_create", "scope"), rows)
 
 
+# Membership describes purpose and measurement site. Only the exclusive
+# execution slices in time_details form a partition of coordinator latency.
+MVCC_TIMING_GROUPS = {
+    "mvcc_begin": ("tso_snapshot_rpc",),
+    "mvcc_commit": ("tso_commit_rpc", "commit_wal_wait", "tit_local_commit"),
+    "mvcc_visibility": ("mvcc_visible", "tit_status_rpc", "tit_pending_wait", "undo_history_step"),
+    "mvcc_record_lock": ("tit_lock_local", "tit_lock_rpc"),
+    "mvcc_undo_write": ("undo_admit", "undo_begin", "undo_append", "undo_seal"),
+    "mvcc_rollback": ("undo_rollback_step", "undo_rollback_read"),
+    "mvcc_release": ("remote_release_completion",),
+    "mvcc_undo_page": ("undo_fetch", "undo_redo_enqueue", "undo_page_apply", "undo_read", "undo_wal_wait"),
+    "mvcc_storage_replay": tuple(MVCC_STORAGE_TIMINGS),
+}
+
+
 def mvcc_timing_report(cluster, storage, attempts, *, execution_details=False, lazy=False):
-    rows, overview = [], {}
+    timings, overview = {}, {}
+    zero_calls = set()
     def add(name, calls, ns, meaning):
         per_attempt = divide(ns, attempts, 1e-3)
         overview[name + "_us_per_attempt"] = per_attempt
@@ -318,8 +329,9 @@ def mvcc_timing_report(cluster, storage, attempts, *, execution_details=False, l
             overview[name + "_us_per_call"] = per_call
         calls_per_attempt = divide(calls, attempts)
         overview[name + "_calls_per_attempt"] = calls_per_attempt
-        rows.append((name, calls, divide(ns, 1e6), per_call, per_attempt,
-                     calls_per_attempt, meaning))
+        if calls == 0 and ns == 0:
+            zero_calls.add(name)
+        timings[name] = (per_attempt, calls_per_attempt, per_call, calls, divide(ns, 1e6), meaning)
 
     add("txn_begin", total(cluster, "stats_txn_completed"), total(cluster, "stats_txn_begin_ns"),
         "whole Begin phase for completed attempts")
@@ -339,12 +351,31 @@ def mvcc_timing_report(cluster, storage, attempts, *, execution_details=False, l
         duplicates.add("tso_snapshot_rpc")
     if all("stats_log_detail_commit_log_count" in n for n in cluster):
         duplicates.add("commit_wal_wait")
-    rows = [row for row in rows if row[0] not in duplicates]
-    timing = table("mvcc_timing", ("operation", "calls", "total_ms", "us_per_call",
-                                    "us_per_attempt", "calls_per_attempt", "scope"), rows)
-    timing += ("Times include blocking. Nested operations and background work overlap. "
-               "Per-attempt values divide cumulative work by all issued attempts, including aborts.")
-    return timing + append_breakdown(cluster, attempts) + create_breakdown(cluster), overview
+    sections = ["MVCC timing (us_per_attempt uses all issued attempts, including aborts). "
+                "Operation timers overlap; storage replay measures storage-side work."]
+    columns = ("operation", "us_per_attempt", "calls_per_attempt", "us_per_call",
+               "calls", "total_ms", "scope")
+    rows, titles = [], []
+    append_paths, append_warning = append_breakdown(cluster, attempts)
+    for title, names in MVCC_TIMING_GROUPS.items():
+        for name in names:
+            if name in duplicates or name in zero_calls:
+                continue
+            rows.append((name, *timings[name]))
+            titles.append(title)
+            if name == "undo_append":
+                for index, (path, *values) in enumerate(append_paths):
+                    branch = "└─" if index + 1 == len(append_paths) else "├─"
+                    rows.append((f"  {branch} {path}", *values))
+                    titles.append(title)
+    sections.append(table("mvcc_timing", columns, rows, row_titles=titles))
+    if append_warning:
+        sections.append(append_warning)
+    zero_calls -= duplicates
+    if zero_calls:
+        sections.append("Zero calls: " + ", ".join(sorted(zero_calls)) + ".")
+    timing = "\n".join(sections)
+    return timing, overview
 
 
 def home_commit_wal_report(cluster):
@@ -521,8 +552,8 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
                 value = measured_sum([value, execution["undo"]])
             detail("│  " + ("└─ " if part == "other" else "├─ ") + part, measured, value, meanings[part])
             if part == "update_record":
-                detail("│  │  ├─ undo", measured, execution["undo"], "execution-time Undo.Append; includes undo-page access and redo")
-                detail("│  │  └─ other", measured, execution[part], "callback, main-row install/redo and private copies; excludes undo")
+                detail("│  │  ├─ undo_append", measured, execution["undo"], "execution-time Undo.Append; includes undo-page access and redo")
+                detail("│  │  └─ update_excluding_undo", measured, execution[part], "callback, main-row install/redo and private copies; excludes undo")
         if execution_details and sum(execution.values()) != execute_ns:
             warnings.append("Execute process times do not reconcile with total execute time.")
         values = {p: total(cluster, "stats_commit_" + p + "_total_ns") for p in paths}
