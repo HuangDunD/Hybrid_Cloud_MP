@@ -402,6 +402,73 @@ def home_commit_wal_report(cluster):
                  "of_RPC_storage_us", "of_storage_write_us", "of_storage_sync_us", "resume_us"), rows)
 
 
+def lazy_page_access_report(cluster, attempts, warnings):
+    rows = []
+
+    def add(operation, count, ns, scope):
+        rows.append((operation, divide(count, attempts), divide(ns, attempts, 1e-3),
+                     divide(ns, count, 1e-3), count, divide(ns, 1e9), scope))
+
+    transfers = total(cluster, "ownership_transfer_count")
+    if transfers:
+        seconds = total(cluster, "ownership_transfer_time_total")
+        add("ownership_transfer", transfers, seconds * 1e9 if number(seconds) else None,
+            "permission requests, including local upgrades; timed inside Fetch")
+
+    phases = ("begin", "execute", "commit", "abort", "unscoped")
+    if all("stats_lazy_page_execute_local_ready_count" in n for n in cluster):
+        routes = {
+            "local_ready": "use permission held locally",
+            "local_manager": "local page manager; another compute node supplies the page",
+            "owner_manager": "remote page manager supplies the page",
+            "forwarded_page": "remote manager directs another compute node to supply the page",
+            "local_upgrade": "permission granted using the local copy",
+            "storage_page": "page fetched from storage",
+        }
+        if any("stats_lazy_page_execute_wait_release_count" in n for n in cluster):
+            routes["wait_release"] = "legacy pending grant; page source unresolved"
+
+        def route_sum(path, field):
+            keys = [f"stats_lazy_page_{ph}_{path}_{field}" for ph in phases]
+            if path == "wait_release":
+                return sum(n.get(key, 0) for key in keys for n in cluster)
+            return measured_sum([total(cluster, key) for key in keys])
+
+        counts = {path: route_sum(path, "count") for path in routes}
+        times = {path: route_sum(path, "ns") for path in routes}
+        accesses = measured_sum(counts.values())
+        permission_paths = measured_sum([v for k, v in counts.items() if k != "local_ready"])
+        if number(permission_paths) and number(transfers) and permission_paths != transfers:
+            warnings.append("Lazy acquisition paths do not reconcile with ownership transfer count.")
+        if accesses:
+            add("all_fetch", accesses, measured_sum(times.values()), "all business-page Fetch calls")
+            waits = all("stats_lazy_page_execute_local_ready_transfer_log_wait_ns" in n for n in cluster)
+            used = [p for p in routes if waits or counts[p]]
+            for i, path in enumerate(used):
+                last = i == len(used) - 1
+                add(("└─ " if last else "├─ ") + path, counts[path], times[path], routes[path])
+                if waits and path != "wait_release":
+                    ns = route_sum(path, "transfer_log_wait_ns")
+                    count = route_sum(path, "transfer_log_wait_count")
+                    if count != 0 or ns != 0:
+                        add(("   " if last else "│  ") + "└─ page_transfer_log_wait", count, ns,
+                            "included in parent; us_per_call per actual wait")
+                    for n in cluster:
+                        for ph in phases:
+                            key = f"stats_lazy_page_{ph}_{path}_"
+                            wait = n.get(key + "transfer_log_wait_ns")
+                            elapsed = n.get(key + "ns")
+                            if number(wait) and number(elapsed) and not 0 <= wait <= elapsed:
+                                warnings.append("Page transfer log wait exceeds its acquisition time.")
+            add("lazy_local_lock_call", accesses, measured_sum([route_sum(p, "local_lock_ns") for p in routes]),
+                "local lock time included in Fetch")
+
+    if rows:
+        return table("lazy_page_access", ("operation", "calls_per_attempt", "us_per_attempt",
+                     "us_per_call", "calls", "total_s", "scope"), rows)
+    return ""
+
+
 def build_report(directory, metadata=None, *, on_mvcc_timing=None):
     directory = Path(directory)
     settings = read_kv(directory / "summary_human.txt")
@@ -597,59 +664,6 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             for i, (name, count, ns) in enumerate(zip(wait_names, wait_counts, wait_ns)):
                 detail(("└─ " if i == len(wait_names) - 1 else "├─ ") + name, count, ns,
                        "per wait call; includes participant-side calls")
-        # These replace the old multi-site 2RTT/3RTT event counters. Read old files unchanged.
-        page_paths = ("local_ready", "local_manager", "owner_manager", "forwarded_page",
-                      "local_upgrade", "storage_page")
-        page_phases = ("begin", "execute", "commit", "abort", "unscoped")
-        transfer_count = total(cluster, "ownership_transfer_count")
-        if transfer_count:
-            seconds = total(cluster, "ownership_transfer_time_total")
-            detail("ownership_transfer", transfer_count, seconds * 1e9 if number(seconds) else None,
-                   f"permission requests incl. local upgrades; "
-                   f"{display(divide(transfer_count, attempts))} requests/attempt; "
-                   f"{display(divide(seconds, attempts, 1e6))} us/attempt; avg_ms per request")
-        if all("stats_lazy_page_execute_local_ready_count" in n for n in cluster):
-            transfer_waits = all("stats_lazy_page_execute_local_ready_transfer_log_wait_ns" in n for n in cluster)
-            legacy_release = any("stats_lazy_page_execute_wait_release_count" in n for n in cluster)
-            if legacy_release:
-                page_paths += ("wait_release",)
-            page = {(ph, path, field): total(cluster, f"stats_lazy_page_{ph}_{path}_{field}")
-                    for ph in page_phases for path in page_paths for field in ("count", "ns", "local_lock_ns")}
-            if legacy_release:
-                for ph in page_phases:
-                    for field in ("count", "ns", "local_lock_ns"):
-                        page[ph, "wait_release", field] = sum(n.get(f"stats_lazy_page_{ph}_wait_release_{field}", 0) for n in cluster)
-            accesses = sum(page[ph, path, "count"] for ph in page_phases for path in page_paths)
-            page_ns = sum(page[ph, path, "ns"] for ph in page_phases for path in page_paths)
-            remote = sum(page[ph, path, "count"] for ph in page_phases for path in page_paths[1:])
-            if remote != transfer_count:
-                warnings.append("Lazy acquisition paths do not reconcile with ownership transfer count.")
-            if accesses:
-                detail("lazy_page_paths", accesses, page_ns, "internal Fetch timings grouped by route; overlaps acquire_page; NOT measured RTTs")
-                used = list(page_paths) if transfer_waits else [path for path in page_paths if sum(page[ph, path, "count"] for ph in page_phases)]
-                for j, path in enumerate(used):
-                    count = sum(page[ph, path, "count"] for ph in page_phases)
-                    ns = sum(page[ph, path, "ns"] for ph in page_phases)
-                    detail(("└─ " if j == len(used)-1 else "├─ ") + path,
-                           count, ns, "one mutually exclusive path per acquisition")
-                    if transfer_waits and path != "wait_release":
-                        log_ns = sum(total(cluster, f"stats_lazy_page_{ph}_{path}_transfer_log_wait_ns") for ph in page_phases)
-                        log_counts = [total(cluster, f"stats_lazy_page_{ph}_{path}_transfer_log_wait_count") for ph in page_phases]
-                        log_count = sum(log_counts) if all(number(v) for v in log_counts) else None
-                        details.append((("   " if j == len(used)-1 else "│  ") + "└─ page_transfer_log_wait",
-                                        log_count, divide(log_ns, 1e9), divide(log_ns, count, 1e-6),
-                                        "count = actual waits; avg_ms per parent Fetch; included in parent"))
-                        for n in cluster:
-                            for ph in page_phases:
-                                prefix = f"stats_lazy_page_{ph}_{path}_"
-                                if not 0 <= n[prefix + "transfer_log_wait_ns"] <= n[prefix + "ns"]:
-                                    warnings.append("Page transfer log wait exceeds its acquisition time.")
-                if legacy_release:
-                    detail("legacy_page_paths", None, None,
-                           "wait_release is whole acquisition time; archived data cannot recover routes/log waits")
-                detail("lazy_local_lock_call", accesses,
-                       sum(page[ph, path, "local_lock_ns"] for ph in page_phases for path in page_paths),
-                       "included in page access; includes uncontended lock overhead")
         if all("stats_remote_fetch_success_count" in n for n in cluster):
             for outcome in ("success", "conflict"):
                 count = total(cluster, f"stats_remote_fetch_{outcome}_count")
@@ -682,6 +696,9 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         sections.append(table("time_details", ("slice", "total_s", "ms_per_issued_attempt", "included_in"), [
             (label, total(cluster, key), divide(total(cluster, key), attempts, 1000), parent)
             for label, key, parent in slices]))
+    lazy_access = lazy_page_access_report(cluster, attempts, warnings)
+    if lazy_access:
+        sections.append(lazy_access)
     sections.append(timing)
     sections.append(table("undo_activity", ("metric", "kind", "cluster", *(f.parent.name for f in files), "scope"), [
         (key, kind, total(cluster, key), *(node.get(key) for node in nodes), scope)

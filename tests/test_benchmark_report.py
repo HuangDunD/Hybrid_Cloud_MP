@@ -30,11 +30,11 @@ class MvccReportTest(unittest.TestCase):
         node = dict(Test_try_commit="10 9", stats_commit_read_only_count=0,
                     ownership_transfer_count=4, ownership_transfer_time_total=0.002,
                     fetch_storage_page_time=0, twopc_remote_fetch_count=0)
-        details = rows(self.report([node], 1), "time_details")
-        transfer = details["ownership_transfer"]
-        self.assertEqual(transfer[:3], ["4", "0.002", "0.500"])
-        self.assertIn("0.400 requests/attempt", transfer[3])
-        self.assertIn("200.000 us/attempt", transfer[3])
+        report = self.report([node], 1)
+        details = rows(report, "time_details")
+        self.assertNotIn("ownership_transfer", details)
+        transfer = rows(report, "lazy_page_access")["ownership_transfer"]
+        self.assertEqual(transfer[:5], ["0.400", "200.000", "500.000", "4", "0.002"])
         self.assertNotIn("overlapping_diagnostics", details)
         self.assertNotIn("storage_page_fetch_all", details)
         self.assertNotIn("remote_2pc_fetch", details)
@@ -43,6 +43,25 @@ class MvccReportTest(unittest.TestCase):
         details = rows(self.report([node], 1), "time_details")
         self.assertEqual(details["storage_page_fetch_all"][:3], ["10", "0.010", "1.000"])
         self.assertEqual(details["remote_2pc_fetch"][:3], ["2", "0.004", "2.000"])
+
+    def test_page_routes_and_actual_wait_denominator(self):
+        node = dict(Test_try_commit="10 9", ownership_transfer_count=8)
+        routes = dict(local_ready=10, local_manager=1, owner_manager=2, forwarded_page=3,
+                      local_upgrade=2, storage_page=0)
+        for phase in ("begin", "execute", "commit", "abort", "unscoped"):
+            for path, calls in routes.items():
+                prefix = f"stats_lazy_page_{phase}_{path}_"
+                count = calls if phase == "execute" else 0
+                waits = int(phase == "execute" and path == "forwarded_page")
+                for key, value in dict(count=count, ns=count * 100000, local_lock_ns=count * 1000,
+                                       transfer_log_wait_count=waits, transfer_log_wait_ns=waits * 60000).items():
+                    node[prefix + key] = value
+        access = rows(self.report([node], 1), "lazy_page_access")
+        self.assertNotIn("remote_page_receive", access)
+        self.assertEqual(access["├─ forwarded_page"][:4], ["0.300", "30.000", "100.000", "3"])
+        self.assertEqual(access["│  └─ page_transfer_log_wait"][:4], ["0.100", "6.000", "60.000", "1"])
+        node["stats_lazy_page_execute_wait_release_count"] = 1
+        self.assertIn("└─ wait_release", rows(self.report([node], 1), "lazy_page_access"))
 
     def test_create_breakdown(self):
         self.assertEqual(create_breakdown([{}]), "")
