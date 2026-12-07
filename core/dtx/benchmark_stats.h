@@ -345,10 +345,12 @@ inline void DumpLogWaits(std::ostream& out) {
 // a coroutine may yield, and participant/parallel worker time must not be added.
 struct ExecutionTiming {
     enum Part { Locate, Acquire, Check, Update, Undo, Release, Remote,
-                LocalRecord, ParallelWait, Other, Count };
+                LocalRecord, ParallelWait, Other,
+                RowCopy, ReadVisibility, OldWriter, WriteLock, WriteConflictCheck, Count };
     static constexpr std::array<const char*, Count> names{
         "locate_record", "acquire_page", "check_record", "update_record", "undo",
-        "release_page", "remote_access", "local_record_access", "parallel_fetch_wait", "other"};
+        "release_page", "remote_access", "local_record_access", "parallel_fetch_wait", "other",
+        "row_copy", "read_visibility", "old_writer", "write_lock", "write_conflict_check"};
     std::array<uint64_t, Count> ns{};
     bool active = false;
     Part current = Other;
@@ -389,8 +391,18 @@ struct Totals {
         for (const auto& entry : other.writers) writers[entry.first].Merge(entry.second);
     }
     void Dump(std::ostream& out) const {
-        for (size_t i = 0; i < execution_ns.size(); ++i)
-            out << "stats_execute_" << ExecutionTiming::names[i] << "_ns=" << execution_ns[i] << '\n';
+        // Each interval belongs to the innermost scope. Preserve the inclusive
+        // check_record counter for existing consumers; Check itself holds the remainder.
+        uint64_t check_total = execution_ns[ExecutionTiming::Check];
+        for (size_t i = ExecutionTiming::RowCopy; i < execution_ns.size(); ++i) {
+            check_total += execution_ns[i];
+            out << "stats_check_" << ExecutionTiming::names[i] << "_ns=" << execution_ns[i] << '\n';
+        }
+        out << "stats_check_other_ns=" << execution_ns[ExecutionTiming::Check] << '\n';
+        for (size_t i = 0; i <= ExecutionTiming::Other; ++i) {
+            const auto ns = i == ExecutionTiming::Check ? check_total : execution_ns[i];
+            out << "stats_execute_" << ExecutionTiming::names[i] << "_ns=" << ns << '\n';
+        }
         out << "stats_schema_version=1\n"
             << "stats_mix_lazy_keys=" << mix_lazy_keys << '\n'
             << "stats_mix_remote_keys=" << mix_remote_keys << '\n';

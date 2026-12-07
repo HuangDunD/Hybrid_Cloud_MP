@@ -122,6 +122,7 @@ struct Version {
     TxnId creator; // independent of any current tuple-lock owner
     bool initial = false;
     bool deleted = false;
+    Timestamp commit_hint = 0; // Certified main-row CSN; omitted from logical undo/WAL images.
 };
 enum class Visibility { Value, NotFound, FollowHistory, NeedStatus };
 enum class WriteCheck { Allowed, SnapshotConflict, WaitForWriter, FollowHistory, NeedStatus };

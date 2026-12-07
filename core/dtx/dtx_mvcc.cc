@@ -1,6 +1,8 @@
 #include "dtx/dtx.h"
 #include "mvcc/row.h"
 
+using ExecutionTiming = benchmark_stats::ExecutionTiming;
+
 // 单节点 Lazy 的读写、提交和回滚入口。快照在 TxBegin 时固定，读取期间复用该快照。
 // 这里的 start_ts 用作行锁持有者的身份；可见性比较使用 mvcc_snapshot_ 中的快照时间戳。
 // 记录这份历史属于哪一行。除了页号和槽号，还带上表号、主键，读历史时一起核对。
@@ -97,10 +99,14 @@ bool DTX::ExecuteLazy(bool fail_abort) {
                 return compute_server->FetchSPage(table, rid.page_no_, -1, benchmark_stats::Execute);
             });
             benchmark_stats::ExecutionTiming::Scope check(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Check);
-            row = mvcc::CopyRow(data, *hdr, MvccIdentity(table, rid, key));
+            row = stats_attempt.execution.Measure(ExecutionTiming::RowCopy, [&] {
+                return mvcc::CopyRow(data, *hdr, MvccIdentity(table, rid, key));
+            });
             // 当前值和版本信息已经复制出来，先放主页面锁，再去查可能需要取页的 undo 链。
             stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Release, [&] { ReleaseSPage(table, rid.page_no_); });
-            row = compute_server->Mvcc().VisibleRow(*mvcc_snapshot_, std::move(row));
+            row = stats_attempt.execution.Measure(ExecutionTiming::ReadVisibility, [&] {
+                return compute_server->Mvcc().VisibleRow(*mvcc_snapshot_, std::move(row));
+            });
         }
         mvcc::CopyToItem(*item.item_ptr, row);
         item.is_fetched = true;
@@ -157,32 +163,45 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
         Page* page = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Acquire, [&] {
             return compute_server->FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute);
         });
-        const bool resolved = compute_server->ResolveFinishedWriter(table, rid, tx_id, start_ts,
-                                                                    home, page, &stats_attempt.execution);
+        const bool resolved = stats_attempt.execution.Measure(ExecutionTiming::OldWriter, [&] {
+            return compute_server->ResolveFinishedWriter(table, rid, tx_id, start_ts, home, page,
+                                                        &stats_attempt.execution);
+        });
         CHECK(resolved);
         auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
         if (disk->lock == UNLOCKED ||
             (disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp == start_ts && disk->txn_home_node == home)) {
             HeldWritePage held{*compute_server, *page, &stats_attempt.execution};
-            if (disk->lock == UNLOCKED) {
-                disk->lock = EXCLUSIVE_LOCKED;
-                disk->timeStamp = start_ts;
-                disk->txn_home_node = home;
-                disk->lock_wait_record_node = home;
-                page->set_dirty(true);
-                compute_server->AddLockLog(tx_id, table, rid, EXCLUSIVE_LOCKED,
-                                           reinterpret_cast<RmPageHdr*>(page->get_data()), start_ts, home, home);
+            {
+                ExecutionTiming::Scope lock(&stats_attempt.execution, ExecutionTiming::WriteLock);
+                if (disk->lock == UNLOCKED) {
+                    disk->lock = EXCLUSIVE_LOCKED;
+                    disk->timeStamp = start_ts;
+                    disk->txn_home_node = home;
+                    disk->lock_wait_record_node = home;
+                    page->set_dirty(true);
+                    compute_server->AddLockLog(tx_id, table, rid, EXCLUSIVE_LOCKED,
+                                               reinterpret_cast<RmPageHdr*>(page->get_data()), start_ts, home, home);
+                }
+                RecordLockedRid(table, key, rid);
             }
-            RecordLockedRid(table, key, rid);
-            auto before = mvcc::CopyRow(page->get_data(), *hdr, id);
-            if (!compute_server->Mvcc().WriteAllowed(*mvcc_snapshot_, before)) {
+            auto before = stats_attempt.execution.Measure(ExecutionTiming::RowCopy, [&] {
+                return mvcc::CopyRow(page->get_data(), *hdr, id);
+            });
+            const bool allowed = stats_attempt.execution.Measure(ExecutionTiming::WriteConflictCheck, [&] {
+                return compute_server->Mvcc().WriteAllowed(*mvcc_snapshot_, before);
+            });
+            if (!allowed) {
                 mvcc_write_conflict = true;
                 return false;
             }
             // Aliases may contain an uninstalled private value. Undo always captures the physical row.
             const auto& visible = private_row ? *private_row : before;
-            mvcc::CopyToItem(*item.item_ptr, visible);
-            item.mvcc_original = visible;
+            {
+                ExecutionTiming::Scope copy(&stats_attempt.execution, ExecutionTiming::RowCopy);
+                mvcc::CopyToItem(*item.item_ptr, visible);
+                item.mvcc_original = visible;
+            }
             item.is_fetched = true;
             mvcc_write_aliases_[{table, key}].push_back(index);
             if (visible.version.deleted && WORKLOAD_MODE != 4) {
@@ -263,8 +282,7 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& b
         return false;
     }
     after.previous = ref;
-    after.version.creator = mvcc_snapshot_->context().id;
-    after.version.initial = false;
+    after.version = {mvcc_snapshot_->context().id, false, after.version.deleted};
     mvcc::InstallRow(disk, after);
     page.set_dirty(true);
     const auto lsn = compute_server->AddMvccUpdateLog(tx_id, before, after,

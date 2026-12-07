@@ -17,6 +17,8 @@ bool DTX::ShouldFetchVia2PC(table_id_t table, itemkey_t key, const Rid& rid, boo
     return global_meta_man->IsMixZipfHot(table, key);
 }
 
+using ExecutionTiming = benchmark_stats::ExecutionTiming;
+
 node_id_t DTX::MixExecutor(table_id_t table, itemkey_t key, const Rid& rid, bool write) {
     const auto home = compute_server->getNodeID();
     auto [entry, first] = mix_access_.try_emplace({table, key}, MixAccess{home});
@@ -55,6 +57,7 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
         if (compute_server->UsesKeyRouting() && write && (result.bytes || result.si_conflict))
             participants.insert(item.node_id); // SI may reject after the row lock was granted
         if (result.own) {
+            ExecutionTiming::Scope copy(&stats_attempt.execution, ExecutionTiming::RowCopy);
             mvcc::CopyToItem(*item.item_ptr, *result.own);
             item.is_fetched = true;
             if (result.own->version.deleted) tx_status = TXStatus::TX_VAL_NOTFOUND;
@@ -78,7 +81,7 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
         CHECK(row->table_id == table && row->valid <= 1);
         row->value = reinterpret_cast<uint8_t*>(row) + sizeof(DataItem);
         auto prior = write ? PrivateMvcc(table, key) : std::nullopt;
-        *item.item_ptr = *row;
+        stats_attempt.execution.Measure(ExecutionTiming::RowCopy, [&] { *item.item_ptr = *row; });
         item.is_fetched = true;
         if (!write) {
             CHECK(result.missing == (row->valid == 0));
@@ -87,12 +90,18 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
         }
         // Also record successful locks arriving after another worker's conflict.
         const bool by_key = compute_server->UsesKeyRouting();
-        if (!by_key) RecordLockedRid(table, key, rid);
+        if (!by_key) {
+            ExecutionTiming::Scope lock(&stats_attempt.execution, ExecutionTiming::WriteLock);
+            RecordLockedRid(table, key, rid);
+        }
         if (!CheckMvccWriteCandidate(item, rid, key, !by_key || result.needs_status)) {
             aborted = true;
             return;
         }
-        if (prior) mvcc::CopyToItem(*item.item_ptr, *prior);
+        if (prior) {
+            ExecutionTiming::Scope copy(&stats_attempt.execution, ExecutionTiming::RowCopy);
+            mvcc::CopyToItem(*item.item_ptr, *prior);
+        }
         auto& aliases = mvcc_write_aliases_[{table, key}];
         aliases.push_back(index);
         if (!item.item_ptr->valid) {
@@ -193,10 +202,13 @@ bool DTX::CheckMvccWriteCandidate(DataSetItem& item, const Rid& rid, itemkey_t k
     // The home uses only logical identity, value and version for keyed private copies.
     const auto id = compute_server->UsesKeyRouting() ? undo::RowId{uint32_t(table), 0, 0, key}
                                                         : MvccIdentity(table, rid, key);
-    item.mvcc_original = mvcc::RowImageFromItem(*item.item_ptr, id);
+    item.mvcc_original = stats_attempt.execution.Measure(ExecutionTiming::RowCopy, [&] {
+        return mvcc::RowImageFromItem(*item.item_ptr, id);
+    });
     const auto& current = *item.mvcc_original;
-    const auto check = check_status ? compute_server->Mvcc().CheckWriteRow(*mvcc_snapshot_, current)
-                                    : mvcc::WriteCheck::Allowed;
+    const auto check = check_status ? stats_attempt.execution.Measure(ExecutionTiming::WriteConflictCheck, [&] {
+        return compute_server->Mvcc().CheckWriteRow(*mvcc_snapshot_, current);
+    }) : mvcc::WriteCheck::Allowed;
     if (check == mvcc::WriteCheck::SnapshotConflict) {
         mvcc_write_conflict = true;
         return false;

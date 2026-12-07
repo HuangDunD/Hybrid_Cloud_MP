@@ -611,6 +611,21 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         }
         order = ("locate_record", "acquire_page", "remote_access", "local_record_access", "parallel_fetch_wait",
                  "check_record", "update_record", "release_page", "other")
+        check_parts = {
+            "read_visibility": "snapshot visibility, creator status and any undo history walk",
+            "old_writer": "inspect prior lock owner, query status and repair finished writer; page reacquisition/release counted separately",
+            "write_lock": "install tuple lock, enqueue lock redo and/or register the locked RID",
+            "write_conflict_check": "validate write against snapshot, including creator status lookup when needed",
+            "row_copy": "copy row images and item values inside the check scope",
+            "other": "remaining home check work, including row/lock-field tests, private lookup, aliases and reply handling",
+        }
+        has_check_parts = any("stats_check_" + name + "_ns" in n for n in cluster for name in check_parts)
+        check_complete = has_check_parts and all(
+            number(n.get("stats_execute_check_record_ns")) and
+            measured_sum([n.get("stats_check_" + name + "_ns") for name in check_parts])
+            == n["stats_execute_check_record_ns"] for n in cluster)
+        if has_check_parts and not check_complete:
+            warnings.append("Check record detail counters are incomplete or do not sum to the parent.")
         for part in order:
             value = execution[part]
             if part in ("remote_access", "local_record_access", "parallel_fetch_wait") and execution_details and not value:
@@ -618,9 +633,14 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             if part == "update_record":
                 value = measured_sum([value, execution["undo"]])
             detail("│  " + ("└─ " if part == "other" else "├─ ") + part, measured, value, meanings[part])
+            if part == "check_record" and check_complete:
+                for name, scope in check_parts.items():
+                    branch = "└─" if name == "other" else "├─"
+                    detail("│  │  " + branch + " " + name, measured,
+                           total(cluster, "stats_check_" + name + "_ns"), scope)
             if part == "update_record":
                 detail("│  │  ├─ undo_append", measured, execution["undo"], "execution-time Undo.Append; includes undo-page access and redo")
-                detail("│  │  └─ update_excluding_undo", measured, execution[part], "callback, main-row install/redo and private copies; excludes undo")
+                detail("│  │  └─ other", measured, execution[part], "callback, main-row install/redo and private copies; excludes undo")
         if execution_details and sum(execution.values()) != execute_ns:
             warnings.append("Execute process times do not reconcile with total execute time.")
         values = {p: total(cluster, "stats_commit_" + p + "_total_ns") for p in paths}

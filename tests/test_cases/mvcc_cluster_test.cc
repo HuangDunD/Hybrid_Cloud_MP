@@ -85,6 +85,16 @@ int main() {
     }
     CHECK(Visible(old, {id, false, false}, runtime1.ReadCreatorAt(id, old.context().snapshot)) ==
           Visibility::FollowHistory);
+    // A cold reader can decide using only the copied stamp, even with no
+    // creator registration at its home. Equality includes the committed row.
+    undo::RowImage stamped{};
+    stamped.version = {{0, 123456}, false, false, low};
+    stamped.value = "new";
+    CHECK(runtime1.VisibleRow(recent, stamped).value == "new");
+    CHECK(runtime1.CheckWriteRow(old, stamped) == WriteCheck::SnapshotConflict);
+    CHECK(runtime1.CheckWriteRow(recent, stamped, true) == WriteCheck::Allowed);
+    stamped.version.commit_hint = 0;
+    CHECK(runtime1.CheckWriteRow(recent, stamped, true) == WriteCheck::NeedStatus);
     auto aborted = runtime1.Begin();
     runtime1.End(aborted, State::Aborted);
     CHECK(runtime0.LookupStatus(aborted.context().id)->state == State::Aborted);

@@ -470,6 +470,7 @@ void TwoPCServiceImpl::Commit(::google::protobuf::RpcController* controller,
         memcpy((char*)item + sizeof(DataItem) , write_remote_data , file_hdr->record_size_ - sizeof(DataItem));
 
         // memcpy(item->value, write_remote_data, file_hdr->record_size_);
+        item->mvcc.has_creator_stamp = 0;
         item->commitTimeStamp = commit_ts;
         tx_holder_ts = item->timeStamp;
         item->lock = UNLOCKED;
@@ -984,7 +985,11 @@ void ComputeServer::HandleMvccRelease(const twopc_service::ReleaseRequest* reque
         const bool installed = !item->mvcc.initial && item->mvcc.creator_home == context.id.home &&
                                item->mvcc.creator_local == context.id.local;
         const auto row_commit_ts = installed && !finish_only ? request->commit_ts() : 0;
-        if (SYSTEM_MODE == 4 && row_commit_ts) item->version = item->commitTimeStamp = row_commit_ts;
+        if (row_commit_ts) {
+            item->commitTimeStamp = row_commit_ts;
+            item->mvcc.has_creator_stamp = 1;
+            if (SYSTEM_MODE == 4) item->version = row_commit_ts;
+        }
         item->lock = UNLOCKED;
         auto key_bytes = twopc_service::KeyAt(page->get_data(), *hdr, rid.slot_no_);
         item->value = reinterpret_cast<uint8_t*>(item) + sizeof(DataItem);

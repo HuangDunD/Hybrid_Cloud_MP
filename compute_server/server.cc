@@ -422,6 +422,7 @@ static tx_id_t StampCommittedVersion(DataItem& item, const TxnStatus& outcome, b
     if (outcome.state != compute_node_service::TXN_COMMITTED || !outcome.commit_ts) return 0;
     if (check_creator && (item.mvcc.initial ||
         item.mvcc.creator_home != item.txn_home_node || item.mvcc.creator_local != (item.timeStamp >> 8))) return 0;
+    item.mvcc.has_creator_stamp = check_creator;
     item.version = item.commitTimeStamp = outcome.commit_ts;
     return outcome.commit_ts;
 }
@@ -1078,7 +1079,9 @@ LLSN ComputeServer::AddUpdateLog(uint64_t tx_id ,
     // 如果是提交路径（commit_ts != 0），明确将提交时间戳写入日志中的 DataItem 头，
     // 以保证回放后存储页上的 commitTimeStamp 与实际提交时间戳一致。
     if (commit_ts != 0) {
-        reinterpret_cast<DataItem*>(item_buf)->commitTimeStamp = commit_ts;
+        auto* logged = reinterpret_cast<DataItem*>(item_buf);
+        if (logged->commitTimeStamp != commit_ts) logged->mvcc.has_creator_stamp = 0;
+        logged->commitTimeStamp = commit_ts;
     }
 
 
@@ -1133,7 +1136,7 @@ LLSN ComputeServer::AddUnlockLog(tx_id_t tid, const DataItem& row, itemkey_t key
     auto* log = new RowUnlockLogRecord(getNodeID(), tid, row.table_id,
         WORKLOAD_MODE == 4 ? getTableNameByTableID(row.table_id) : std::string{}, rid, key,
         old_holder, row.lock == UNLOCKED ? 0 : row.timeStamp, row.txn_home_node, row.lock_wait_record_node,
-        stamp, stamp_version);
+        stamp, stamp_version, stamp && row.mvcc.has_creator_stamp);
     log->prev_lsn_ = page->LLSN_;
     const auto lsn = UpdatePageLLSN(page);
     log->lsn_ = lsn;

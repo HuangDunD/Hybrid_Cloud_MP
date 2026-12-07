@@ -15,7 +15,7 @@ DataItem* RowAt(char* data, const RmFileHdr& file, const undo::RowId& id) {
     auto* item = reinterpret_cast<DataItem*>(data + offset + sizeof(key));
     CHECK(item->table_id == int(id.table) && item->value_size > 0 &&
           size_t(file.record_size_) == sizeof(DataItem) + item->value_size);
-    CHECK(item->mvcc.format == RowFields{}.format && item->mvcc.reserved == 0 && item->mvcc.initial <= 1 &&
+    CHECK(item->mvcc.format == RowFields{}.format && item->mvcc.has_creator_stamp <= 1 && item->mvcc.initial <= 1 &&
           item->valid <= 1);
     return item;
 }
@@ -29,6 +29,10 @@ undo::RowImage RowFromValue(const DataItem& item, const char* value, const undo:
         CHECK(item.mvcc.creator_local == 0 && item.mvcc.creator_home == 0);
     } else
         row.version.creator = {item.mvcc.creator_home, item.mvcc.creator_local};
+    if (item.mvcc.has_creator_stamp) {
+        CHECK(!row.version.initial && item.commitTimeStamp);
+        row.version.commit_hint = item.commitTimeStamp;
+    }
     row.previous = undo::DecodeRef({item.mvcc.history.data(), item.mvcc.history.size()});
     CHECK(row.version.initial == row.previous.empty()) << "P3 existing-row lineage";
     CHECK(item.value_size > 0);
@@ -48,8 +52,7 @@ undo::RowImage RowImageFromItem(const DataItem& item, const undo::RowId& id) {
 undo::RowImage CopyRow(const char* data, const RmFileHdr& file, const undo::RowId& id) {
     const auto* disk = RowAt(const_cast<char*>(data), file, id);
     auto row = RowImageFromDisk(*disk, id);
-    const auto encoded = undo::EncodeRow(row);
-    (void)encoded;
+    undo::ValidateRow(row);
     return row;
 }
 void SetFields(DataItem& item, const undo::RowImage& row) {
@@ -73,6 +76,8 @@ void CopyToItem(DataItem& item, const undo::RowImage& row) {
     DataItem copy(row.id.table, row.value.size());
     memcpy(copy.value, row.value.data(), row.value.size());
     SetFields(copy, row);
+    copy.commitTimeStamp = row.version.commit_hint;
+    copy.mvcc.has_creator_stamp = copy.commitTimeStamp != 0;
     item = copy;
 }
 }  // namespace mvcc

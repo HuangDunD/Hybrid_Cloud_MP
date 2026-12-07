@@ -12,14 +12,15 @@ public:
     tx_id_t old_holder{}, next_holder{}, commit_ts{};
     uint8_t next_home{}, next_queue{};
     bool stamp_version = false;
+    bool stamp_creator = false;
     std::string table;
 
     RowUnlockLogRecord() { log_type_ = LogType::ROW_UNLOCK; }
     RowUnlockLogRecord(node_id_t writer, tx_id_t tid, table_id_t id, std::string name, Rid slot, itemkey_t row_key,
                        tx_id_t old_ts, tx_id_t next_ts, uint8_t home, uint8_t queue,
-                       tx_id_t stamp, bool version)
+                       tx_id_t stamp, bool version, bool creator = false)
         : table_id(id), rid(slot), key(row_key), old_holder(old_ts), next_holder(next_ts), commit_ts(stamp),
-          next_home(home), next_queue(queue), stamp_version(version), table(std::move(name)) {
+          next_home(home), next_queue(queue), stamp_version(version), stamp_creator(creator), table(std::move(name)) {
         log_type_ = LogType::ROW_UNLOCK;
         log_node_id_ = writer;
         log_tid_ = tid;
@@ -44,11 +45,12 @@ public:
         auto get = [&p](auto& v) { memcpy(&v, p, sizeof(v)); p += sizeof(v); };
         uint8_t flags;
         get(table_id); get(rid.page_no_); get(rid.slot_no_); get(key); get(old_holder); get(flags);
-        CHECK(flags < 8 && size >= FixedSize() + OptionalSize(flags));
+        CHECK(flags < 16 && size >= FixedSize() + OptionalSize(flags));
         next_holder = commit_ts = 0;
         if (flags & Handoff) { get(next_holder); get(next_home); get(next_queue); }
         if (flags & Stamp) get(commit_ts);
         stamp_version = flags & Version;
+        stamp_creator = flags & Creator;
         table.assign(p, data + size);
         CHECK(Flags() == flags && Valid());
     }
@@ -58,8 +60,11 @@ public:
         Decode(data, size);
     }
 private:
-    enum : uint8_t { Handoff = 1, Stamp = 2, Version = 4 };
-    uint8_t Flags() const { return (next_holder ? Handoff : 0) | (commit_ts ? Stamp : 0) | (stamp_version ? Version : 0); }
+    enum : uint8_t { Handoff = 1, Stamp = 2, Version = 4, Creator = 8 };
+    uint8_t Flags() const {
+        return (next_holder ? Handoff : 0) | (commit_ts ? Stamp : 0) |
+               (stamp_version ? Version : 0) | (stamp_creator ? Creator : 0);
+    }
     static constexpr size_t FixedSize() {
         return LOG_HEADER_SIZE + sizeof(table_id_t) + sizeof(page_id_t) + sizeof(int) + sizeof(itemkey_t) + sizeof(tx_id_t) + 1;
     }
@@ -69,7 +74,7 @@ private:
     bool Valid() const {
         return table_id >= 0 && rid.page_no_ > 0 && rid.slot_no_ >= 0 && old_holder && next_holder != old_holder &&
                (!next_holder || (next_home < MAX_REMOTE_NODE_NUM && next_queue < MAX_REMOTE_NODE_NUM)) &&
-               (!stamp_version || commit_ts) && table.find('\0') == std::string::npos &&
+               (!(stamp_version || stamp_creator) || commit_ts) && table.find('\0') == std::string::npos &&
                log_tot_len_ <= LOG_REPLAY_BUFFER_SIZE;
     }
 };

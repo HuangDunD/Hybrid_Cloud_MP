@@ -67,6 +67,7 @@ std::optional<Status> LazyRuntime::ReadCreatorAt(const TxnId& id, Timestamp snap
 }
 std::optional<Status> LazyRuntime::Resolve(const Version& version, std::optional<Timestamp> read_view) const {
     if (version.initial) return std::nullopt;
+    if (version.commit_hint) return Status{State::Committed, version.commit_hint};
     auto status = read_view
         ? ReadCreatorAt(version.creator, *read_view) : LookupStatus(version.creator);
     CHECK(status.has_value()) << "unresolved MVCC creator after authoritative lookup";
@@ -106,7 +107,7 @@ bool LazyRuntime::WriteAllowed(const Snapshot& snapshot, const undo::RowImage& c
 WriteCheck LazyRuntime::CheckWriteRow(const Snapshot& snapshot, const undo::RowImage& current, bool local_status_only) {
     std::optional<Status> status;
     if (!current.version.initial && !(current.version.creator == snapshot.context().id)) {
-        if (local_status_only) {
+        if (local_status_only && !current.version.commit_hint) {
             status = snapshots_.Lookup(current.version.creator);
             if (!TerminalCreator(status)) status.reset();
         } else {

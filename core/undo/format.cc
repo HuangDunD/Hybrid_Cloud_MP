@@ -321,6 +321,10 @@ static void PutRow(Sink& e, const RowImage& r, bool include_ref) {
     e.U(r.value.size(), 4);
     e.Raw(r.value);
 }
+void ValidateRow(const RowImage& row) {
+    SizeEncoder sink;
+    PutRow(sink, row, false);  // Validate the history reference without emitting it.
+}
 std::string EncodeRow(const RowImage& r) {
     Encoder e;
     e.bytes.reserve(kRowFixedBytes + r.value.size());

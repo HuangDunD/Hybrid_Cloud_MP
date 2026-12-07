@@ -315,9 +315,23 @@ void CheckMainLayout() {
         mvcc::InstallRow(*raw, row);
         CHECK(raw->lock == EXCLUSIVE_LOCKED && raw->timeStamp == 99);
         CHECK(undo::EncodeRow(mvcc::CopyRow(page.data(), header, id)) == undo::EncodeRow(row));
+        // Older MVC3 pages may carry a timestamp from a previous version.
+        raw->commitTimeStamp = 500;
+        CHECK(!mvcc::CopyRow(page.data(), header, id).version.commit_hint);
+        raw->mvcc.has_creator_stamp = 1;
+        row = mvcc::CopyRow(page.data(), header, id);
+        CHECK(row.version.commit_hint == 500);
+        CHECK(!undo::DecodeRow(undo::EncodeRow(row)).version.commit_hint);
+        mvcc::InstallRow(*raw, row);
+        CHECK(!mvcc::CopyRow(page.data(), header, id).version.commit_hint);
         DataItem copied;
         mvcc::CopyToItem(copied, row);
         CHECK(!copied.valid && copied.mvcc.creator_local == txn.local);
+        CHECK(mvcc::RowImageFromItem(copied, id).version.commit_hint == 500);
+        Death([&] {
+            raw->mvcc.creator_local = 0;
+            mvcc::CopyRow(page.data(), header, id);
+        });
         Death([&] {
             auto bad = id;
             ++bad.key;
@@ -335,7 +349,7 @@ void CheckMainLayout() {
         disk.close_file(fd);
     }
     std::cout << "PASS MVC3 layout: real loader page boundary, max workload row, copy/serialize, creator "
-                 "distinct from owner, 9 death checks\n";
+                 "distinct from owner, invalid rows rejected\n";
 }
 class Server {
 public:
@@ -499,7 +513,7 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
         const auto a = tx_id_t(256), b = tx_id_t(513);
         LockLogRecord acquired(0, 1, 1, 0, table, Rid{1, 0}, EXCLUSIVE_LOCKED, a, 0, 1);
         acquired.prev_lsn_ = 5; acquired.lsn_ = 6;
-        RowUnlockLogRecord handoff(1, 1, 0, table, Rid{1, 0}, rid.key, a, b, 1, 1, 500, true);
+        RowUnlockLogRecord handoff(1, 1, 0, table, Rid{1, 0}, rid.key, a, b, 1, 1, 500, true, !legacy);
         handoff.prev_lsn_ = 6; handoff.lsn_ = 7;
         RowUnlockLogRecord release(1, 2, 0, table, Rid{1, 0}, rid.key, b, 0, 0, 0, 0, false);
         release.prev_lsn_ = 7; release.lsn_ = 8;
@@ -514,6 +528,7 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
         disk.read_page(fd, 1, applied.data(), PAGE_SIZE);
         row = mvcc::RowAt(applied.data(), file, rid);
         CHECK(row->lock == UNLOCKED && row->version == 500 && row->commitTimeStamp == 500);
+        CHECK(mvcc::CopyRow(applied.data(), file, rid).version.commit_hint == (legacy ? 0 : 500));
         CHECK(undo::EncodeRow(mvcc::CopyRow(applied.data(), file, rid)) == undo::EncodeRow(current));
 
         if (!legacy) {
@@ -534,6 +549,7 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
             CHECK(undo::EncodeRow(mvcc::CopyRow(applied.data(), file, rid)) == undo::EncodeRow(initial));
             row = mvcc::RowAt(applied.data(), file, rid);
             CHECK(row->lock == UNLOCKED && row->version == 500 && row->commitTimeStamp == 500);
+            CHECK(!mvcc::CopyRow(applied.data(), file, rid).version.commit_hint);
         }
     }
     disk.write_page(fd, 1, page1.data(), PAGE_SIZE);

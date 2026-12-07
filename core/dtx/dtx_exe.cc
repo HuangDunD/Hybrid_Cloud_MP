@@ -400,6 +400,7 @@ bool DTX::TxCommitSingle() {
 
     // 把元组的锁给释放，并标记版本号
     orginal_item->version = commit_ts;
+    orginal_item->mvcc.has_creator_stamp = 0;
     orginal_item->commitTimeStamp = commit_ts;
     orginal_item->lock = UNLOCKED;
     // 把改过的信息给写回去
@@ -640,6 +641,7 @@ void DTX::Tx2PCCommitLocal(){
     assert(item->lock == EXCLUSIVE_LOCKED);
 
     memcpy(tuple + sizeof(itemkey_t) + sizeof(DataItem) , data_item.item_ptr->value , data_item.item_ptr->value_size);
+    item->mvcc.has_creator_stamp = 0;
     item->commitTimeStamp = commit_ts;
     item->lock = UNLOCKED; // unlock the data
 

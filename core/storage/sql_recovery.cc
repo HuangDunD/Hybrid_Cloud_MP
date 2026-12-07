@@ -283,7 +283,7 @@ bool SqlRecovery::Join(const storage_service::OpendbRequest& req, storage_servic
 
 bool SqlRecovery::RecoverRow(DataItem& item, const undo::RowId& id, undo::Store& store) const {
     CHECK(item.table_id == int(id.table) && item.mvcc.format == mvcc::RowFields{}.format &&
-          item.mvcc.reserved == 0 && item.mvcc.initial <= 1 && item.valid <= 1);
+          item.mvcc.has_creator_stamp <= 1 && item.mvcc.initial <= 1 && item.valid <= 1);
     bool dirty = false;
     std::set<std::pair<undo::PageKey, uint32_t>> visited;
     while (!item.mvcc.initial) {

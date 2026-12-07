@@ -89,6 +89,8 @@ std::string EncodeTxn(const mvcc::TxnId& id);
 mvcc::TxnId DecodeTxn(std::string_view bytes);
 // Offset and length of the smallest single span covering all differences.
 std::pair<size_t, size_t> ChangedSpan(std::string_view before, std::string_view after);
+// Check the logical row's encoding constraints without copying its value or allocating wire bytes.
+void ValidateRow(const RowImage& row);
 std::string EncodeRow(const RowImage& row);
 RowImage DecodeRow(std::string_view bytes);
 // Validate the same fields as EncodeRecord without allocating the wire image.

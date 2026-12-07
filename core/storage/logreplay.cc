@@ -593,8 +593,11 @@ void LogReplay::apply_single_log(LogRecord* log) {
             const int offset = sizeof(RmPageHdr) + OFFSET_PAGE_HDR + file_hdr.bitmap_size_ +
                                rid.slot_no_ * (file_hdr.record_size_ + sizeof(itemkey_t));
             // The row on disk contains an inert process pointer. Copy scalar fields only.
-            char tuple[sizeof(itemkey_t) + offsetof(DataItem, mvcc)];
-            CHECK(pread(fd, tuple, sizeof(tuple), off_t(rid.page_no_) * PAGE_SIZE + offset) == sizeof(tuple));
+            constexpr size_t stamp_flag = offsetof(DataItem, mvcc) + offsetof(mvcc::RowFields, has_creator_stamp);
+            const size_t prefix = unlock && unlock->commit_ts ? stamp_flag + sizeof(uint32_t) : offsetof(DataItem, mvcc);
+            char tuple[sizeof(itemkey_t) + stamp_flag + sizeof(uint32_t)];
+            const size_t tuple_bytes = sizeof(itemkey_t) + prefix;
+            CHECK(pread(fd, tuple, tuple_bytes, off_t(rid.page_no_) * PAGE_SIZE + offset) == ssize_t(tuple_bytes));
             char* row = tuple + sizeof(itemkey_t);
             auto set = [row](size_t at, auto value) { memcpy(row + at, &value, sizeof(value)); };
             if (unlock) {
@@ -612,7 +615,10 @@ void LogReplay::apply_single_log(LogRecord* log) {
                     set(offsetof(DataItem, txn_home_node), unlock->next_home);
                     set(offsetof(DataItem, lock_wait_record_node), unlock->next_queue);
                 }
-                if (unlock->commit_ts) set(offsetof(DataItem, commitTimeStamp), unlock->commit_ts);
+                if (unlock->commit_ts) {
+                    set(offsetof(DataItem, commitTimeStamp), unlock->commit_ts);
+                    set(stamp_flag, uint32_t(unlock->stamp_creator));
+                }
                 if (unlock->stamp_version) set(offsetof(DataItem, version), unlock->commit_ts);
             } else {
                 set(offsetof(DataItem, lock), lock->lock_type_);
@@ -622,7 +628,7 @@ void LogReplay::apply_single_log(LogRecord* log) {
             }
             constexpr auto begin = offsetof(DataItem, lock);
             disk_manager_->update_value(fd, rid.page_no_, offset + sizeof(itemkey_t) + begin,
-                                        row + begin, offsetof(DataItem, mvcc) - begin);
+                                        row + begin, prefix - begin);
             page_hdr.pre_LLSN_ = page_hdr.LLSN_;
             page_hdr.LLSN_ = log->lsn_;
             disk_manager_->update_value(fd, rid.page_no_, OFFSET_PAGE_HDR, reinterpret_cast<char*>(&page_hdr), sizeof(page_hdr));
