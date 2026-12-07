@@ -216,7 +216,9 @@ void Exercise(Fixture& f, const std::string& bench) {
     CHECK(ok);
     Number(*copy, 70);
     f.Write(*priv, key, 78);  // supersede private change with current value
+    CHECK(Number(copy) == 78);
     f.Commit(*priv);
+    CHECK(!priv->commit_ts);
     CHECK(undo::EncodeRow(f.Current(key)) == undo::EncodeRow(before_noop));
 
     const auto before_abort = f.Current(key);

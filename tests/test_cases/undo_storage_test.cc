@@ -328,6 +328,20 @@ void CheckMainLayout() {
         mvcc::CopyToItem(copied, row);
         CHECK(!copied.valid && copied.mvcc.creator_local == txn.local);
         CHECK(mvcc::RowImageFromItem(copied, id).version.commit_hint == 500);
+        auto* buffer = copied.value;
+        copied.lock = EXCLUSIVE_LOCKED;
+        copied.timeStamp = 99;
+        copied.version = 3;
+        row.version.commit_hint = 0;
+        mvcc::SetPrivateRowHeader(copied, row);
+        CHECK(copied.value == buffer && copied.lock == UNLOCKED && !copied.timeStamp && !copied.version);
+        CHECK(!copied.commitTimeStamp && !copied.mvcc.has_creator_stamp);
+        row.value.front() = 'M';
+        mvcc::CopyToItem(copied, row);
+        CHECK(copied.value == buffer && mvcc::RowImageFromItem(copied, id).value == row.value);
+        row.value.pop_back();
+        mvcc::CopyToItem(copied, row);
+        CHECK(mvcc::RowImageFromItem(copied, id).value == row.value);
         Death([&] {
             raw->mvcc.creator_local = 0;
             mvcc::CopyRow(page.data(), header, id);

@@ -258,31 +258,32 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& b
     auto synchronize = [&](const undo::RowImage& installed) {
         for (size_t index : mvcc_write_aliases_.at({table, key})) {
             auto& view = read_write_set[index].second;
-            mvcc::CopyToItem(*view.item_ptr, installed);
+            if (&view == &item)
+                mvcc::SetPrivateRowHeader(*view.item_ptr, installed);
+            else
+                mvcc::CopyToItem(*view.item_ptr, installed);
             view.mvcc_original = installed;
             view.value_installed = true;
             if (&view == &item) break;
         }
     };
     CHECK(item.item_ptr->value_size == int(before.value.size()) && item.item_ptr->valid <= 1);
-    auto after = before;
-    after.value.assign(reinterpret_cast<char*>(item.item_ptr->value), item.item_ptr->value_size);
-    after.version.deleted = item.item_ptr->valid == 0;
-    if (before.value == after.value && before.version.deleted == after.version.deleted) {
+    const std::string_view value(reinterpret_cast<const char*>(item.item_ptr->value), before.value.size());
+    const bool deleted = item.item_ptr->valid == 0;
+    if (before.value == value && before.version.deleted == deleted) {
         synchronize(before);
         return true;  // 只加锁或最终值没有变化，不追加 undo，也不改变版本创建者。
     }
     // Append 会先把 undo 页的 redo 放入本节点 WAL，主行引用它的 redo 必须排在后面。
     if (!AdmitLazyUndo()) return false;
     const auto ref = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Undo, [&] {
-        return compute_server->Mvcc().Undo().Append(mvcc_snapshot_->context().id, before, after.value);
+        return compute_server->Mvcc().Undo().Append(mvcc_snapshot_->context().id, before, value);
     });
     if (ref.empty()) {
         mvcc_undo_full = true;
         return false;
     }
-    after.previous = ref;
-    after.version = {mvcc_snapshot_->context().id, false, after.version.deleted};
+    undo::RowImage after{before.id, {mvcc_snapshot_->context().id, false, deleted}, ref, std::string(value)};
     mvcc::InstallRow(disk, after);
     page.set_dirty(true);
     const auto lsn = compute_server->AddMvccUpdateLog(tx_id, before, after,

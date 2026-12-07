@@ -10,5 +10,7 @@ undo::RowImage RowImageFromDisk(const DataItem& item, const undo::RowId& id);
 undo::RowImage RowImageFromItem(const DataItem& item, const undo::RowId& id);
 DataItem* RowAt(char* data, const RmFileHdr& file, const undo::RowId& id);
 void InstallRow(DataItem& disk, const undo::RowImage& row);  // preserves all lock metadata
+// Refresh a private item whose value already matches the installed row.
+void SetPrivateRowHeader(DataItem& item, const undo::RowImage& row);
 void CopyToItem(DataItem& item, const undo::RowImage& row);
 }  // namespace mvcc

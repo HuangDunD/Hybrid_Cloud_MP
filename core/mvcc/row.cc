@@ -72,12 +72,28 @@ void InstallRow(DataItem& disk, const undo::RowImage& row) {
     SetFields(disk, row);
     memcpy(reinterpret_cast<char*>(&disk) + sizeof(DataItem), row.value.data(), row.value.size());
 }
+void SetPrivateRowHeader(DataItem& item, const undo::RowImage& row) {
+    CHECK(item.value && size_t(item.value_size) == row.value.size());
+    item.table_id = row.id.table;
+    item.lock = UNLOCKED;
+    item.version = 0;
+    item.prev_lsn = 0;
+    item.user_insert = 0;
+    item.txn_home_node = 0;
+    item.lock_wait_record_node = 0;
+    item.timeStamp = 0;
+    SetFields(item, row);
+    item.commitTimeStamp = row.version.commit_hint;
+    item.mvcc.has_creator_stamp = item.commitTimeStamp != 0;
+}
 void CopyToItem(DataItem& item, const undo::RowImage& row) {
-    DataItem copy(row.id.table, row.value.size());
-    memcpy(copy.value, row.value.data(), row.value.size());
-    SetFields(copy, row);
-    copy.commitTimeStamp = row.version.commit_hint;
-    copy.mvcc.has_creator_stamp = copy.commitTimeStamp != 0;
-    item = copy;
+    if (!item.value || size_t(item.value_size) != row.value.size()) {
+        auto* value = new uint8_t[row.value.size()];
+        delete[] item.value;
+        item.value = value;
+        item.value_size = static_cast<int>(row.value.size());
+    }
+    memcpy(item.value, row.value.data(), row.value.size());
+    SetPrivateRowHeader(item, row);
 }
 }  // namespace mvcc
