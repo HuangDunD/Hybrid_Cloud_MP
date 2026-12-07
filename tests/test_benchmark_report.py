@@ -26,6 +26,24 @@ class MvccReportTest(unittest.TestCase):
             write_stats(case, {"node_count": expected, "system_name": mode})
             return (case / "stats.log").read_text()
 
+    def test_permission_request_denominators_and_conditional_fetch_rows(self):
+        node = dict(Test_try_commit="10 9", stats_commit_read_only_count=0,
+                    ownership_transfer_count=4, ownership_transfer_time_total=0.002,
+                    fetch_storage_page_time=0, twopc_remote_fetch_count=0)
+        details = rows(self.report([node], 1), "time_details")
+        transfer = details["ownership_transfer"]
+        self.assertEqual(transfer[:3], ["4", "0.002", "0.500"])
+        self.assertIn("0.400 requests/attempt", transfer[3])
+        self.assertIn("200.000 us/attempt", transfer[3])
+        self.assertNotIn("overlapping_diagnostics", details)
+        self.assertNotIn("storage_page_fetch_all", details)
+        self.assertNotIn("remote_2pc_fetch", details)
+        node.update(fetch_storage_page_time=0.01, twopc_remote_fetch_count=2,
+                    twopc_remote_fetch_time=0.004)
+        details = rows(self.report([node], 1), "time_details")
+        self.assertEqual(details["storage_page_fetch_all"][:3], ["10", "0.010", "1.000"])
+        self.assertEqual(details["remote_2pc_fetch"][:3], ["2", "0.004", "2.000"])
+
     def test_create_breakdown(self):
         self.assertEqual(create_breakdown([{}]), "")
         node = dict(undo_create_count=2, undo_append_first_count=2, undo_append_rollover_count=0,

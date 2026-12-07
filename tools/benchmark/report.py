@@ -601,6 +601,13 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         page_paths = ("local_ready", "local_manager", "owner_manager", "forwarded_page",
                       "local_upgrade", "storage_page")
         page_phases = ("begin", "execute", "commit", "abort", "unscoped")
+        transfer_count = total(cluster, "ownership_transfer_count")
+        if transfer_count:
+            seconds = total(cluster, "ownership_transfer_time_total")
+            detail("ownership_transfer", transfer_count, seconds * 1e9 if number(seconds) else None,
+                   f"permission requests incl. local upgrades; "
+                   f"{display(divide(transfer_count, attempts))} requests/attempt; "
+                   f"{display(divide(seconds, attempts, 1e6))} us/attempt; avg_ms per request")
         if all("stats_lazy_page_execute_local_ready_count" in n for n in cluster):
             transfer_waits = all("stats_lazy_page_execute_local_ready_transfer_log_wait_ns" in n for n in cluster)
             legacy_release = any("stats_lazy_page_execute_wait_release_count" in n for n in cluster)
@@ -615,7 +622,7 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             accesses = sum(page[ph, path, "count"] for ph in page_phases for path in page_paths)
             page_ns = sum(page[ph, path, "ns"] for ph in page_phases for path in page_paths)
             remote = sum(page[ph, path, "count"] for ph in page_phases for path in page_paths[1:])
-            if remote != total(cluster, "ownership_transfer_count"):
+            if remote != transfer_count:
                 warnings.append("Lazy acquisition paths do not reconcile with ownership transfer count.")
             if accesses:
                 detail("lazy_page_paths", accesses, page_ns, "internal Fetch timings grouped by route; overlaps acquire_page; NOT measured RTTs")
@@ -649,6 +656,14 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
                 if count:
                     detail("remote_fetch_" + outcome, count, total(cluster, f"stats_remote_fetch_{outcome}_ns"),
                            "per RPC, including reply handling; execute diagnostic")
+        elif total(cluster, "twopc_remote_fetch_count"):
+            seconds = total(cluster, "twopc_remote_fetch_time")
+            detail("remote_2pc_fetch", total(cluster, "twopc_remote_fetch_count"),
+                   seconds * 1e9 if number(seconds) else None, "per record-fetch RPC during execute")
+        storage_seconds = total(cluster, "fetch_storage_page_time")
+        if storage_seconds:
+            detail("storage_page_fetch_all", attempts, storage_seconds * 1e9,
+                   "all page types incl. metadata; count and avg_ms use issued attempts")
         writer_counts = sorted({int(k.split("_")[2]) for n in cluster for k in n
                                 if k.startswith("stats_writer_") and k.endswith("_count") and "prepare" not in k})
         if writer_counts:
@@ -661,11 +676,6 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         if storage.get("storage_prepare_complete_count", 0):
             detail("storage_first_to_last_yes", storage["storage_prepare_complete_count"],
                    storage.get("storage_prepare_vote_tail_ns"), "Cornus-opt durable-vote observation gap; not coordinator elapsed time")
-        detail("overlapping_diagnostics", None, None, "not additive; count = issued attempts")
-        for i, (label, key, parent) in enumerate(slices[:5]):
-            seconds = total(cluster, key)
-            detail(("└─ " if i == 4 else "├─ ") + label, attempts,
-                   seconds * 1e9 if number(seconds) else None, parent)
         sections.append(table("time_details", ("slice", "count", "total_s", "avg_ms", "meaning"), details))
     else:
         # Historical results do not contain path times or wait-call counts.
