@@ -36,6 +36,9 @@ class StoragePoolImpl : public StorageService{
                              ResetBenchmarkStatsResponse* response,
                              ::google::protobuf::Closure* done) override;
 
+    void OpenWalStream(google::protobuf::RpcController*, const WalStreamRequest*,
+                       WalStreamOpened*, google::protobuf::Closure*) override;
+
     // 计算层向存储层写日志
     virtual void LogWrite(::google::protobuf::RpcController* controller,
                        const ::storage_service::LogWriteRequest* request,
@@ -110,6 +113,7 @@ class StoragePoolImpl : public StorageService{
     double GetStorageRunTimeSec() const;
     std::string GetStatsOutputPath() const;
     void DumpStorageStatsToFile(const char* final_replay = nullptr, uint64_t final_replay_ns = 0) const;
+    std::atomic<uint64_t> coalesced_wal_messages_{0};
     std::once_flag shutdown_stats_;
     std::atomic<bool> overlap_replay_{false};
     std::atomic<uint64_t> reset_unread_bytes_{0}, reset_pending_records_{0}, reset_replay_wait_ns_{0};

@@ -12,6 +12,8 @@
 #include <functional>
 #include "dtx/benchmark_stats.h"
 #include <brpc/channel.h>
+#include "storage/wal_stream.h"
+#include <deque>
 #include <butil/logging.h> 
 #include <brpc/server.h>
 #include <bthread/mutex.h>
@@ -233,7 +235,7 @@ const size_t DEFAULT_LOG_FLUSH_BATCH_TRIGGER = 16;
 // Class ComputeNode 可以建立与pagetable的连接，但不能直接与其他计算节点通信
 // 因为compute_node_rpc.h引用了compute_node.h，compute_node.h引用了compute_node_rpc.h，会导致循环引用
 // 所以建立一个ComputeServer类，ComputeServer类可以与其他计算节点通信
-class ComputeServer : public ComputeServerInterface, public undo::PageAccess {
+class ComputeServer : public ComputeServerInterface, public undo::PageAccess, private brpc::StreamInputHandler {
 public:
     std::unique_ptr<mvcc::LazyRuntime> mvcc_runtime_;
     std::mutex ready_mutex_;
@@ -342,6 +344,7 @@ public:
             two_pc_variant_configured_ = TwoPCVariantConfigured(local_compute_node);
             two_pc_variant_ = ReadTwoPCVariant(local_compute_node, SYSTEM_MODE == 4);
             page_cost_model_.Configure(page_cost::Config::Read(json_config));
+            wal_stream_enabled_ = json_config.get("wal_stream").get_bool(false);
             auto log_flush_interval_node = json_config.get("log_flush_interval_ms");
             auto log_flush_batch_node = json_config.get("log_flush_batch_trigger");
             auto generate_log_node = local_compute_node.get("generate_log");
@@ -1236,7 +1239,7 @@ public:
         return bl_indexes[table_id]->delete_entry(&key);
     }
 
-    ~ComputeServer() { pending_releases_.Drain(); }
+    ~ComputeServer() { pending_releases_.Drain(); CloseWalStream(); }
     static void InvalidRPCDone(partition_table_service::InvalidResponse* response, brpc::Controller* cntl);
 
     static void LazyReleaseRPCDone(page_table_service::PAnyUnLockResponse* response, brpc::Controller* cntl);
@@ -1866,9 +1869,8 @@ public:
     /**
      * @brief 批量刷新日志到存储层
      */
-    void LogFlush(){
-        // Serialize complete flushes: a drain must also wait for a batch already
-        // removed from log_records, and persisted LSN must not overtake that batch.
+    void LogFlush(bool drain = true){
+        // One sender per producer. Explicit drains include previously sent chunks.
         std::lock_guard<bthread::Mutex> flush_guard(log_flush_mtx_);
         if (!generate_log_) {
             return;
@@ -1880,17 +1882,15 @@ public:
         uint64_t first_enqueued = 0;
         {
             std::lock_guard<bthread::Mutex> lk(log_mtx);
-            
-            // 快速检查：如果没有日志，直接返回
-            if (log_records.empty()) {
-                return;
-            }
-            
             // 使用 swap 快速转移所有权，减少锁持有时间
             batch_logs.swap(log_records);
             batch_timing.dequeued_ns = benchmark_stats::NowNs();
             first_enqueued = first_batch_enqueue_ns_;
         }  // 锁在这里自动释放
+        if (batch_logs.empty()) {
+            if (drain && wal_stream_enabled_) DrainWalStream();
+            return;
+        }
         auto lock_done = std::chrono::high_resolution_clock::now();
         global_log_flush_to_lock_done_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(lock_done - start).count();
         
@@ -1933,6 +1933,11 @@ public:
 
         batch_timing.batch_bytes = total_size;
         batch_timing.batch_records = batch_logs.size();
+        if (wal_stream_enabled_) {
+            SendWalChunk(serialized_logs, std::move(batch_logs), batch_timing, first_enqueued, max_lsn);
+            if (drain) DrainWalStream();
+            return;
+        }
         batch_timing.previous_rpc_start_ns = previous_log_rpc_start_ns_;
         batch_timing.previous_rpc_end_ns = previous_log_rpc_end_ns_;
         if (!serialized_logs.empty()) {
@@ -1962,68 +1967,16 @@ public:
         auto storage_rpc_done = std::chrono::high_resolution_clock::now();
         global_log_flush_storage_rpc_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(storage_rpc_done - serialize_done).count();
 
-        // Publish before persist_lsn: waiters read after taking persist_lsn_mtx.
-        for (const auto* log : batch_logs) {
-            if (log->flush_timing_) {
-                const auto enqueued = log->flush_timing_->enqueued_ns;
-                *log->flush_timing_ = batch_timing;
-                log->flush_timing_->enqueued_ns = enqueued;
-            }
-        }
         if (FILE* trace = wal_trace::Output()) {
             std::fprintf(trace, "batch %d %llu %zu %zu %llu %llu %llu\n",
                 int(batch_logs.front()->log_node_id_), (unsigned long long)batch_logs.front()->lsn_,
                 total_size, batch_logs.size(), (unsigned long long)first_enqueued,
                 (unsigned long long)batch_timing.rpc_start_ns, (unsigned long long)batch_timing.rpc_end_ns);
         }
-        LLSN ready_lsn = 0;
-        int64_t cost_durable_ns = 0;
-        if (max_lsn > 0) {
-            std::lock_guard<bthread::Mutex> lk_lsn(persist_lsn_mtx);
-            if (max_lsn > persist_lsn) {
-                persist_lsn = max_lsn;
-                if (!page_transfer_log_waits_.empty()) {
-                    const auto durable_ns = benchmark_stats::NowNs();
-                    auto it = page_transfer_log_waits_.begin();
-                    while (it != page_transfer_log_waits_.end()) {
-                        const auto& wait = *it;
-                        if (wait->lsn <= persist_lsn) {
-                            wait->elapsed_ns.store(durable_ns - wait->start_ns, std::memory_order_release);
-                            it = page_transfer_log_waits_.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-                }
-                if (OnlineCostActive()) cost_durable_ns = page_cost::MonotonicNs();
-                persist_lsn_cond.notify_all();
-            }
-            ready_lsn = persist_lsn;
-        }
-        if (cost_durable_ns) {
-            for (const auto* log : batch_logs) {
-                if (log->cost_log_phase_ >= 0 && log->cost_enqueued_ns_ > 0 &&
-                    cost_durable_ns >= log->cost_enqueued_ns_) {
-                    page_cost_model_.online.ObserveLog(static_cast<page_cost::LogPhase>(log->cost_log_phase_),
-                        (cost_durable_ns - log->cost_enqueued_ns_) / 1e6, cost_durable_ns);
-                }
-            }
-        }
-        if (ready_lsn > 0 && node_->push_page_with_scheduler){
-            assert(node_->getPushPageScheduler());
-            node_->getPushPageScheduler()->markPushReady(ready_lsn);
-        }
-
-        // LOG(INFO) << "LogFlush Over , now ready lsn = " << persist_lsn;
-        auto update_persist_lsn_done = std::chrono::high_resolution_clock::now();
-        global_log_flush_update_persist_lsn_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(update_persist_lsn_done - storage_rpc_done).count();
-
-
-        
-        // 4. 释放已持久化的日志内存
-        for (auto* log : batch_logs) {
-            delete log;
-        }
+        SetWalTimings(batch_logs, batch_timing);
+        PublishWalBatch(batch_logs, max_lsn);
+        global_log_flush_update_persist_lsn_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::high_resolution_clock::now() - storage_rpc_done).count();
         auto end = std::chrono::high_resolution_clock::now();
         global_log_flush_total_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
     }
@@ -2252,7 +2205,7 @@ public:
     // The timer is only for background work, never a gate on durability.
     void WaitLogFlushTrigger(long ms) {
         std::unique_lock<bthread::Mutex> lock(persist_lsn_mtx);
-        if (requested_flush_lsn_ <= persist_lsn && !log_flush_batch_ready_ &&
+        if (requested_flush_lsn_ <= std::max(persist_lsn, sent_wal_lsn_.load()) && !log_flush_batch_ready_ &&
             log_flush_running.load()) {
             log_flush_trigger_cond.wait_for(lock, ms * 1000);
         }
@@ -2267,6 +2220,83 @@ public:
     }
 
 private:
+    struct WalChunk {
+        std::vector<LogRecord*> logs;
+        LogFlushTiming timing;
+        uint64_t first_enqueued;
+        LLSN last;
+    };
+    static void SetWalTimings(const std::vector<LogRecord*>& batch_logs, const LogFlushTiming& batch_timing) {
+        // Publish before persist_lsn: waiters read after taking persist_lsn_mtx.
+        for (const auto* log : batch_logs) {
+            if (log->flush_timing_) {
+                const auto enqueued = log->flush_timing_->enqueued_ns;
+                *log->flush_timing_ = batch_timing;
+                log->flush_timing_->enqueued_ns = enqueued;
+            }
+        }
+    }
+
+    void PublishWalBatch(const std::vector<LogRecord*>& batch_logs, LLSN max_lsn) {
+        LLSN ready_lsn = 0;
+        int64_t cost_durable_ns = 0;
+        if (max_lsn > 0) {
+            std::lock_guard<bthread::Mutex> lk_lsn(persist_lsn_mtx);
+            if (max_lsn > persist_lsn) {
+                persist_lsn = max_lsn;
+                if (!page_transfer_log_waits_.empty()) {
+                    const auto durable_ns = benchmark_stats::NowNs();
+                    auto it = page_transfer_log_waits_.begin();
+                    while (it != page_transfer_log_waits_.end()) {
+                        const auto& wait = *it;
+                        if (wait->lsn <= persist_lsn) {
+                            wait->elapsed_ns.store(durable_ns - wait->start_ns, std::memory_order_release);
+                            it = page_transfer_log_waits_.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                if (OnlineCostActive()) cost_durable_ns = page_cost::MonotonicNs();
+                persist_lsn_cond.notify_all();
+            }
+            ready_lsn = persist_lsn;
+        }
+        if (cost_durable_ns) {
+            for (const auto* log : batch_logs) {
+                if (log->cost_log_phase_ >= 0 && log->cost_enqueued_ns_ > 0 &&
+                    cost_durable_ns >= log->cost_enqueued_ns_) {
+                    page_cost_model_.online.ObserveLog(static_cast<page_cost::LogPhase>(log->cost_log_phase_),
+                        (cost_durable_ns - log->cost_enqueued_ns_) / 1e6, cost_durable_ns);
+                }
+            }
+        }
+        if (ready_lsn > 0 && node_->push_page_with_scheduler){
+            assert(node_->getPushPageScheduler());
+            node_->getPushPageScheduler()->markPushReady(ready_lsn);
+        }
+
+        for (auto* log : batch_logs) {
+            delete log;
+        }
+    }
+    void SendWalChunk(const std::string&, std::vector<LogRecord*>, LogFlushTiming, uint64_t, LLSN);
+    void DrainWalStream();
+    void CloseWalStream();
+    int on_received_messages(brpc::StreamId, butil::IOBuf* const[], size_t) override;
+    void on_idle_timeout(brpc::StreamId) override {}
+    void on_closed(brpc::StreamId) override;
+
+    bool wal_stream_enabled_ = false;
+    brpc::Channel wal_channel_;
+    brpc::StreamId wal_stream_id_ = brpc::INVALID_STREAM_ID;
+    std::atomic<LLSN> sent_wal_lsn_{0};
+    bthread::Mutex wal_pending_mutex_;
+    bthread::ConditionVariable wal_pending_changed_;
+    std::deque<WalChunk> wal_pending_;
+    size_t wal_pending_bytes_ = 0;
+    bool wal_stream_closed_ = false;
+
     // A hint for the next writer of a migrated row. Fixed-size and replaceable:
     // eviction (and restart) always fall back to the persistent row undo chain.
     struct AbortImageSlot {

@@ -505,7 +505,7 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         "run_mode", "run_seconds", "prewarm_seconds", "mvcc_commit_protocol",
         "attempts_per_thread", "local_ratio", "zipf_theta", "tx_hot", "write_txn_ratio", "id_reuse_prob",
         "id_reuse_window_size",
-        "generate_log", "parallel_page_fetch", "rpc_transport", "hybrid_skew_threshold", "hot_key_top_n", "code_revision",
+        "generate_log", "parallel_page_fetch", "rpc_transport", "wal_transport", "hybrid_skew_threshold", "hot_key_top_n", "code_revision",
         "source_fingerprint", "run_fingerprint")] ))
     sections.append(table("node_throughput", ("node", "run_mode", "measured_s", "drain_s", "committed_tps",
         "completed_tps", "window_commits", "final_commits"), [
@@ -754,6 +754,7 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         divide(disk.get("read_bytes"), sample_s, 1 / 2**20), divide(disk.get("write_bytes"), sample_s, 1 / 2**20),
         "whole device; intersection of compute nodes' first/last TPS samples; may include transaction drain"]]))
     if all("stats_log_detail_commit_log_count" in n for n in cluster):
+        streaming_wal = settings.get("wal_transport") == "stream"
         log_rows = []
         if disk:
             log_rows.append(("storage_device_io", disk["count"], disk["seconds"], None,
@@ -776,14 +777,16 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             if not count:
                 continue
             log_detail("├─ queue_to_rpc", count, values["queue_to_rpc"], "enqueue to RPC start; previous batch, batching and serialization")
-            log_detail("├─ rpc", count, values["rpc"], "same waiters, their own batch RPC; includes storage below")
+            log_detail("├─ rpc", count, values["rpc"], "message send to cumulative durable ACK" if streaming_wal
+                       else "same waiters, their own batch RPC; includes storage below")
             log_detail("│  ├─ storage", count, values["storage"], "handler processing of the same batch; weighted per waiter")
             log_detail("│  │  ├─ write", count, values["write"], "append syscall time")
             log_detail("│  │  ├─ fdatasync", count, values["fdatasync"], "sync syscall time, including device wait")
             storage_other = values["storage"] - values["write"] - values["fdatasync"]
             rpc_other = values["rpc"] - values["storage"]
             log_detail("│  │  └─ other", count, storage_other, "remaining storage processing, including locks and durable notifications")
-            log_detail("│  └─ transport_and_rpc", count, rpc_other, "RPC minus handler time; transport/framework/scheduling, not pure RTT")
+            log_detail("│  └─ transport_and_rpc", count, rpc_other, "includes transport, stream queueing and ACK delivery" if streaming_wal
+                       else "RPC minus handler time; transport/framework/scheduling, not pure RTT")
             log_detail("└─ resume", count, values["resume"], "batch RPC return to wait completion; includes any caller work before entering the wait")
             if storage_other < 0 or rpc_other < 0:
                 warnings.append("Log storage/RPC timing does not reconcile for " + reason + ".")
@@ -969,7 +972,7 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
             storage["storage_final_replay_policy"], divide(storage.get("storage_final_replay_wait_ns"), 1e6),
             unread, storage.get("storage_replay_pending_records")]]))
     storage_log_columns = ["logwrite_calls", "fdatasync_calls", "write_total_s",
-        "sync_total_s", "avg_sync_ms", "logwrite_calls_per_sync"]
+        "sync_total_s", "avg_sync_ms", "messages_per_sync" if settings.get("wal_transport") == "stream" else "logwrite_calls_per_sync"]
     storage_log_values = [
         storage.get("storage_logwrite_count"), storage.get("storage_log_fdatasync_count"),
         storage.get("storage_log_write_time_sec"), storage.get("storage_log_fdatasync_time_sec"),

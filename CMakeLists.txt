@@ -31,6 +31,7 @@ include(FindProtobuf)
 set(PROTO_DIR "${PROJECT_SOURCE_DIR}/core")
 # find all proto files
 file(GLOB_RECURSE PROTO_FILES "${PROTO_DIR}/**/*.proto")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PROTO_FILES})
 # compile proto files
 foreach(PROTO_FILE ${PROTO_FILES})
     message("-- Find proto file: ${PROTO_FILE}")

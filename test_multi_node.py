@@ -79,6 +79,7 @@ attempt_num_by_bench = {
 compute_server_hostnames = ['172.16.208.3', '172.16.208.4', '172.16.208.5']
 remote_server_host = '172.16.208.2'  # storage_pool 和 remote_node 所在的机器
 use_rdma = True
+wal_stream = False  # 默认使用同步 LogWrite；设为 True 可对照测试流式 WAL
 
 workspace = str(Path(__file__).resolve().parent)
 # 隔离压测运行目录：本仓库在这个路径下运行时，每个 case 使用临时目录和临时数据库，跑完清理。
@@ -135,6 +136,7 @@ def load_compute_config():
     if undo_buffer_pool_size_pages is not None:
         config_data['undo_buffer_pool_size_pages'] = undo_buffer_pool_size_pages
     config_data['use_rdma'] = use_rdma
+    config_data['wal_stream'] = wal_stream
     nodes = config_data.setdefault('remote_compute_nodes', {})
     nodes['remote_compute_node_ips'] = list(compute_server_hostnames)
     count = len(compute_server_hostnames)
@@ -1517,6 +1519,7 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
                     attempts_per_thread=current_attempt_num,
                     generate_log=local_config.get('generate_log', 1),
                     parallel_page_fetch=local_config.get('parallel_page_fetch', 0),
+                    wal_transport='stream' if compute_config.get('wal_stream', False) else 'sync_rpc',
                     rpc_transport='rdma' if settings['config']['compute_node_config.json']['use_rdma'] else 'tcp',
                     run_fingerprint=run_fingerprint,
                     code_revision=settings['code_revision'],
@@ -1817,7 +1820,7 @@ def prepare_compute_build(result_dir):
     """Refresh the benchmark host's compute executable before distributing it."""
     build = Path(workspace, 'build')
     configure_compute_build(build)
-    subprocess.run(['cmake', '--build', str(build), '--target', 'compute_server',
+    subprocess.run(['cmake', '--build', str(build), '--target', 'compute_server', 'storage_pool',
                     '--parallel', '4'], check=True)
     binary = build / 'compute_server/compute_server'
     flags_file = build / 'compute_server/CMakeFiles/compute_server.dir/flags.make'

@@ -13,6 +13,15 @@ message LogWriteRequest {
     reserved 3; // formerly urgent; every LogWrite has the same durability contract
 };
 
+message WalStreamRequest { int32 producer = 1; }
+message WalStreamOpened {}
+message WalDurableAck {
+    uint64 durable_lsn = 1;
+    uint64 records = 2;
+    uint64 bytes = 3;
+    LogWriteResponse timing = 4;
+}
+
 message RaftLogWriteRequest{
     bytes raft_log = 1;
 }
@@ -178,6 +187,7 @@ message ResetBenchmarkStatsRequest {}
 message ResetBenchmarkStatsResponse {}
 
 service StorageService {
+    rpc OpenWalStream(WalStreamRequest) returns (WalStreamOpened);
     rpc GetUndoPage(GetUndoPageRequest) returns (GetUndoPageResponse);
     rpc ResetBenchmarkStats(ResetBenchmarkStatsRequest) returns (ResetBenchmarkStatsResponse);
     rpc LogWrite(LogWriteRequest) returns (LogWriteResponse);

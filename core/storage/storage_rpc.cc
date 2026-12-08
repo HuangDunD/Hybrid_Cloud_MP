@@ -1,4 +1,5 @@
 #include "storage_rpc.h"
+#include "storage/wal_stream.h"
 #include "dtx/benchmark_stats.h"
 #include "config.h"
 #include "fsm_tree/s_fsm_tree.h"
@@ -55,6 +56,7 @@ namespace storage_service{
         }
         benchmark_stats::storage_undo_redo.Reset();
         benchmark_stats::storage_undo_validate.Reset();
+        coalesced_wal_messages_.store(0);
         disk_manager_->ResetBenchmarkStats();
         log_manager_->ResetBenchmarkStats();
         if (log_manager_->log_replay_) log_manager_->log_replay_->ResetBenchmarkStats();
@@ -105,7 +107,7 @@ namespace storage_service{
         const int64_t logwrite_count = log_manager_->get_logwrite_count();
         const double logwrite_rpc_total_sec = static_cast<double>(logwrite_rpc_total_time_ns_.load()) / 1000000000.0;
         const int64_t fdatasync_count = log_manager_->get_fdatasync_count();
-        const int64_t group_commit_logwrite_sum = log_manager_->get_group_commit_logwrite_sum();
+        const int64_t group_commit_logwrite_sum = log_manager_->get_group_commit_logwrite_sum() + coalesced_wal_messages_.load();
         const double log_write_total_sec = lseek_time_sec + write_time_sec + fdatasync_time_sec;
         const double log_pageid_update_total_sec = static_cast<double>(log_pageid_update_total_time_ns_.load()) / 1000000000.0;
         const double avg_fdatasync_time_ms = fdatasync_count > 0 ? (fdatasync_time_sec * 1000.0) / static_cast<double>(fdatasync_count) : 0.0;
@@ -169,6 +171,81 @@ namespace storage_service{
 
 
     // 计算层向存储层写日志
+    // bRPC serializes callbacks for one stream. While this callback syncs, the
+    // transport queues subsequent messages and delivers them together next time.
+    class WalReceiver final : public brpc::StreamInputHandler {
+    public:
+        WalReceiver(StoragePoolImpl* service, node_id_t producer, std::atomic<uint64_t>& coalesced)
+            : service_(service), producer_(producer), coalesced_(coalesced) {}
+
+        int on_received_messages(brpc::StreamId id, butil::IOBuf* const messages[], size_t count) override {
+            LogWriteRequest request;
+            auto* bytes = request.mutable_log();
+            size_t total = 0;
+            for (size_t i = 0; i < count; ++i) total += messages[i]->size();
+            bytes->reserve(total);
+            for (size_t i = 0; i < count; ++i) messages[i]->append_to(bytes);
+
+            WalDurableAck ack;
+            uint64_t records = 0;
+            for (size_t offset = 0; offset < bytes->size();) {
+                const char* record = bytes->data() + offset;
+                uint32_t length;
+                LLSN lsn;
+                node_id_t producer;
+                CHECK_GE(bytes->size() - offset, LOG_HEADER_SIZE);
+                memcpy(&length, record + OFFSET_LOG_TOT_LEN, sizeof(length));
+                memcpy(&producer, record + OFFSET_LOG_NODE_ID, sizeof(producer));
+                memcpy(&lsn, record + OFFSET_LSN, sizeof(lsn));
+                CHECK_EQ(producer, producer_);
+                CHECK_GE(length, LOG_HEADER_SIZE);
+                CHECK_LE(length, bytes->size() - offset);
+                CHECK_GT(lsn, last_lsn_);
+                last_lsn_ = lsn;
+                offset += length;
+                ++records;
+            }
+            // Reuse the synchronous durability path, including prepare votes and replication.
+            brpc::Controller controller;
+            service_->LogWrite(&controller, &request, ack.mutable_timing(), nullptr);
+            if (controller.Failed()) {
+                brpc::StreamClose(id);
+                return 0;
+            }
+            coalesced_.fetch_add(count - 1, std::memory_order_relaxed);
+            ack.set_durable_lsn(last_lsn_);
+            ack.set_records(records);
+            ack.set_bytes(bytes->size());
+            butil::IOBuf reply;
+            reply.append(ack.SerializeAsString());
+            if (wal::WriteStreamMessage(id, reply)) brpc::StreamClose(id);
+            return 0;
+        }
+
+        void on_idle_timeout(brpc::StreamId) override {}
+        void on_closed(brpc::StreamId) override { delete this; }
+    private:
+        StoragePoolImpl* service_;
+        node_id_t producer_;
+        std::atomic<uint64_t>& coalesced_;
+        LLSN last_lsn_ = 0;
+    };
+
+    void StoragePoolImpl::OpenWalStream(google::protobuf::RpcController* controller,
+            const WalStreamRequest* request, WalStreamOpened*, google::protobuf::Closure* done) {
+        brpc::ClosureGuard guard(done);
+        if (!DatabaseReady(controller)) return;
+        std::unique_ptr<WalReceiver> receiver(new WalReceiver(this, request->producer(), coalesced_wal_messages_));
+        brpc::StreamOptions options;
+        options.handler = receiver.get();
+        brpc::StreamId id;
+        if (brpc::StreamAccept(&id, *static_cast<brpc::Controller*>(controller), &options) != 0) {
+            controller->SetFailed("could not accept WAL stream");
+            return;
+        }
+        receiver.release(); // on_closed owns the handler after successful acceptance.
+    }
+
     void StoragePoolImpl::LogWrite(::google::protobuf::RpcController* controller,
                        const ::storage_service::LogWriteRequest* request,
                        ::storage_service::LogWriteResponse* response,

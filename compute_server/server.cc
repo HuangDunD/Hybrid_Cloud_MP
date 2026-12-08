@@ -1317,3 +1317,112 @@ void ComputeServer::ClearUndoCache() {
         }
     }
 }
+
+void ComputeServer::SendWalChunk(const std::string& bytes, std::vector<LogRecord*> logs,
+                                 LogFlushTiming timing, uint64_t first_enqueued, LLSN last) {
+    // The caller holds log_flush_mtx_: one sender preserves enqueue order.
+    if (wal_stream_id_ == brpc::INVALID_STREAM_ID) {
+        // Isolate stream frames from ordinary page/metadata RPC responses.
+        brpc::ChannelOptions channel_options;
+        SET_BRPC_RDMA_OPTION(channel_options, use_rdma);
+        channel_options.connection_group = "wal-stream";
+        channel_options.max_retry = 0;
+        const auto& storage = node_->getMetaManager()->remote_storage_nodes.at(0);
+        const std::string endpoint = storage.ip + ":" + std::to_string(storage.port);
+        CHECK_EQ(wal_channel_.Init(endpoint.c_str(), &channel_options), 0);
+        brpc::Controller controller;
+        controller.set_max_retry(0);
+        brpc::StreamOptions options;
+        options.handler = this;
+        CHECK_EQ(brpc::StreamCreate(&wal_stream_id_, controller, &options), 0);
+        storage_service::WalStreamRequest request;
+        storage_service::WalStreamOpened response;
+        request.set_producer(GetNodeID());
+        storage_service::StorageService_Stub stub(&wal_channel_);
+        stub.OpenWalStream(&controller, &request, &response, nullptr);
+        CHECK(!controller.Failed()) << "OpenWalStream: " << controller.ErrorText();
+    }
+    butil::IOBuf message;
+    message.append(bytes);
+    {
+        // Bound durable backlog independently of bRPC's receive-side flow control.
+        constexpr size_t window = 2 * 1024 * 1024;
+        std::unique_lock<bthread::Mutex> lock(wal_pending_mutex_);
+        while (!wal_stream_closed_ && wal_pending_bytes_ && wal_pending_bytes_ + bytes.size() > window)
+            wal_pending_changed_.wait(lock);
+        CHECK(!wal_stream_closed_) << "WAL stream closed before send";
+        timing.rpc_start_ns = benchmark_stats::NowNs();
+        wal_pending_.push_back({std::move(logs), timing, first_enqueued, last});
+        wal_pending_bytes_ += bytes.size();
+    }
+    CHECK_EQ(wal::WriteStreamMessage(wal_stream_id_, message), 0) << "WAL stream send failed";
+    sent_wal_lsn_.store(last);
+}
+
+int ComputeServer::on_received_messages(brpc::StreamId, butil::IOBuf* const msgs[], size_t n) {
+    std::lock_guard<bthread::Mutex> lock(wal_pending_mutex_);
+    for (size_t i = 0; i < n; ++i) {
+        storage_service::WalDurableAck ack;
+        CHECK(ack.ParseFromString(msgs[i]->to_string()));
+        CHECK(!wal_pending_.empty());
+        CHECK_LE(wal_pending_.front().last, ack.durable_lsn());
+        CHECK_LE(ack.durable_lsn(), wal_pending_.back().last);
+        size_t bytes = 0, records = 0;
+        LLSN last = 0;
+        std::vector<LogRecord*> durable;
+        auto end = benchmark_stats::NowNs();
+        while (!wal_pending_.empty() && wal_pending_.front().last <= ack.durable_lsn()) {
+            auto& chunk = wal_pending_.front();
+            last = chunk.last;
+            auto& timing = chunk.timing;
+            bytes += timing.batch_bytes;
+            records += chunk.logs.size();
+            if (FILE* trace = wal_trace::Output()) {
+                std::fprintf(trace, "batch %d %llu %zu %zu %llu %llu %llu\n", GetNodeID(),
+                    (unsigned long long)chunk.logs.front()->lsn_, size_t(timing.batch_bytes), chunk.logs.size(),
+                    (unsigned long long)chunk.first_enqueued, (unsigned long long)timing.rpc_start_ns,
+                    (unsigned long long)end);
+            }
+            timing.rpc_end_ns = end;
+            timing.batch_bytes = ack.bytes();
+            timing.batch_records = ack.records();
+            timing.storage_ns = ack.timing().storage_ns();
+            timing.write_ns = ack.timing().write_ns();
+            timing.sync_ns = ack.timing().sync_ns();
+            global_log_flush_storage_rpc_time_ns += end - timing.rpc_start_ns;
+            global_log_flush_total_time_ns += end - timing.dequeued_ns;
+            SetWalTimings(chunk.logs, timing);
+            if (durable.empty()) durable.swap(chunk.logs);
+            else durable.insert(durable.end(), chunk.logs.begin(), chunk.logs.end());
+            wal_pending_.pop_front();
+        }
+        CHECK_EQ(last, ack.durable_lsn());
+        CHECK_EQ(bytes, ack.bytes());
+        CHECK_EQ(records, ack.records());
+        PublishWalBatch(durable, last);
+        global_log_flush_update_persist_lsn_time_ns += benchmark_stats::NowNs() - end;
+        wal_pending_bytes_ -= bytes;
+    }
+    wal_pending_changed_.notify_all();
+    return 0;
+}
+
+void ComputeServer::on_closed(brpc::StreamId) {
+    std::lock_guard<bthread::Mutex> lock(wal_pending_mutex_);
+    wal_stream_closed_ = true;
+    CHECK(wal_pending_.empty()) << "WAL stream closed with unconfirmed writes";
+    wal_pending_changed_.notify_all();
+}
+
+void ComputeServer::DrainWalStream() {
+    std::unique_lock<bthread::Mutex> lock(wal_pending_mutex_);
+    while (!wal_pending_.empty()) wal_pending_changed_.wait(lock);
+}
+
+void ComputeServer::CloseWalStream() {
+    if (wal_stream_id_ == brpc::INVALID_STREAM_ID) return;
+    DrainWalStream();
+    brpc::StreamClose(wal_stream_id_);
+    std::unique_lock<bthread::Mutex> lock(wal_pending_mutex_);
+    while (!wal_stream_closed_) wal_pending_changed_.wait(lock);
+}

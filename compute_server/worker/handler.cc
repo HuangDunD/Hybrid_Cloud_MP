@@ -397,7 +397,7 @@ void Handler::StartDatabaseSQL(node_id_t node_id , int thread_num, int sys_mode 
           // 等待触发信号或超时 
           compute_server->WaitLogFlushTrigger(compute_server->GetLogFlushIntervalMs());
           
-          compute_server->LogFlush();
+          compute_server->LogFlush(false);
       }
       
       // 线程退出前最后一次刷新
@@ -572,7 +572,7 @@ void Handler::StartInteractiveBench(node_id_t node_id , int thread_num , int sys
   std::thread log_flush_thread([compute_server]() {
     while (true) {
       compute_server->WaitLogFlushTrigger(compute_server->GetLogFlushIntervalMs());
-      compute_server->LogFlush();
+      compute_server->LogFlush(false);
     }
     compute_server->LogFlush();
     std::cout << "Log flush thread terminated";
@@ -720,7 +720,7 @@ void Handler::GenThreads(std::string bench_name) {
     std::thread log_flush_thread([compute_server]() {
       while (compute_server->log_flush_running.load()) {
           compute_server->WaitLogFlushTrigger(compute_server->GetLogFlushIntervalMs());
-          compute_server->LogFlush();
+          compute_server->LogFlush(false);
       }
       compute_server->LogFlush();
       std::cout << "Log flush thread terminated";
