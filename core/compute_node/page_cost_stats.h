@@ -117,16 +117,21 @@ public:
         std::vector<hybrid::PageCost> result;
         ForEachPage([&](int table, int page, const Page& row) {
             if (row.hybrid_collect_epoch_id != id) return;
-            auto emit = [&](const std::string& op, const Cost& c, uint64_t log = 0) {
+            auto emit = [&](const std::string& op, const Cost& c, const LazyCost* lazy = nullptr) {
                 if (!c.samples) return;
                 hybrid::PageCost sample;
                 sample.set_table_id(table); sample.set_page_id(page); sample.set_operation(op);
-                sample.set_count(c.samples); sample.set_total_ns(c.total_ns); sample.set_log_wait_ns(log);
+                sample.set_count(c.samples); sample.set_total_ns(c.total_ns);
+                if (lazy) {
+                    sample.set_log_wait_ns(lazy->log_wait_ns);
+                    sample.set_log_wait_count(lazy->log_wait_count);
+                    sample.set_local_lock_ns(lazy->local_lock_ns);
+                }
                 result.push_back(std::move(sample));
             };
             const char* names[] = {"read", "write", "upgrade"};
             for (int k = 0; k < 3; ++k) {
-                emit(std::string("acquire_") + names[k], row.lazy[k], row.lazy[k].log_wait_ns);
+                emit(std::string("acquire_") + names[k], row.lazy[k], &row.lazy[k]);
             }
             for (int k = 0; k < 2; ++k) {
                 emit(std::string("local_") + names[k], row.local[k]);

@@ -27,6 +27,7 @@ public:
 // Hosted by remote_node. One window at a time, no workload barrier.
 class CollectionCoordinatorImpl : public CollectionCoordinator {
     bthread::Mutex control_;
+    uint64_t window_number_ = 0; // assigned under control_
     std::vector<std::unique_ptr<brpc::Channel>> nodes_;
     mutable std::mutex snapshot_mutex_;
     std::shared_ptr<const WorkloadIndex> snapshot_;
@@ -42,6 +43,9 @@ public:
     void Collect(google::protobuf::RpcController*, const CollectRequest*, CollectReply*, google::protobuf::Closure*) override;
     // Invoked by meta server at its existing workload-start/prewarm barrier.
     void Optimize(const OptimizeRequest&, OptimizeReply&);
-    void WorkloadFinished() { workload_finished_.store(true); }
+    void WorkloadFinished() {
+        workload_finished_.store(true);
+        std::lock_guard<bthread::Mutex> wait(control_); // drain RPC collection before nodes leave the barrier
+    }
 };
 } // namespace hybrid

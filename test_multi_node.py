@@ -46,7 +46,7 @@ buffer_pool_size_pages = None       # 默认 500_000 页（约 1.91 GiB），数
 undo_buffer_pool_size_pages = None  # 默认 1_310_720 页（5 GiB）
 
 # 按 bench_names 的顺序跑负载，每组参数按 modes 顺序跑完。
-modes = ['lazy']
+modes = ['2pc-cornus']
 # Add 'hybrid' to modes for one Fusion → random Fixed → optimized run.
 # Use time mode; leave enough run_seconds for all windows plus search/publication (e.g. 60).
 # One chosen distributed commit protocol for the entire Hybrid run.
@@ -829,16 +829,6 @@ def fetch_node_results(client, node_idx, result_base_dir, build_dir, header=None
         sftp_get(client, f"{build_dir}/compute_server/page_hold.tsv",
                  os.path.join(node_dir, 'page_hold.tsv'))
 
-    if 'stats_page_cost_collected' in read_kv(lp1):
-        sftp_get(client, f"{build_dir}/compute_server/page_cost.tsv",
-                 os.path.join(node_dir, 'page_cost.tsv'))
-    try:
-        sftp_get(client, f"{build_dir}/compute_server/page_cost_prewarm.tsv",
-                 os.path.join(node_dir, 'page_cost_prewarm.tsv'))
-    except IOError:
-        pass  # No baseline when prewarm is disabled.
-
-
     # Read back configuration AFTER CLI overrides; never save SSH credentials.
     sftp = client.open_sftp()
     try:
@@ -1206,11 +1196,21 @@ def write_header_to_path(file_path, header):
             fw.write(f"{k}={v}\n")
         fw.write(content)
 
-def fetch_hybrid_results(combo_dir, build_dir):
+def fetch_collection_results(combo_dir, build_dir, mode):
     """Fetch the result produced autonomously by meta server."""
     client = ssh_client(remote_server_host, remote_server_port, remote_server_user, remote_server_passwd)
     try:
         with client.open_sftp() as sftp:
+            with sftp.open(f'{build_dir}/remote_server/page_cost_files.txt', 'rb') as manifest:
+                for source in manifest.read().decode().splitlines():
+                    if source.startswith('ERROR\t'):
+                        raise RuntimeError(source)
+                    target = Path(combo_dir, Path(source).name)
+                    pending = target.with_suffix('.tsv.tmp')
+                    sftp.get(source, str(pending))
+                    pending.replace(target)
+            if mode != 'hybrid':
+                return
             with sftp.open(f'{build_dir}/remote_server/hybrid_reply.json') as source:
                 reply = json.load(source)
             atomic_json(Path(combo_dir, 'hybrid_reply.json'), reply)
@@ -1223,7 +1223,12 @@ def fetch_hybrid_results(combo_dir, build_dir):
                         if stat.S_ISDIR(entry.st_mode):
                             download(source, target)
                         elif stat.S_ISREG(entry.st_mode):
-                            sftp.get(source, str(target))
+                            if re.fullmatch(r'page_cost_[0-9]+_[a-z]+\.tsv', entry.filename):
+                                # The case root already contains this window. Preserve the old reader path.
+                                (local / 'page_costs.tsv').symlink_to(os.path.relpath(
+                                    Path(combo_dir, entry.filename), local))
+                            else:
+                                sftp.get(source, str(target))
                 download(reply['directory'], Path(combo_dir, 'hybrid'))
         if not reply.get('complete'):
             raise RuntimeError('Hybrid optimization failed: ' + reply.get('error', 'incomplete'))
@@ -1360,8 +1365,7 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     if thread_errors:
         raise RuntimeError(f"{combo_dir_name} mode={mode} failed: {'; '.join(thread_errors)}")
 
-    if mode == 'hybrid':
-        fetch_hybrid_results(combo_dir, build_dir)
+    fetch_collection_results(combo_dir, build_dir, mode)
     fetch_storage_stats(combo_dir, build_dir)
     storage_stats = read_kv(Path(combo_dir, 'storage', 'storage_timing_stats.txt'))
     if storage_stats.get('storage_prewarm_replay_policy') != prewarm_replay:
@@ -1712,7 +1716,7 @@ class BenchmarkPlan:
         BenchmarkPlan.set_state(root, case, mode, run_fingerprint, 'running')
         directory = BenchmarkPlan.result_path(root, case, mode)
         for pattern in (
-            'summary_human.txt', 'summary_matrix.txt', 'stats.log', 'hybrid_reply.json', 'hybrid/**/*.tsv',
+            'summary_human.txt', 'summary_matrix.txt', 'stats.log', 'page_cost_*.tsv', 'page_cost_*.tsv.tmp', 'hybrid_reply.json', 'hybrid/**/*.tsv',
             'hybrid/**/*.json', 'hybrid/**/complete', 'node*/result.txt',
             'node*/effective_config.json', 'node*/compute.out', 'node*/page_hold.tsv',
             'node*/page_cost.tsv', 'node*/page_cost_prewarm.tsv', 'node*/page_*.tsv.gz',
@@ -1820,7 +1824,7 @@ def prepare_compute_build(result_dir):
     """Refresh the benchmark host's compute executable before distributing it."""
     build = Path(workspace, 'build')
     configure_compute_build(build)
-    subprocess.run(['cmake', '--build', str(build), '--target', 'compute_server', 'storage_pool',
+    subprocess.run(['cmake', '--build', str(build), '--target', 'compute_server', 'storage_pool', 'remote_node',
                     '--parallel', '4'], check=True)
     binary = build / 'compute_server/compute_server'
     flags_file = build / 'compute_server/CMakeFiles/compute_server.dir/flags.make'

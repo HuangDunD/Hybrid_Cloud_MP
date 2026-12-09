@@ -17,7 +17,7 @@ enum PendingType {
 message PendingRequest {
     PageID page_id = 1;
     PendingType pending_type = 2;
-    sint32 dest_node_id = 4;   // 发送 Pending 的时候，同时通知对方需要向哪个节点推送数据
+    sint32 dest_node_id = 3;   // 发送 Pending 的时候，同时通知对方需要向哪个节点推送数据
 };
 
 message PendingResponse{}
@@ -45,7 +45,6 @@ message LockSuccessRequest{
     bool xlock_succeess = 2; // 1为排他锁加锁成功, 2为共享锁加锁成功
     bool is_newest = 3;             // 节点是否已持有最新数据，如果是，那么就不需要推送页面
     repeated sint32 dest_node_ids = 4; // 通知锁成功的时候，同时需要通知某个节点向别人推送数据页
-    reserved 5; // Removed statistics-only hold epoch.
 }
 
 message LockSuccessResponse{}
@@ -86,7 +85,7 @@ message DTX{
     uint64 seed = 1;
     uint64 tx_type = 2;
     uint64 is_partitioned = 3;
-    uint64 dtx_id = 5;  
+    uint64 dtx_id = 4;
 }
 
 message TransferDTXRequest{
@@ -121,14 +120,12 @@ message QueryTxnStatusRequest {
     uint64 start_ts = 1;
     PageID page = 2; // When present, request the cached pre-transaction image of this row.
     sint32 slot = 3;
-    reserved 4;
 }
 message QueryTxnStatusResponse {
     TxnState state = 1;
     uint64 commit_ts = 2;
-    reserved 4;
-    bytes before_image = 5;
     bool participant_commit = 3; // MIX can also lock rows that it never writes
+    bytes before_image = 4;
 }
 
 service ComputeNodeService {

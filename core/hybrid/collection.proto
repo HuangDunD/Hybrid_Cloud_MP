@@ -34,14 +34,15 @@ message PageCost {
     uint64 count = 4;
     uint64 total_ns = 5;
     uint64 log_wait_ns = 6;
+    uint64 local_lock_ns = 7;
+    uint64 log_wait_count = 8;
 }
 message Window { uint64 hybrid_collect_epoch_id = 1; uint64 rule_version = 2; }
 message Ack { bool ok = 1; string error = 2; }
 message ReadRequest {
     uint64 hybrid_collect_epoch_id = 1;
     uint64 transaction_cursor = 2;
-    reserved 3; // Removed hold cursor.
-    uint64 cost_cursor = 4;
+    uint64 cost_cursor = 3;
 }
 message ReadReply {
     bool ok = 1;
@@ -51,11 +52,10 @@ message ReadReply {
     uint64 start_ns = 5; // Node-local monotonic clock only.
     uint64 stop_ns = 6;
     repeated Transaction transactions = 7;
-    reserved 8, 11; // Removed holds and hold cursor.
-    repeated PageCost costs = 9;
-    uint64 transaction_cursor = 10;
-    uint64 cost_cursor = 12;
-    bool done = 13;
+    repeated PageCost costs = 8;
+    uint64 transaction_cursor = 9;
+    uint64 cost_cursor = 10;
+    bool done = 11;
 }
 service CollectionNode {
     rpc StartCollect(Window) returns (Ack);

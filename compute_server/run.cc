@@ -168,9 +168,7 @@ int main(int argc, char* argv[]) {
                 result_file << "mvcc_finished_participants=" << g_compute_server->MvccFinishedCount() << '\n';
             }
             g_compute_server->page_cost_model_.Dump(result_file);
-            std::ofstream page_costs("page_cost.tsv");
-            g_compute_server->get_node()->page_cost_stats_.DumpCosts(page_costs);
-            result_file << "stats_page_cost_collected=1\npage_cost_scope=hybrid_collection\n";
+            result_file << "page_cost_scope=hybrid_collection\n";
             if (SYSTEM_MODE == 1 || SYSTEM_MODE == 4) {
                 // Workers have crossed the finish barrier; unfinished holds stay open.
                 std::ofstream page_holds("page_hold.tsv");

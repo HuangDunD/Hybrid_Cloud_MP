@@ -14,10 +14,9 @@ message ItemID{
 // Fixed home Context of the transaction. Every participant request carries the
 // same home/local_id/snapshot_ts; a participant never re-Begins.
 message MvccContext {
-    reserved 1;
-    sint32 home = 2;
-    uint64 local_id = 3;
-    uint64 snapshot_ts = 4;
+    sint32 home = 1;
+    uint64 local_id = 2;
+    uint64 snapshot_ts = 3;
 }
 
 message GetDataItemRequest {
@@ -44,10 +43,9 @@ message GetDataItemResponse {
     bool not_found = 5;
     // Participant-side snapshot write conflict (newer committed version).
     bool mvcc_conflict = 6;
-    reserved 8; // RID stays at the participant
-    bool needs_creator_status = 9; // home checks the version on a participant status-cache miss
     bool undo_full = 7;  // append-only undo admission refused this write
-    sint32 observed_page_id = 10; // Telemetry only; 0 means unresolved. Not a routing RID.
+    bool needs_creator_status = 8; // home checks the version on a participant status-cache miss
+    sint32 observed_page_id = 9; // Telemetry only; 0 means unresolved. Not a routing RID.
 };
 
 message WriteDataItemRequest {
@@ -110,11 +108,10 @@ message CommitRequest {
     Kind kind = 5;
     TxnIdentity identity = 6;
     uint64 start_ts = 7;
-    reserved 8;
-    MvccContext mvcc = 9;
+    MvccContext mvcc = 8;
     // Per-item business tombstone, parallel to item_id/data.
-    repeated bool deleted = 10;
-    bool keys_only = 11; // single writer uses item_id.table_id/key
+    repeated bool deleted = 9;
+    bool keys_only = 10; // single writer uses item_id.table_id/key
 };
 
 message CommitResponse {

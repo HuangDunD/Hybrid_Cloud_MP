@@ -855,10 +855,6 @@ void Handler::GenThreads(std::string bench_name) {
     CHECK_EQ(socket_finish_client(global_meta_man->remote_server_nodes[0].ip,
         global_meta_man->remote_server_meta_port, false,
         [&] { compute_server->LogFlush(); }, [&] {
-          // Baseline for measured-only page-cost analysis; model history stays intact.
-          std::ofstream prewarm_costs("page_cost_prewarm.tsv");
-          compute_node->page_cost_stats_.DumpCosts(prewarm_costs);
-          prewarm_costs.close();
           ResetBenchmarkStats(compute_server);
           runtime.phase = benchmark_stats::Runtime::ResetWorkers;
           while (runtime.reset_done.load() < thread_num_per_machine) usleep(1000);

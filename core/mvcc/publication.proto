@@ -3,10 +3,9 @@ package mvcc_wire;
 option cc_generic_services = true;
 
 message Context {
-  reserved 1;
-  required uint32 home = 2;
-  required uint64 local_id = 3;
-  required uint64 snapshot_ts = 4;
+  required uint32 home = 1;
+  required uint64 local_id = 2;
+  required uint64 snapshot_ts = 3;
 }
 message ContextRequest {
   required uint32 protocol_version = 1;
@@ -15,9 +14,8 @@ message ContextRequest {
 message ContextReply { required bool active = 1; }
 message StatusRequest {
   required uint32 protocol_version = 1;
-  reserved 2;
-  required uint32 home = 3;
-  required uint64 local_id = 4;
+  required uint32 home = 2;
+  required uint64 local_id = 3;
 }
 message CreatorAtRequest {
   required StatusRequest creator = 1;

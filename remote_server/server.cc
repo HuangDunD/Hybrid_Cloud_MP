@@ -39,6 +39,12 @@ public:
         hybrid_collection_ = std::make_unique<hybrid::CollectionCoordinatorImpl>(compute_node_ips_, compute_node_ports_);
         const auto local_compute = compute_config.get("local_compute_node");
         hybrid_enabled_ = local_compute.get("hybrid_enabled").get_bool(false);
+        if (local_compute.get("txn_system").get_int64(-1) == 2) {
+            auto seconds = local_compute.get("page_cost_collect_seconds").get_int64(10);
+            CHECK_GE(seconds, 0);
+            CHECK_LE(seconds, 3600);
+            page_cost_seconds_ = seconds;
+        }
         const auto prewarm = local_compute.get("benchmark_prewarm_seconds");
         has_prewarm_ = (prewarm.is_int64() ? double(prewarm.get_int64()) : prewarm.get_double(10)) > 0;
         if (hybrid_enabled_) {
@@ -101,9 +107,21 @@ public:
 
     ~Server(){}
 
-    void StartHybrid() {
-        if (!hybrid_enabled_ || hybrid_thread_.joinable()) return;
+    void StartCollection() {
+        if ((!hybrid_enabled_ && !page_cost_seconds_) || hybrid_thread_.joinable()) return;
         hybrid_thread_ = std::thread([this] {
+            if (!hybrid_enabled_) {
+                hybrid::CollectRequest request;
+                hybrid::CollectReply reply;
+                request.set_seconds(page_cost_seconds_);
+                hybrid_collection_->Collect(nullptr, &request, &reply, nullptr);
+                if (!reply.complete()) {
+                    LOG(ERROR) << "Automatic page-cost collection failed: " << reply.error();
+                    std::ofstream files("page_cost_files.txt", std::ios::app);
+                    files << "ERROR\t" << reply.error() << '\n';
+                }
+                return;
+            }
             hybrid::OptimizeReply reply;
             hybrid_collection_->Optimize(hybrid_request_, reply);
             google::protobuf::util::JsonPrintOptions options;
@@ -117,12 +135,11 @@ public:
                       << " selected_pages=" << reply.selected_pages() << " error=" << reply.error();
         });
     }
-    void FinishHybrid() {
-        if (!hybrid_thread_.joinable()) return;
+    void FinishCollection() {
         // All coordinators finished the workload. End an unfinished window rather
         // than calibrating the remaining stages against an idle cluster.
         hybrid_collection_->WorkloadFinished();
-        hybrid_thread_.join();
+        if (hybrid_thread_.joinable()) hybrid_thread_.join();
     }
 
 public:
@@ -130,6 +147,7 @@ public:
     int meta_port_;
     std::vector<std::string> compute_node_ips_;
     std::vector<int> compute_node_ports_;
+    uint32_t page_cost_seconds_ = 0;
     bool hybrid_enabled_ = false, has_prewarm_ = true;
     hybrid::OptimizeRequest hybrid_request_;
     std::unique_ptr<hybrid::CollectionCoordinatorImpl> hybrid_collection_;
@@ -196,7 +214,7 @@ int socket_start_server(Server *server) {
     // 关闭套接字
     close(serverSocket);
 
-    if (!server->has_prewarm_) server->StartHybrid();
+    if (!server->has_prewarm_) server->StartCollection();
 
     return 0;
 }
@@ -265,10 +283,10 @@ int socket_finish_server(Server *server) {
                 CHECK_EQ(send(fd, "SYN-BEGIN", 9, 0), 9);
                 close(fd);
             }
-            server->StartHybrid();
+            server->StartCollection();
             continue;
         }
-        if (!drain_round) server->FinishHybrid();
+        if (!drain_round) server->FinishCollection();
         for (int socket : clientSockets) {
             send(socket, "SYN-FINISH", 10, 0);
             close(socket);

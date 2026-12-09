@@ -19,6 +19,21 @@ meta server：Collect(seconds)
     → 成功收齐后发布只读索引；Optimize 流程随后校准、搜索与发布 key 规则
 ```
 
+### 逐页成本文件
+
+纯 2PC（含 Cornus）在正式测量开始时由 Meta Server 自动采集。时长由
+`compute_node_config.json` 的 `local_compute_node.page_cost_collect_seconds` 控制，
+默认 10 秒，设为 0 可关闭自动窗口。短 case 到结束屏障时收尾，各节点的实际窗口长度见 `window_ns`。
+Hybrid 使用原有三个阶段的时长。两种模式共用同一个逐页导出器，压测脚本只归档已完成的窗口。
+
+- `<case>/2pc-cornus/page_cost_001.tsv`：该 case 的第一个窗口；后续 Collect 按请求顺序编号。
+- `<case>/hybrid/page_cost_001_baseline.tsv`、`page_cost_002_calibration.tsv`、
+  `page_cost_003_optimized.tsv`：三个阶段的结果。每次启动 Meta Server 重新编号。
+
+每行按窗口、请求节点、表、页、操作记录 `count`、`total_ns` 和 `us_per_call`。
+Lazy 权限申请另保留三项诊断：本地加锁累计耗时 `local_lock_ns`、转移日志累计等待时间 `log_wait_ns` 和实际发生日志等待的申请次数 `log_wait_count`。
+`node*/page_hold.tsv.gz` 继续记录页面持有期复用。旧窗口目录里的 `page_costs.tsv` 通过链接指向对应的逐页表。
+
 ### 三阶段流程（2026-12-05）
 
 脚本新增 `hybrid` 模式，内部复用 `SYSTEM_MODE=4` 的 MIX 执行／加锁／提交，
@@ -296,7 +311,7 @@ curl -H 'Content-Type: application/json' \
 | `nodes.tsv` | 节点本地开始／结束时间、未结束样本数及读取进度 |
 | `complete` | 成功收齐并写出后才生成；失败保留部分输出和 RPC 错误 |
 
-旧节点 `page_cost.tsv` 增加周期 ID，scope 改为 hybrid_collection；没有开启采集时其成本行为空。
+历史节点归档中的 `page_cost.tsv` 仍可读取。新运行的逐页成本见 case 下按窗口编号的表。
 `page_hold.tsv` 普通本地持有访问监控仍保留；优化采集不再导出释放样本。
 采集不限制事务自身运行时间；长事务会使本轮收尾延长，可通过节点 ReadCollected 查看 pending。
 节点暂存的是全量短窗口数据，空间随事务／访问数增长，目前未实现压缩或容量限流。

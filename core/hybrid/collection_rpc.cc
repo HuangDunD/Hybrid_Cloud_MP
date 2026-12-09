@@ -6,6 +6,8 @@
 #include <bthread/bthread.h>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 
 namespace hybrid {
 void CollectionNodeImpl::StartCollect(google::protobuf::RpcController*, const Window* request,
@@ -38,6 +40,8 @@ void CollectionNodeImpl::InstallRules(google::protobuf::RpcController*, const Ru
 
 CollectionCoordinatorImpl::CollectionCoordinatorImpl(const std::vector<std::string>& hosts,
                                                      const std::vector<int>& ports) {
+    std::ofstream files("page_cost_files.txt", std::ios::trunc);
+    CHECK(files.good());
     for (size_t i = 0; i < hosts.size(); ++i) {
         auto channel = std::make_unique<brpc::Channel>();
         brpc::ChannelOptions options;
@@ -58,6 +62,7 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
     brpc::ClosureGuard guard(done);
     std::unique_lock<bthread::Mutex> lock(control_, std::try_to_lock);
     if (!lock.owns_lock()) { reply->set_error("another collection is running"); return; }
+    if (workload_finished_) { reply->set_error("workload already finished"); return; }
     if (!request->seconds() || request->seconds() > 3600) {
         reply->set_error("seconds must be in [1, 3600]"); return;
     }
@@ -80,13 +85,19 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
     std::filesystem::create_directory(directory, error);
     if (error) { reply->set_error(error.message()); return; }
     reply->set_directory(std::filesystem::absolute(directory).string());
+    std::ostringstream name;
+    name << "page_cost_" << std::setw(3) << std::setfill('0') << ++window_number_;
+    if (!output_directory.empty()) name << '_' << std::filesystem::path(directory).filename().string();
+    const auto page_file = std::filesystem::absolute(directory) / (name.str() + ".tsv");
+    const auto pending = page_file.string() + ".tmp";
     std::ofstream tx(directory + "/transactions.tsv"), access(directory + "/accesses.tsv"),
-        costs(directory + "/page_costs.tsv"),
+        costs(pending),
         status(directory + "/nodes.tsv");
     if (!tx || !access || !costs || !status) { reply->set_error("cannot create collection files"); return; }
     tx << "hybrid_collect_epoch_id\thome\ttxn\tmode\tprotocol\tcommitted\tcomplete\texecute_ns\tcommit_ns\tabort_ns\ttotal_ns\twriters\trule_version\n";
     access << "hybrid_collect_epoch_id\thome\ttxn\ttable\tkey\tpage\texecutor\treads\twrites\tchanged\n";
-    costs << "hybrid_collect_epoch_id\tnode\ttable\tpage\toperation\tcount\ttotal_ns\tlog_wait_ns\n";
+    costs << "hybrid_collect_epoch_id\tnode\ttable\tpage\toperation\tcount\ttotal_ns\tlog_wait_ns\tus_per_call\tlocal_lock_ns\tlog_wait_count\twindow_ns\n";
+    costs << std::setprecision(12);
     status << "hybrid_collect_epoch_id\tnode\tstart_ns\tstop_ns\tpending\tdone\n";
     auto command = [&](size_t node, bool start) {
         CollectionNode_Stub stub(nodes_[node].get());
@@ -116,7 +127,10 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
     bool stopped = true;
     for (size_t n = 0; n < nodes_.size(); ++n) if (!command(n, false)) stopped = false;
     if (!stopped) return;
-    if (workload_finished_ || (controller && controller->IsCanceled())) {
+    // Standalone collection may cover a short benchmark up to its finish barrier.
+    // Hybrid optimization requires full windows for its cost comparisons.
+    const bool require_full_window = !output_directory.empty();
+    if ((require_full_window && workload_finished_) || (controller && controller->IsCanceled())) {
         reply->set_error("workload ended or collection canceled before the window completed"); return;
     }
 
@@ -149,7 +163,10 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
                     << '\t' << a.reads() << '\t' << a.writes() << '\t' << a.changed() << '\n';
             }
             for (const auto& c : rows.costs()) costs << id << '\t' << n << '\t' << c.table_id() << '\t' << c.page_id()
-                << '\t' << c.operation() << '\t' << c.count() << '\t' << c.total_ns() << '\t' << c.log_wait_ns() << '\n';
+                << '\t' << c.operation() << '\t' << c.count() << '\t' << c.total_ns() << '\t' << c.log_wait_ns()
+                << '\t' << (c.count() ? double(c.total_ns()) / c.count() / 1000 : 0)
+                << '\t' << c.local_lock_ns() << '\t' << c.log_wait_count()
+                << '\t' << rows.stop_ns() - rows.start_ns() << '\n';
             index->Append(n, rows);
             progress |= rows.transactions_size() || rows.costs_size();
             cursors[n].set_transaction_cursor(rows.transaction_cursor());
@@ -158,14 +175,23 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
                    << '\t' << rows.pending_transactions() << '\t' << rows.done() << '\n';
             if (rows.done()) { finished[n] = true; --remaining; }
         }
-        if (workload_finished_ || (controller && controller->IsCanceled())) {
+        if ((require_full_window && workload_finished_) || (controller && controller->IsCanceled())) {
             reply->set_error("workload ended or collection read canceled; partial output retained"); return;
         }
         if (!progress && remaining) bthread_usleep(200000);
     }
-    tx.flush(); access.flush(); costs.flush(); status.flush();
+    tx.close(); access.close(); costs.close(); status.close();
     if (!tx || !access || !costs || !status) { reply->set_error("collection output write failed"); return; }
     if (incomplete_transaction) { reply->set_error("an observed transaction was discarded without a terminal result"); return; }
+    std::filesystem::rename(pending, page_file, error);
+    if (error) { reply->set_error(error.message()); return; }
+    // Keep the existing Collect RPC directory readable by earlier tools.
+    std::filesystem::create_symlink(page_file.filename(), directory + "/page_costs.tsv", error);
+    if (error) { reply->set_error(error.message()); return; }
+    std::ofstream files("page_cost_files.txt", std::ios::app);
+    files << page_file.string() << '\n';
+    files.close();
+    if (!files) { reply->set_error("cannot register completed page-cost output"); return; }
     std::ofstream manifest(directory + "/complete");
     manifest << id << '\n'; manifest.close();
     reply->set_complete(bool(manifest));

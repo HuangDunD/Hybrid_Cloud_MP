@@ -808,7 +808,7 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         if any(n.get("page_cost_scope") == "model_history_including_prewarm" for n in nodes):
             sections.append("page_hold_stats / page_cost.tsv / page_hold.tsv: model history includes prewarm; performance statistics exclude prewarm.")
         if any(n.get("page_cost_scope") == "hybrid_collection" for n in nodes):
-            sections.append("page_hold_stats / page_hold.tsv include prewarm; page_cost.tsv covers only the Hybrid collection window; performance statistics exclude prewarm.")
+            sections.append("Page hold statistics include prewarm. Page costs cover their collection window. Performance statistics exclude prewarm.")
         completed = total(cluster, "stats_page_hold_completed_count")
         completed_accesses = total(cluster, "stats_page_hold_completed_accesses")
         active = total(cluster, "stats_page_hold_active_count")

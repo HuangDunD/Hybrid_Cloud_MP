@@ -12,6 +12,7 @@
     "generate_log": 1,
     "cornus_prepare_commit": 0,
     "benchmark_run_mode": "time",
+    "page_cost_collect_seconds": 10,
     "benchmark_run_seconds": 20,
     "benchmark_prewarm_seconds": 10,
     "benchmark_preload_pages": true
