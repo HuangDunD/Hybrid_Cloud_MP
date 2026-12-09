@@ -1096,6 +1096,8 @@ try:
     # 16. Controlled capacity: a new write transaction is refused once the
     # page budget is exhausted; an in-flight transaction keeps its reserved
     # page and can finish, and no old undo page is overwritten.
+    # Force the next physical append to allocate the last budgeted page.
+    n0.cmd('CLEAR_UNDO'); n1.cmd('CLEAR_UNDO')
     before0 = stats(n0); before1 = stats(n1)
     rejects_before = before0['capacity_rejects'] + before1['capacity_rejects']
     # Leave exactly one admission slot, then let the in-flight transaction take
@@ -1130,6 +1132,8 @@ try:
     if a.mode == 4:
         # Capacity is shared by the Lazy leg; an existing page may continue,
         # a fresh Lazy transaction is refused without allocating or overwriting.
+        # Force the next physical append to allocate the last budgeted page.
+        n0.cmd('CLEAR_UNDO'); n1.cmd('CLEAR_UNDO')
         before0 = stats(n0); before1 = stats(n1)
         rejects_before = before0['capacity_rejects'] + before1['capacity_rejects']
         n0.cmd(f'UNDO_CAPACITY {max(1, before0["undo_pages"] + 1)}')

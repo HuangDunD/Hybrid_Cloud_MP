@@ -23,7 +23,9 @@ Redo::Redo() {
     log_type_ = LogType::UNDO_PAGE;
     log_tot_len_ = LOG_HEADER_SIZE + kCompactFixed + 8;
 }
-Redo::Redo(Operation op, PageKey key, mvcc::TxnId txn, uint64_t previous, uint32_t index, Record r) : Redo() {
+Redo::Redo(Operation op, PageKey key, mvcc::TxnId txn, uint64_t previous, uint32_t index, Record r, bool shared_page) : Redo() {
+    shared = shared_page;
+    CHECK(!shared || HasRecord(op));
     operation = op;
     page = std::move(key);
     segment = std::move(txn);
@@ -44,7 +46,7 @@ std::string Redo::Payload() const {
     CHECK(HasRecord(operation) || operation == Operation::Initialize || operation == Operation::Seal);
     std::string out(legacy_encoding_ ? kLegacyFixed : kCompactFixed, '\0');
     size_t pos = 0;
-    Put(&out[pos], legacy_encoding_ ? kFormat : kCompactRedo, 4);
+    Put(&out[pos], shared ? kSharedPageFormat : (legacy_encoding_ ? kFormat : kCompactRedo), 4);
     pos += 4;
     Put(&out[pos], uint32_t(operation), 4);
     pos += 4;
@@ -94,11 +96,13 @@ void Redo::Decode(const char* src, size_t size) {
     log_tot_len_ = length;
     size_t pos = LOG_HEADER_SIZE;
     const auto format = Get(src + pos, 4);
-    CHECK(format == kFormat || format == kCompactRedo);
+    shared = format == kSharedPageFormat;
+    CHECK(shared || format == kFormat || format == kCompactRedo);
     legacy_encoding_ = format == kFormat;
     CHECK(!legacy_encoding_ || size >= LOG_HEADER_SIZE + kLegacyFixed + 8);
     pos += 4;
     operation = Operation(Get(src + pos, 4));
+    CHECK(!shared || HasRecord(operation));
     pos += 4;
     if (legacy_encoding_) {
         CHECK(operation != Operation::FirstAppend);
@@ -146,12 +150,12 @@ void Redo::Apply(PageBytes& bytes, bool exists) const {
     if (!exists) {
         CHECK((operation == Operation::Initialize || operation == Operation::FirstAppend) &&
               prev_lsn_ == 0 && slot == 0);
-        bytes = Initialize(page, segment, lsn_);
-        if (operation == Operation::FirstAppend) Append(bytes, 0, record, 0, lsn_);
+        bytes = Initialize(page, segment, lsn_, shared);
+        if (operation == Operation::FirstAppend) Append(bytes, 0, record, 0, lsn_, shared ? &segment : nullptr);
         return;
     }
     const auto h = Inspect(bytes);
-    CHECK(h.key == page && h.segment == segment);
+    CHECK(h.key == page && h.shared == shared && (shared || h.segment == segment));
     if (h.lsn >= lsn_) {
         switch (operation) {
             case Operation::Initialize:
@@ -161,7 +165,7 @@ void Redo::Apply(PageBytes& bytes, bool exists) const {
                 CHECK(h.init_lsn == lsn_ && slot == 0 && prev_lsn_ == 0);
                 [[fallthrough]];
             case Operation::Append:
-                CheckAppendReplay(bytes, slot, record, prev_lsn_, lsn_);
+                CheckAppendReplay(bytes, slot, record, prev_lsn_, lsn_, &segment);
                 break;
             case Operation::Seal:
                 CHECK(h.seal_lsn == lsn_ && h.seal_previous == prev_lsn_);
@@ -174,7 +178,7 @@ void Redo::Apply(PageBytes& bytes, bool exists) const {
     CHECK(h.lsn == prev_lsn_) << "undo page predecessor not replayed";
     switch (operation) {
         case Operation::Append:
-            Append(bytes, slot, record, prev_lsn_, lsn_);
+            Append(bytes, slot, record, prev_lsn_, lsn_, shared ? &segment : nullptr);
             break;
         case Operation::Seal:
             Seal(bytes, prev_lsn_, lsn_);

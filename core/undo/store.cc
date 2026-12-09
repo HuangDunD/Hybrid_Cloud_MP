@@ -141,8 +141,8 @@ bool Store::Ready(const Ref& ref, const RowId& row, const mvcc::TxnId& creator,
         state->loaded = true;
         if (state->lsn < ref.lsn) return false;
     }
-    CHECK(exists && header.segment == creator) << "undo missing or belongs to a different creator";
-    const auto record = undo::Read(bytes, ref, row);
+    CHECK(exists) << "undo missing";
+    const auto record = undo::Read(bytes, ref, row, &creator);
     record.CheckSuccessor(successor);
     return true;
 }

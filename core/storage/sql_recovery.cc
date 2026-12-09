@@ -33,6 +33,8 @@ void SqlRecovery::Observe(const LogRecord& log) {
         CHECK(redo.page.epoch == epoch_ && redo.segment == (mvcc::TxnId{home, tid}) && !ended_.count(id));
         writer.max_page = std::max(writer.max_page, redo.page.number);
         auto& changes = changes_[id];
+        // Only legacy private pages require a Seal before their transaction ends.
+        if (redo.shared) return;
         if (redo.operation == undo::Operation::Initialize || redo.operation == undo::Operation::FirstAppend)
             CHECK(changes.pages.insert(redo.page.number).second);
         else if (redo.operation == undo::Operation::Seal)

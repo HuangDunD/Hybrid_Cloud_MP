@@ -32,7 +32,7 @@ bool Manager::AdmitNewWrite(const mvcc::Context& context, std::optional<WriteAdd
     std::lock_guard<bthread::Mutex> lock(segment->mutex);
     CHECK(!segment->finished);
     if (slot && segment->write_slots.count(*slot)) return true;
-    const bool first = !segment->page && !segment->admitted;
+    const bool first = segment->tail.empty() && !segment->admitted;
     if (!slot && !first) return true;
     std::lock_guard<std::mutex> capacity(capacity_mutex_);
     const auto budget = max_pages_.load();
@@ -131,7 +131,7 @@ void Manager::DumpAppendStats(std::ostream& out) const {
     }
 }
 
-uint64_t Manager::Apply(Redo redo, PageBytes& bytes, Page* frame, bool exists, AppendTimer* timer) {
+uint64_t Manager::Apply(Redo redo, AppendPage& page, Page* frame, AppendTimer* timer) {
     CHECK(redo.page.writer == node_ && redo.page.epoch == epoch_);
     CHECK(frame->get_page_id().table_id == UNDO_TABLE_ID &&
           frame->get_page_id().page_no == PageNumber(redo.page));
@@ -139,9 +139,8 @@ uint64_t Manager::Apply(Redo redo, PageBytes& bytes, Page* frame, bool exists, A
     const uint64_t lsn = wal_.enqueue(std::make_unique<Redo>(redo));
     const auto enqueued = benchmark_stats::NowNs();
     CHECK(lsn > redo.prev_lsn_);
-    redo.lsn_ = lsn;
-    redo.Apply(bytes, exists);
-    memcpy(frame->get_data(), bytes.data(), PAGE_SIZE);
+    page.Apply(redo.segment, redo.record, redo.slot, redo.prev_lsn_, lsn);
+    memcpy(frame->get_data(), page.image().data(), PAGE_SIZE);
     frame->set_dirty(true);  // normal Lazy eviction/push waits for this page's WAL
     const auto applied = benchmark_stats::NowNs();
     if (timer) {
@@ -165,9 +164,16 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
     CHECK(old.previous.empty() || old.previous.page.epoch == epoch_);
     Record record{segment->sequence + 1, segment->tail, old};
     if (successor) record.CompactFor(*successor);
-    timer.path = segment->page ? Existing : First;
     for (;;) {
-        const bool create = !segment->page;
+        std::unique_ptr<AppendPage> page;
+        {
+            std::lock_guard<std::mutex> guard(append_pages_mutex_);
+            if (!append_pages_.empty()) {
+                page = std::move(append_pages_.back());
+                append_pages_.pop_back();
+            }
+        }
+        const bool create = !page;
         if (create) {
             std::lock_guard<std::mutex> capacity(capacity_mutex_);
             if (segment->page_credits) {
@@ -177,51 +183,58 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
                 ++capacity_rejects_;
                 timer.path = Rejected;
                 timer.End(Prepare);
-                return {};  // no new main-row reference or transaction tail was installed
+                return {};
             }
             if (segment->admitted) {
                 segment->admitted = false;
                 --admitted_without_page_;
             }
             const auto number = ++next_page_;
-            CHECK(number > 0 && number <= UINT32_MAX);
-            segment->page = PageKey{PageKind::Undo, epoch_, node_, uint32_t(number), 1};
-            (void)PageNumber(*segment->page);  // enforce the shared page-ID boundary
+            page = std::make_unique<AppendPage>(PageKey{PageKind::Undo, epoch_, node_, uint32_t(number), 1});
         }
-        const auto key = *segment->page;
         timer.End(Prepare);
-        Page* frame = access_.FetchUndoPage(key, true, create);
-        if (create) timer.End(Fetch);
-        // Existing pages are copied in full. FirstAppend initializes the full image.
-        PageBytes bytes;
-        uint64_t previous = 0;
-        uint32_t slot = 0;
+        const auto& key = page->header().key;
+        Page* frame = create ? access_.FetchUndoPage(key, true, true)
+                             : access_.TryFetchLocalUndoPage(key);
+        timer.End(Fetch);
+        if (!frame) {
+            CHECK(!create);
+            continue;
+        }
+        const auto previous = page->header().lsn;
+        const auto slot = page->header().count;
         if (!create) {
-            memcpy(bytes.data(), frame->get_data(), PAGE_SIZE);
-            const auto h = Inspect(bytes);
-            CHECK(h.key == key && h.segment == txn && !h.seal_lsn);
-            timer.End(Fetch);
-            if (!Fits(bytes, record)) {
+            // Only the cursor holder can append, and local X pins this frame.
+            // Check even the unused bytes and checksum before reusing metadata.
+            CHECK(memcmp(frame->get_data(), page->image().data(), PAGE_SIZE) == 0)
+                << "resident undo page changed since the last writer append";
+            if (!page->Fits(record)) {
                 timer.path = Rollover;
                 timer.End(Fit);
-                Apply(Redo(Operation::Seal, key, txn, h.lsn), bytes, frame, true, &timer);
-                timer.End(Other);
                 access_.ReleaseUndoPage(key, true);
                 timer.End(Release);
-                segment->page.reset();
                 continue;
             }
-            previous = h.lsn;
-            slot = h.count;
         }
+        if (!create) timer.path = Existing;
+        else if (timer.path != Rollover) timer.path = First;
         timer.End(create ? Other : Fit);
         const auto op = create ? Operation::FirstAppend : Operation::Append;
-        const auto lsn = Apply(Redo(op, key, txn, previous, slot, record), bytes, frame, !create, &timer);
+        const auto lsn = Apply(Redo(op, key, txn, previous, slot, record, true), *page, frame, &timer);
         timer.End(Other);
         access_.ReleaseUndoPage(key, true);
         timer.End(Release);
+        if (segment->admitted) {
+            std::lock_guard<std::mutex> capacity(capacity_mutex_);
+            segment->admitted = false;
+            --admitted_without_page_;
+        }
         segment->sequence = record.sequence;
         segment->tail = {key, slot, 1, lsn};
+        {
+            std::lock_guard<std::mutex> guard(append_pages_mutex_);
+            append_pages_.push_back(std::move(page));
+        }
         return segment->tail;
     }
 }
@@ -233,7 +246,6 @@ void Manager::Finish(const mvcc::TxnId& txn) {
         if (it == segments_.end()) return; // Already finished.
         segment = it->second;
     }
-    OpTimer timer{benchmark_stats::NowNs(), seal_ns_, seal_count_};
     std::lock_guard<bthread::Mutex> lock(segment->mutex);
     if (segment->finished) return;
     if (segment->page_credits || segment->admitted) {
@@ -247,16 +259,6 @@ void Manager::Finish(const mvcc::TxnId& txn) {
         }
     }
     segment->write_slots.clear();
-    if (segment->page) {
-        const auto key = *segment->page;
-        Page* frame = access_.FetchUndoPage(key, true);
-        PageBytes bytes;
-        memcpy(bytes.data(), frame->get_data(), PAGE_SIZE);
-        const auto h = Inspect(bytes);
-        CHECK(h.key == key && h.segment == txn);
-        Apply(Redo(Operation::Seal, key, txn, h.lsn), bytes, frame, true);
-        access_.ReleaseUndoPage(key, true);
-    }
     segment->finished = true;
     std::lock_guard<std::mutex> guard(mutex_);
     segments_.erase(txn);
@@ -281,8 +283,7 @@ Record Manager::ReadRollback(const Ref& ref, const mvcc::TxnId& txn, uint64_t se
     OpTimer timer{benchmark_stats::NowNs(), read_ns_, read_count_};
     CHECK(ref.page.writer == node_);
     auto bytes = LoadRef(ref);
-    CHECK(Inspect(bytes).segment == txn);
-    auto record = ReadRecord(bytes, ref);
+    auto record = ReadRecord(bytes, ref, &txn);
     CHECK(record.sequence == sequence);
     return record;
 }

@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <vector>
 #include "mvcc/protocol.h"
 #include "common.h"
 
@@ -64,6 +65,7 @@ struct Record {
     void CheckSuccessor(std::string_view successor) const;
     RowImage RestorePrevious(const RowImage& successor, const Ref& ref) const;
 };
+constexpr uint32_t kSharedPageFormat = 5;
 constexpr size_t kKeyBytes = 40;
 constexpr size_t kRefBytes = kKeyBytes + 4 + 4 + 8;
 constexpr size_t kTxnBytes = 4 + 8;
@@ -105,23 +107,41 @@ uint64_t Checksum(std::string_view bytes);
 
 struct Header {
     PageKey key;
-    mvcc::TxnId segment;
+    mvcc::TxnId segment; // Legacy page owner, or owner of slot zero on a shared page.
     uint64_t init_lsn = 0;
     uint64_t lsn = 0;
     uint64_t seal_lsn = 0;
     uint64_t seal_previous = 0;
     uint32_t used = kPageHeaderBytes;
     uint32_t count = 0;
+    bool shared = false; // Per-slot transaction identity after slot zero.
+};
+// Only for a writer's newly allocated, still-appendable pages. The exact
+// installed image travels with the cursor across workers, never across boots.
+class AppendPage {
+public:
+    explicit AppendPage(PageKey key);
+    const Header& header() const { return header_; }
+    const PageBytes& image() const { return image_; }
+    bool Fits(const Record&) const;
+    void Apply(const mvcc::TxnId&, const Record&, uint32_t slot, uint64_t previous, uint64_t lsn);
+
+private:
+    struct Slot { mvcc::TxnId owner; uint64_t lsn, sequence; };
+    Header header_;
+    PageBytes image_{};
+    std::vector<Slot> slots_;
 };
 Header Inspect(const PageBytes& bytes);
-PageBytes Initialize(const PageKey& key, const mvcc::TxnId& segment, uint64_t lsn);
+PageBytes Initialize(const PageKey& key, const mvcc::TxnId& segment, uint64_t lsn, bool shared = false);
 bool Fits(const PageBytes& page, const Record& record);
 // Apply only while holding X permission. Replay uses these same bounded codecs.
-void Append(PageBytes& page, uint32_t slot, const Record& record, uint64_t previous, uint64_t lsn);
+void Append(PageBytes& page, uint32_t slot, const Record& record, uint64_t previous, uint64_t lsn,
+            const mvcc::TxnId* owner = nullptr);
 void Seal(PageBytes& page, uint64_t previous, uint64_t lsn);
-Record ReadRecord(const PageBytes& bytes, const Ref& ref);
-Record Read(const PageBytes& bytes, const Ref& ref, const RowId& expected);
+Record ReadRecord(const PageBytes& bytes, const Ref& ref, const mvcc::TxnId* owner = nullptr);
+Record Read(const PageBytes& bytes, const Ref& ref, const RowId& expected, const mvcc::TxnId* owner = nullptr);
 void CheckInitializeReplay(const PageBytes& page, uint64_t lsn);
 void CheckAppendReplay(const PageBytes& page, uint32_t slot, const Record& record, uint64_t previous,
-                       uint64_t lsn);
+                       uint64_t lsn, const mvcc::TxnId* owner = nullptr);
 }  // namespace undo

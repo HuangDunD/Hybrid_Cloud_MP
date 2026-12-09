@@ -14,6 +14,7 @@
 using namespace mvcc;
 namespace {
 struct NullPages final : undo::PageAccess {
+    Page* TryFetchLocalUndoPage(const undo::PageKey&) override { std::abort(); }
     Page* FetchUndoPage(const undo::PageKey&, bool, bool) override { CHECK(false); return nullptr; }
     void ReleaseUndoPage(const undo::PageKey&, bool) override { CHECK(false); }
     void ClearUndoCache() override {}

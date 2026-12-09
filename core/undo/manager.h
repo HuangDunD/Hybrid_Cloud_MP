@@ -9,6 +9,7 @@
 #include <optional>
 #include <tuple>
 #include <variant>
+#include <vector>
 #include <bthread/mutex.h>
 #include "base/page.h"
 #include "undo/redo.h"
@@ -25,6 +26,7 @@ public:
     // The returned frame remains protected until ReleaseUndoPage. The caller
     // must inspect the snapshot and check its key before using an existing page.
     virtual Page* FetchUndoPage(const PageKey&, bool exclusive, bool create = false) = 0;
+    virtual Page* TryFetchLocalUndoPage(const PageKey&) = 0;
     virtual void ReleaseUndoPage(const PageKey&, bool exclusive) = 0;
     virtual void ClearUndoCache() = 0;
 };
@@ -36,7 +38,7 @@ public:
             uint64_t max_pages = 0, uint32_t recovered_pages = 0);
     Ref Append(const mvcc::TxnId& txn, const RowImage& old,
                std::optional<std::string_view> successor = std::nullopt);
-    void Finish(const mvcc::TxnId& txn);  // seals the local subsegment; does not commit/abort
+    void Finish(const mvcc::TxnId& txn);  // releases transaction-local chain and reservations
     Record Read(const Ref& ref, const RowId& expected);
     Record ReadRollback(const Ref& ref, const mvcc::TxnId& txn, uint64_t sequence);
     void ClearCache();
@@ -65,8 +67,9 @@ public:
     uint64_t AppendNs() const { return append_ns_.load(); }
     uint64_t ReadCount() const { return read_count_.load(); }
     uint64_t ReadNs() const { return read_ns_.load(); }
-    uint64_t SealCount() const { return seal_count_.load(); }
-    uint64_t SealNs() const { return seal_ns_.load(); }
+    // Kept for compatibility with historical benchmark reports.
+    uint64_t SealCount() const { return 0; }
+    uint64_t SealNs() const { return 0; }
     void DumpAppendStats(std::ostream&) const;
     void ResetBenchmarkStats() {
         for (auto& paths : append_stats_)
@@ -79,8 +82,6 @@ public:
         append_ns_ = 0;
         read_count_ = 0;
         read_ns_ = 0;
-        seal_count_ = 0;
-        seal_ns_ = 0;
     }
 
 private:
@@ -89,7 +90,6 @@ private:
         explicit Segment(mvcc::Context c) : context(std::move(c)) {}
         bthread::Mutex mutex;
         const mvcc::Context context;
-        std::optional<PageKey> page;
         uint64_t sequence = 0;
         Ref tail;
         bool finished = false;
@@ -109,7 +109,7 @@ private:
     // Spread writes across cache lines instead of serializing all workers on each part.
     std::array<std::array<AppendStats, Paths>, 32> append_stats_{};
     struct AppendTimer;
-    uint64_t Apply(Redo redo, PageBytes& bytes, Page* frame, bool exists,
+    uint64_t Apply(Redo redo, AppendPage& page, Page* frame,
                    AppendTimer* timer = nullptr);
     const std::string epoch_;
     const uint32_t node_;
@@ -122,7 +122,10 @@ private:
     std::atomic<uint64_t> capacity_rejects_{0};
     std::atomic<uint64_t> append_count_{0}, append_ns_{0};
     std::atomic<uint64_t> read_count_{0}, read_ns_{0};
-    std::atomic<uint64_t> seal_count_{0}, seal_ns_{0};
+    // Checked out under this mutex, then visited through the local X fast path.
+    // The pool starts empty after recovery; historical pages are never reopened.
+    std::mutex append_pages_mutex_;
+    std::vector<std::unique_ptr<AppendPage>> append_pages_;
     std::mutex capacity_mutex_;
     uint64_t reserved_pages_ = 0;  // protected by capacity_mutex_
     std::mutex mutex_;

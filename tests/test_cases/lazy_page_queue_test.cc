@@ -39,6 +39,25 @@ bool Release(LRLocalPageLock& page, bool write) {
     return remote != 0;
 }
 
+void LocalAppendPermission() {
+    LRLocalPageLock page(0);
+    CHECK(!page.TryLockExclusiveLocal());
+    CHECK(page.LockExclusive());
+    page.LockRemoteOK(0);
+    CHECK(!page.TryLockExclusiveLocal());
+    CHECK(!Release(page, true));
+    CHECK(page.TryLockExclusiveLocal());
+    CHECK(!Release(page, true));
+    CHECK(page.Pending(0, true) == 2);
+    page.BeginHandoff();
+    page.FinishHandoff();
+    CHECK(!page.TryLockExclusiveLocal());
+    CHECK(page.LockShared());
+    page.LockRemoteOK(0);
+    CHECK(!Release(page, false));
+    CHECK(!page.TryLockExclusiveLocal());
+}
+
 void LocalAndRemote(Worker& worker, bool fifo) {
     lazy_fifo_recall = fifo;
     LRLocalPageLock page(0);
@@ -230,6 +249,7 @@ void ManagerReaderBatch() {
 int main() {
     EnableFatalChecks();
     CHECK(hybrid::Local().Start(1));
+    LocalAppendPermission();
     Worker worker;
     for (int i = 0; i < 20; ++i) {
         LocalAndRemote(worker, true);

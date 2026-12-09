@@ -1285,6 +1285,19 @@ Page* ComputeServer::FetchUndoPage(const undo::PageKey& key, bool exclusive, boo
     return page;
 }
 
+Page* ComputeServer::TryFetchLocalUndoPage(const undo::PageKey& key) {
+    CHECK(key.writer == uint32_t(node_->getNodeID()) && key.epoch == Mvcc().Epoch());
+    const auto number = undo::PageNumber(key);
+    const auto start = benchmark_stats::NowNs();
+    if (!node_->getLazyPageLockTable(UNDO_TABLE_ID)->GetLock(number)->TryLockExclusiveLocal())
+        return nullptr;
+    auto* page = node_->fetch_page(UNDO_TABLE_ID, number);
+    CHECK(page && page->get_page_id().page_no == number);
+    undo_fetch_count_.fetch_add(1, std::memory_order_relaxed);
+    undo_fetch_ns_.fetch_add(benchmark_stats::NowNs() - start, std::memory_order_relaxed);
+    return page;
+}
+
 void ComputeServer::ReleaseUndoPage(const undo::PageKey& key, bool exclusive) {
     CHECK(key.epoch == Mvcc().Epoch());
     const auto number = undo::PageNumber(key);

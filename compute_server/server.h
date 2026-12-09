@@ -247,6 +247,7 @@ public:
     }
 
     Page* FetchUndoPage(const undo::PageKey&, bool exclusive, bool create = false) override;
+    Page* TryFetchLocalUndoPage(const undo::PageKey&) override;
     void ReleaseUndoPage(const undo::PageKey&, bool exclusive) override;
     void ClearUndoCache() override;
     uint64_t UndoEvictions() const { return undo_evictions_.load(); }

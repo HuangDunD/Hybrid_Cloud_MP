@@ -20,8 +20,7 @@ static undo::RowImage Previous(const undo::RowImage& current) {
     const auto& ref = current.previous;
     CHECK(!ref.empty());
     const auto page = ReadPage(undo::SpaceFile(ref.page), ref.page.number);
-    CHECK(undo::Inspect(page).segment == current.version.creator);
-    return undo::Read(page, ref, current.id).RestorePrevious(current, ref);
+    return undo::Read(page, ref, current.id, &current.version.creator).RestorePrevious(current, ref);
 }
 
 // Read the actual decision IDs independently of the recovered TIT. Also check

@@ -8,7 +8,7 @@ class Redo final : public LogRecord {
 public:
     Redo();
     Redo(Operation operation, PageKey page, mvcc::TxnId segment, uint64_t previous, uint32_t slot = 0,
-         Record record = {});
+         Record record = {}, bool shared = false);
     void serialize(char* dest) const override;
     void deserialize(const char* src) override;
     void Decode(const char* src, size_t size);
@@ -19,6 +19,7 @@ public:
     mvcc::TxnId segment;
     uint32_t slot = 0;
     Record record;
+    bool shared = false;
 
 private:
     // Preserve the original wire image when checking duplicate records.

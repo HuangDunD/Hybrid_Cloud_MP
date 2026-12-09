@@ -178,6 +178,15 @@ public:
         return fn();
     }
 
+    // Reserve a normal local X visit atomically with the permission check.
+    // A recall, eviction or competing visit retires this optional append target.
+    bool TryLockExclusiveLocal() {
+        return TryWithExclusiveLocal([&] {
+            Reserve(true);
+            return true;
+        });
+    }
+
     LRLocalPageLock(page_id_t pid, page_cost::PageCostStats* stats = nullptr, int table = -1)
         : cost_stats_(stats), stats_table_id_(table) {
         page_id = pid;

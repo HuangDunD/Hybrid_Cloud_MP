@@ -604,20 +604,88 @@ void CheckPinnedFrameWait(bool drop) {
     CHECK(pending.get() == (drop ? PageId{} : resident));
 }
 
-void CheckLastUndoPage() {
-    struct Pages final : undo::PageAccess {
-        BufferPool pool{1};
-        Page* FetchUndoPage(const undo::PageKey& key, bool, bool create) override {
-            const PageId id{UNDO_TABLE_ID, undo::PageNumber(key)};
-            if (!create) return pool.fetch_page(id);
-            undo::PageBytes zero{};
-            frame_id_t frame = INVALID_FRAME_ID;
-            CHECK(pool.checkIfDirectlyPutInBuffer(id, frame));
-            return pool.insert_or_replace(id, frame, false, {}, zero.data());
+class TestPages final : public undo::PageAccess {
+public:
+    bool local_x = true;
+    unsigned rejected = 0;
+    Page* TryFetchLocalUndoPage(const undo::PageKey& key) override {
+        if (local_x) return FetchUndoPage(key, true, false);
+        ++rejected;
+        return nullptr;
+    }
+    Page* FetchUndoPage(const undo::PageKey& key, bool exclusive, bool create) override {
+        const PageId id{UNDO_TABLE_ID, undo::PageNumber(key)};
+        if (!create) {
+            CHECK(!exclusive || local_x);
+            return pool.fetch_page(id);
         }
-        void ReleaseUndoPage(const undo::PageKey& key, bool) override { pool.unpin_page({UNDO_TABLE_ID, undo::PageNumber(key)}); }
-        void ClearUndoCache() override {}
-    } pages;
+        undo::PageBytes zero{};
+        frame_id_t frame = INVALID_FRAME_ID;
+        CHECK(pool.checkIfDirectlyPutInBuffer(id, frame));
+        return pool.insert_or_replace(id, frame, false, {}, zero.data());
+    }
+    void ReleaseUndoPage(const undo::PageKey& key, bool) override {
+        pool.unpin_page({UNDO_TABLE_ID, undo::PageNumber(key)});
+    }
+    void ClearUndoCache() override {}
+private:
+    BufferPool pool{4};
+};
+
+void CheckSharedAppend() {
+    Scratch scratch;
+    DiskManager disk;
+    undo::Store store(disk);
+    TestPages pages;
+    std::vector<std::shared_ptr<undo::Redo>> redo;
+    undo::Wal wal{[&](std::unique_ptr<LogRecord> log) {
+        auto& r = static_cast<undo::Redo&>(*log);
+        r.lsn_ = redo.size() + 1;
+        const auto wire = Encode(r);
+        auto saved = std::make_shared<undo::Redo>();
+        saved->Decode(wire.data(), wire.size());
+        redo.push_back(saved);
+        return r.lsn_;
+    }};
+    const mvcc::TxnId other{1, txn.local+1};
+    undo::Manager manager(epoch, 0, wal, pages);
+    CHECK(manager.AdmitNewWrite({txn,0}) && manager.AdmitNewWrite({other,0}));
+    const auto first = manager.Append(txn, Old(32));
+    const auto second = manager.Append(other, Old(32));
+    const auto third = manager.Append(txn, Old(32));
+    CHECK(first.page == second.page && second.page == third.page && third.slot == 2);
+    manager.Finish(other);
+    CHECK(redo.size() == 3 && manager.ReadRollback(third, txn, 2).previous_txn == first);
+    Death([&] { manager.ReadRollback(second, txn, 1); });
+    // A locally retained permission must not hide a changed resident image.
+    Death([&] {
+        auto* frame = pages.FetchUndoPage(first.page, true, false);
+        frame->get_data()[PAGE_SIZE - undo::kChecksumBytes - 1] ^= 1;
+        pages.ReleaseUndoPage(first.page, true);
+        manager.Append(txn, Old(32));
+    });
+    pages.local_x = false;
+    const auto next = manager.Append(txn, Old(32));
+    CHECK(!(next.page == first.page) && next.slot == 0 && pages.rejected == 1);
+    manager.Finish(txn);
+    CHECK(redo.size() == 4);
+    for (auto it = redo.rbegin(); it != redo.rend(); ++it) store.Submit(*it);
+    const auto bytes = store.ReadPage(first.page, third.lsn);
+    auto* installed = pages.FetchUndoPage(first.page, false, false);
+    CHECK(memcmp(installed->get_data(), bytes.data(), PAGE_SIZE) == 0);
+    pages.ReleaseUndoPage(first.page, false);
+    CHECK(undo::ReadRecord(bytes, second, &other).sequence == 1);
+    CHECK(store.Submit(redo[1]) == 1);
+    Death([&] { auto wrong = *redo[1]; wrong.segment = txn; wrong.log_tid_ = txn.local;
+                auto copy = bytes; wrong.Apply(copy, true); });
+    undo::Manager restarted(epoch, 0, wal, pages, 0, manager.AllocatedPages());
+    CHECK(restarted.AdmitNewWrite({{0,txn.local+2},0}));
+    CHECK(restarted.Append({0,txn.local+2}, Old(32)).page.number > next.page.number);
+    std::cout << "PASS shared slots, local-only append, reverse replay and fresh page after restart\n";
+}
+
+void CheckLastUndoPage() {
+    TestPages pages;
     uint64_t lsn = 0;
     const auto last = std::numeric_limits<page_id_t>::max();
     const auto writer = undo::PageIdentity(epoch, last).writer;
@@ -774,6 +842,7 @@ int main() {
     CheckPinnedFrameWait(true);
     CheckPinnedFrameWait(false);
     CheckLastUndoPage();
+    CheckSharedAppend();
     CheckOutOfOrderReplay();
     CheckReferenceReplay();
     CheckReferenceReplay(false, true);
