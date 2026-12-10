@@ -158,14 +158,25 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
     const auto home = compute_server->getNodeID();
     hybrid_observation_.Visit(table, key, rid.page_no_, home, true);
     auto private_row = PrivateMvcc(table, key);
+    const auto epoch = hybrid_observation_.Id();
+    page_cost::TxnLockSample observation;
+    auto* sample = epoch ? &observation : nullptr;
+    auto finish_lock = [&](bool rejected) {
+        if (!sample) return;
+        sample->Finish(rejected);
+        compute_server->get_node()->page_cost_stats_.RecordTxnLock(epoch, table, rid.page_no_, sample->route,
+            sample->elapsed_ns, rejected, sample->transferred);
+    };
     for (;;) {
         // 页 X 权限保护锁字段的检查和修改；留下的行写锁负责阻止其他事务覆盖这一行。
         Page* page = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Acquire, [&] {
-            return compute_server->FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute);
+            return compute_server->FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute,
+                                              sample);
         });
+        if (sample) sample->Resume();
         const bool resolved = stats_attempt.execution.Measure(ExecutionTiming::OldWriter, [&] {
             return compute_server->ResolveFinishedWriter(table, rid, tx_id, start_ts, home, page,
-                                                        &stats_attempt.execution);
+                                                        &stats_attempt.execution, sample);
         });
         CHECK(resolved);
         auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
@@ -185,6 +196,7 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
                 }
                 RecordLockedRid(table, key, rid);
             }
+            finish_lock(false);
             auto before = stats_attempt.execution.Measure(ExecutionTiming::RowCopy, [&] {
                 return mvcc::CopyRow(page->get_data(), *hdr, id);
             });
@@ -216,6 +228,7 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
             return InstallLockedMvcc(item, rid, before, *page, *disk);
         }
         CHECK(disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp > 0);
+        finish_lock(true);
         stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Release, [&] { ReleaseXPage(table, rid.page_no_); });
         return false;   // 行锁冲突：本事务立即失败，由调用方回滚
     }

@@ -11,11 +11,18 @@ namespace twopc_service {
 namespace {
 // The participant uses the same page-access primitive as its transaction mode.
 Page* FetchPage(ComputeServer& server, table_id_t table, page_id_t page, bool exclusive,
-                benchmark_stats::Stage phase = benchmark_stats::StageCount, bool delegated = false) {
-    if (SYSTEM_MODE == 2)
-        return exclusive ? server.local_fetch_x_page(table, page) : server.local_fetch_s_page(table, page);
+                benchmark_stats::Stage phase = benchmark_stats::StageCount, bool delegated = false, page_cost::TxnLockSample* lock_sample = nullptr) {
+    if (SYSTEM_MODE == 2) {
+        const auto epoch = phase == benchmark_stats::Execute && !delegated && table < 10000
+            ? hybrid::Local().Active() : 0;
+        const auto start = epoch ? benchmark_stats::NowNs() : 0;
+        auto* frame = exclusive ? server.local_fetch_x_page(table, page) : server.local_fetch_s_page(table, page);
+        if (epoch) server.get_node()->page_cost_stats_.RecordLocalFetch(epoch, table, page, exclusive,
+                                                                       benchmark_stats::NowNs() - start);
+        return frame;
+    }
     CHECK(SYSTEM_MODE == 4);
-    return exclusive ? server.rpc_lazy_fetch_x_page(table, page, phase, false, delegated) : server.rpc_lazy_fetch_s_page(table, page, phase, delegated);
+    return exclusive ? server.rpc_lazy_fetch_x_page(table, page, phase, false, delegated, lock_sample) : server.rpc_lazy_fetch_s_page(table, page, phase, delegated);
 }
 void ReleasePage(ComputeServer& server, table_id_t table, page_id_t page, bool exclusive) {
     if (SYSTEM_MODE == 2) {
@@ -634,7 +641,8 @@ char* ComputeServer::Fetch2pcReadRow(table_id_t table_id, const Rid& rid, const 
 char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const mvcc::Context& context,
                                      tx_id_t tx_id, tx_id_t start_ts, node_id_t requester,
                                      uint64_t* holder_ts, node_id_t* holder_home, bool* conflict,
-                                     itemkey_t* out_key, bool* full, const itemkey_t* locked_key, mvcc::WriteCheck* keyed_check) {
+                                     itemkey_t* out_key, bool* full, const itemkey_t* locked_key, mvcc::WriteCheck* keyed_check,
+                                     page_cost::TxnLockSample* sample) {
     CHECK(IsMvccWorkload());
     const auto snapshot = Mvcc().Participant(context);
     using Manager = undo::Manager;
@@ -648,10 +656,12 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
     }
     const auto hdr = get_file_hdr_cached(table_id);
     const auto self = node_->getNodeID();
-    Page* page = twopc_service::FetchPage(*this, table_id, rid.page_no_, true, benchmark_stats::Execute, requester != getNodeID());
+    Page* page = twopc_service::FetchPage(*this, table_id, rid.page_no_, true, benchmark_stats::Execute, requester != getNodeID(),
+                                           sample);
+    if (sample) sample->Resume();
     // A delegated writer may encounter a migrated MIX home lock after commit or abort.
     if (SYSTEM_MODE == 4 &&
-        !ResolveFinishedWriter(table_id, rid, tx_id, start_ts, requester, page)) {
+        !ResolveFinishedWriter(table_id, rid, tx_id, start_ts, requester, page, nullptr, sample)) {
         twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
         ++mvcc_lock_conflicts_;
         *conflict = true;
@@ -672,6 +682,7 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
         txn_status()->OnTxnBegin(start_ts);
     } else if (!(item->lock == EXCLUSIVE_LOCKED && item->timeStamp == start_ts &&
                  item->txn_home_node == requester)) {
+        if (sample) sample->Finish(true);
         if (holder_ts != nullptr) *holder_ts = item->timeStamp;
         if (holder_home != nullptr) *holder_home = item->txn_home_node;
         twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
@@ -679,6 +690,7 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
         *conflict = true;
         return nullptr;
     }
+    if (sample) sample->Finish(false);
     auto row = mvcc::CopyRow(page->get_data(), *hdr, twopc_service::Identify(table_id, rid, key));
     twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
     if (out_key != nullptr) *out_key = key;
@@ -780,9 +792,17 @@ void ComputeServer::HandleMvccGetDataItem(const twopc_service::GetDataItemReques
     const itemkey_t key = request->lookup_key();
     const bool by_key = request->lookup_case() == twopc_service::GetDataItemRequest::kLookupKey;
     auto check = mvcc::WriteCheck::Allowed;
+    page_cost::TxnLockSample sample;
     char* row = Fetch2pcWriteRow(table_id, Rid{page_id, slot_id}, context,
                                  request->transaction_id(), request->start_ts(), request->requester_node(),
-                                 &holder_ts, &holder_home, &conflict, nullptr, &full, by_key ? &key : nullptr, &check);
+                                 &holder_ts, &holder_home, &conflict, nullptr, &full, by_key ? &key : nullptr, &check,
+                                 request->hybrid_collect_epoch_id() ? &sample : nullptr);
+    if (sample.measured) {
+        auto* observation = response->mutable_txn_lock();
+        observation->set_elapsed_ns(sample.elapsed_ns);
+        observation->set_rejected(sample.rejected);
+        observation->set_page_transferred(sample.transferred);
+    }
     if (check == mvcc::WriteCheck::NeedStatus) response->set_needs_creator_status(true);
     if (row == nullptr) {
         if (check == mvcc::WriteCheck::SnapshotConflict) response->set_mvcc_conflict(true);

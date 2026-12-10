@@ -182,7 +182,7 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
     return page;
 }
 
-Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase, bool create_undo, bool delegated) {
+Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase, bool create_undo, bool delegated, page_cost::TxnLockSample* lock_sample) {
 #ifdef MVCC_CLUSTER_TEST
     if (table_id < 10000) RunMvccGate({}, getNodeID(), "main_fetch_x");
 #endif
@@ -394,6 +394,10 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
       // LOG(INFO) << "Fetch X Page Over , table_id = " << table_id << " page_id = " << page_id;
     }
 
+    if (lock_sample) {
+        if (lock_remote) lock_sample->route = page_cost::AccessRoute::Ownership;
+        lock_sample->transferred |= push_stats.source_node != INVALID_NODE_ID;
+    }
     // Reuse counts ordinary fetches; optional commit cleanup is not demand.
     if (need_to_record) {
         const auto elapsed = benchmark_stats::NowNs() - access_start;

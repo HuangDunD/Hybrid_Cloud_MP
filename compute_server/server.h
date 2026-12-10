@@ -766,14 +766,14 @@ public:
         return page->get_data();
     }
 
-    Page *FetchXPage(table_id_t table_id , page_id_t page_id , int type = -1, benchmark_stats::Stage phase = benchmark_stats::StageCount){
+    Page *FetchXPage(table_id_t table_id , page_id_t page_id , int type = -1, benchmark_stats::Stage phase = benchmark_stats::StageCount, page_cost::TxnLockSample* lock_sample = nullptr, bool delegated = false){
         assert(table_id >= 0 && table_id < 30000);
         assert(page_id >= 0);
         Page *page = nullptr;
         if(SYSTEM_MODE == 0) {
             page = rpc_fetch_x_page(table_id,page_id);
         } else if(SYSTEM_MODE == 1 || SYSTEM_MODE == 4){
-            page = rpc_lazy_fetch_x_page(table_id,page_id,phase);
+            page = rpc_lazy_fetch_x_page(table_id,page_id,phase,false,delegated,lock_sample);
         } else if(SYSTEM_MODE == 2){
             page = local_fetch_x_page(table_id,page_id);
         } else if(SYSTEM_MODE == 3){
@@ -1282,7 +1282,7 @@ public:
 
     // ****************** for lazy release *********************
     Page* rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount, bool delegated = false);
-    Page* rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount, bool create_undo = false, bool delegated = false);
+    Page* rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount, bool create_undo = false, bool delegated = false, page_cost::TxnLockSample* lock_sample = nullptr);
     void CompleteLazyRecall(table_id_t table, page_id_t page, LRLocalPageLock* local,
                             bool use_push_scheduler);
     void rpc_lazy_release_s_page(table_id_t table_id, page_id_t page_id);
@@ -1509,7 +1509,7 @@ public:
                            const mvcc::Context& context, tx_id_t tx_id, tx_id_t start_ts,
                            node_id_t requester, uint64_t* holder_ts, node_id_t* holder_home,
                            bool* conflict, itemkey_t* out_key = nullptr, bool* full = nullptr, const itemkey_t* locked_key = nullptr,
-                           mvcc::WriteCheck* keyed_check = nullptr);
+                           mvcc::WriteCheck* keyed_check = nullptr, page_cost::TxnLockSample* sample = nullptr);
     // RPC handlers split out of twopc_server.cc so both the coordinator-local
     // shortcut and the remote wire path run the identical participant code.
     void HandleMvccGetDataItem(const twopc_service::GetDataItemRequest* request,
@@ -1761,7 +1761,8 @@ public:
     // when a foreign record lock requires a home-node status query.
     bool ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_id_t tx_id,
                                uint64_t start_ts, node_id_t home, Page*& page,
-                               benchmark_stats::ExecutionTiming* timing = nullptr);
+                               benchmark_stats::ExecutionTiming* timing = nullptr,
+                               page_cost::TxnLockSample* sample = nullptr);
     void TryCleanCommittedRecord(table_id_t table, const Rid& rid, itemkey_t key,
                                  tx_id_t tx_id, uint64_t start_ts, uint64_t commit_ts,
                                  std::optional<node_id_t> participant_txn_home = std::nullopt);

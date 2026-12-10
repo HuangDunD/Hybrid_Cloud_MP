@@ -96,8 +96,6 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
     if (!tx || !access || !costs || !status) { reply->set_error("cannot create collection files"); return; }
     tx << "hybrid_collect_epoch_id\thome\ttxn\tmode\tprotocol\tcommitted\tcomplete\texecute_ns\tcommit_ns\tabort_ns\ttotal_ns\twriters\trule_version\n";
     access << "hybrid_collect_epoch_id\thome\ttxn\ttable\tkey\tpage\texecutor\treads\twrites\tchanged\n";
-    costs << "hybrid_collect_epoch_id\tnode\ttable\tpage\toperation\tcount\ttotal_ns\tlog_wait_ns\tus_per_call\tlocal_lock_ns\tlog_wait_count\twindow_ns\n";
-    costs << std::setprecision(12);
     status << "hybrid_collect_epoch_id\tnode\tstart_ns\tstop_ns\tpending\tdone\n";
     auto command = [&](size_t node, bool start) {
         CollectionNode_Stub stub(nodes_[node].get());
@@ -162,11 +160,6 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
                     << '\t' << a.table_id() << '\t' << a.key() << '\t' << a.page_id() << '\t' << a.executor()
                     << '\t' << a.reads() << '\t' << a.writes() << '\t' << a.changed() << '\n';
             }
-            for (const auto& c : rows.costs()) costs << id << '\t' << n << '\t' << c.table_id() << '\t' << c.page_id()
-                << '\t' << c.operation() << '\t' << c.count() << '\t' << c.total_ns() << '\t' << c.log_wait_ns()
-                << '\t' << (c.count() ? double(c.total_ns()) / c.count() / 1000 : 0)
-                << '\t' << c.local_lock_ns() << '\t' << c.log_wait_count()
-                << '\t' << rows.stop_ns() - rows.start_ns() << '\n';
             index->Append(n, rows);
             progress |= rows.transactions_size() || rows.costs_size();
             cursors[n].set_transaction_cursor(rows.transaction_cursor());
@@ -180,6 +173,7 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
         }
         if (!progress && remaining) bthread_usleep(200000);
     }
+    if (!index->WritePageCostReport(costs)) { reply->set_error("cannot export page cost report"); return; }
     tx.close(); access.close(); costs.close(); status.close();
     if (!tx || !access || !costs || !status) { reply->set_error("collection output write failed"); return; }
     if (incomplete_transaction) { reply->set_error("an observed transaction was discarded without a terminal result"); return; }

@@ -30,6 +30,12 @@ message GetDataItemRequest {
     uint64 hybrid_collect_epoch_id = 7; // Observation only; does not select execution or locking.
 };
 
+message TxnLockObservation {
+    uint64 elapsed_ns = 1;
+    bool rejected = 2;
+    bool page_transferred = 3;
+}
+
 message GetDataItemResponse {
     // Record-sized DataItem followed by its value. For an S read this is the
     // version visible at the fixed snapshot, never the raw newest page row.
@@ -46,6 +52,7 @@ message GetDataItemResponse {
     bool undo_full = 7;  // append-only undo admission refused this write
     bool needs_creator_status = 8; // home checks the version on a participant status-cache miss
     sint32 observed_page_id = 9; // Telemetry only; 0 means unresolved. Not a routing RID.
+    TxnLockObservation txn_lock = 10;
 };
 
 message WriteDataItemRequest {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <iosfwd>
 #include <map>
 #include <utility>
 #include <vector>
@@ -29,6 +30,7 @@ public:
     explicit WorkloadIndex(uint64_t epoch) : epoch_(epoch) {}
     // Consume each RPC cursor batch once, after any diagnostic export.
     void Append(int node, ReadReply& rows);
+    bool WritePageCostReport(std::ostream& out) const;
     uint64_t Epoch() const { return epoch_; }
     const std::vector<TransactionEntry>& Transactions() const { return transactions_; }
     const std::map<PageKey, PageEntry>& Pages() const { return pages_; }

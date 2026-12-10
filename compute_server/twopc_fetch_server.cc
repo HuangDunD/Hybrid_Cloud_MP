@@ -149,6 +149,11 @@ void ComputeServer::Get_2pc_Remote_page(node_id_t node_id, table_id_t table_id, 
     twopc_remote_fetch_count++;
     if (sampled_page > 0)
         node_->page_cost_stats_.RecordRemote(table_id, sampled_page, lock, response.abort(), fetch_ns);
+    if (sampled_page > 0 && response.has_txn_lock()) {
+        const auto& sample = response.txn_lock();
+        node_->page_cost_stats_.RecordTxnLock(hybrid_collect_epoch_id, table_id, sampled_page, page_cost::AccessRoute::Remote,
+            sample.elapsed_ns(), sample.rejected(), sample.page_transferred());
+    }
     if (cost_start && !response.abort()) {
         page_cost_model_.ObserveRemote(lock, (page_cost::PageCostModel::NowNs() - cost_start) / 1e6);
     }

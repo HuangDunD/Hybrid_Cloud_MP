@@ -16,6 +16,27 @@
 namespace page_cost {
 enum class Kind : uint8_t { Read, Write, Upgrade };
 
+enum class AccessRoute : uint8_t { Local, Ownership, Remote };
+
+// Request-scoped and only timed in a collection window. A physical peer push
+// on the initial fetch or any refetch belongs to the same row-lock attempt.
+struct TxnLockSample {
+    uint64_t started_ns = 0, elapsed_ns = 0;
+    AccessRoute route = AccessRoute::Local;
+    bool transferred = false, measured = false, rejected = false;
+    static uint64_t ClockNs() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void Resume() { started_ns = ClockNs(); }
+    void Pause() { elapsed_ns += ClockNs() - started_ns; }
+    void Finish(bool denied) {
+        Pause();
+        measured = true;
+        rejected = denied;
+    }
+};
+
 // Node-local observations, independent of the transaction selector. Table arrays
 // are initialized with the existing page-lock capacities before use.
 class PageCostStats {
@@ -43,6 +64,9 @@ public:
         uint64_t log_wait_ns = 0;
         uint64_t log_wait_count = 0;
     };
+    struct TxnLockTotals {
+        uint64_t calls = 0, ns = 0, rejected = 0, rejected_after_transfer = 0;
+    };
     struct HoldStats {
         uint64_t completed_holds = 0;
         uint64_t completed_accesses = 0;
@@ -55,6 +79,7 @@ public:
         std::array<LazyCost, 3> lazy; // Actual permission acquisition, including upgrades/storage.
         std::array<Cost, 2> local;   // Fetch completed without a permission request; may wait locally.
         std::array<std::array<Cost, 2>, 2> remote; // [read/write][success/conflict]
+        std::array<TxnLockTotals, 3> txn_lock; // indexed by AccessRoute, charged to Home
         HoldStats hold;
         // Preserve the old selector's broader acquisition/wait sampling semantics.
         std::array<Average, 3> acquisition;
@@ -138,12 +163,25 @@ public:
                 emit(std::string("remote_") + names[k], row.remote[k][0]);
                 emit(std::string("remote_conflict_") + names[k], row.remote[k][1]);
             }
+            constexpr const char* lock_names[] = {"txn_lock_local", "txn_lock_ownership", "txn_lock_remote"};
+            for (size_t route = 0; route < row.txn_lock.size(); ++route) {
+                const auto& total = row.txn_lock[route];
+                if (!total.calls) continue;
+                auto& sample = result.emplace_back();
+                sample.set_table_id(table);
+                sample.set_page_id(page);
+                sample.set_operation(lock_names[route]);
+                sample.set_count(total.calls);
+                sample.set_total_ns(total.ns);
+                sample.set_lock_rejected_count(total.rejected);
+                sample.set_rejected_after_page_transfer_count(total.rejected_after_transfer);
+            }
         });
         return result;
     }
     static void BeginCostWindow(Page& page, uint64_t id) {
         if (page.hybrid_collect_epoch_id == id) return;
-        page.lazy = {}; page.local = {}; page.remote = {};
+        page.lazy = {}; page.local = {}; page.remote = {}; page.txn_lock = {};
         page.hybrid_collect_epoch_id = id;
     }
     // Call at a quiescent boundary. Retain table allocation and tuning parameters.
@@ -202,6 +240,25 @@ public:
         } else {
             p.local[kind == Kind::Read ? 0 : 1].Add(ns, alpha_, now, ttl_ms_);
         }
+    }
+    void RecordLocalFetch(uint64_t epoch, int table, int page, bool write, uint64_t ns) {
+        std::lock_guard<std::mutex> guard(Mutex(table, page));
+        if (hybrid::Local().Active() != epoch) return;
+        auto& row = At(table, page);
+        BeginCostWindow(row, epoch);
+        row.local[write].Add(ns, alpha_, NowNs(), ttl_ms_);
+    }
+    void RecordTxnLock(uint64_t epoch, int table, int page, AccessRoute route, uint64_t ns,
+                       bool rejected, bool transferred) {
+        std::lock_guard<std::mutex> guard(Mutex(table, page));
+        if (!epoch || hybrid::Local().Active() != epoch) return;
+        auto& row = At(table, page);
+        BeginCostWindow(row, epoch);
+        auto& total = row.txn_lock[static_cast<size_t>(route)];
+        ++total.calls;
+        total.ns += ns;
+        total.rejected += rejected;
+        total.rejected_after_transfer += rejected && transferred;
     }
     void EndHold(int table, int page) {
         std::lock_guard<std::mutex> guard(Mutex(table, page));

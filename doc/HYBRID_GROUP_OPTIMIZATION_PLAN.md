@@ -23,15 +23,19 @@ meta server：Collect(seconds)
 
 纯 2PC（含 Cornus）在正式测量开始时由 Meta Server 自动采集。时长由
 `compute_node_config.json` 的 `local_compute_node.page_cost_collect_seconds` 控制，
-默认 10 秒，设为 0 可关闭自动窗口。短 case 到结束屏障时收尾，各节点的实际窗口长度见 `window_ns`。
+默认 10 秒，设为 0 可关闭自动窗口。短 case 到结束屏障时收尾。
 Hybrid 使用原有三个阶段的时长。两种模式共用同一个逐页导出器，压测脚本只归档已完成的窗口。
 
 - `<case>/2pc-cornus/page_cost_001.tsv`：该 case 的第一个窗口；后续 Collect 按请求顺序编号。
 - `<case>/hybrid/page_cost_001_baseline.tsv`、`page_cost_002_calibration.tsv`、
   `page_cost_003_optimized.tsv`：三个阶段的结果。每次启动 Meta Server 重新编号。
 
-每行按窗口、请求节点、表、页、操作记录 `count`、`total_ns` 和 `us_per_call`。
-Lazy 权限申请另保留三项诊断：本地加锁累计耗时 `local_lock_ns`、转移日志累计等待时间 `log_wait_ns` 和实际发生日志等待的申请次数 `log_wait_count`。
+每个窗口单独输出。每个已观测的请求节点、表、页面组合固定输出三行。零样本分支的次数和累计耗时为零，分母为零的均值留空。`local_rw` 合并本地读写，`ownership_transfer` 合并读、写和升级权限申请，`2pc_remote_rw` 合并远程读写及返回冲突的请求。
+所有耗时均以微秒显示，保留三位小数。`us_per_call = total_us / count`。模型仍使用原始细分样本。
+`ownership_transfer` 的端到端成本包含本机取页锁。该行另列推页前的日志等待总量 `log_wait_us`、每次申请分摊的 `log_wait_us_per_call` 和等待次数 `log_wait_count`。
+
+每条访问路径的行锁次数、累计微秒和平均微秒分别记录在 `txn_lock_acquire_count`、`txn_lock_acquire_us` 和 `txn_lock_us_per_acquire` 列。行锁均值的分母是到达记录锁检查并获得授权（含自持）或被其他持有者拒绝的写请求。计时包含旧持有者状态查询、必要的清理、安装行锁及登记，排除释放页、重新取业务页、快照写检查和事务回滚。Undo 准入失败、未找到行、未能判定持有者状态均不作为行锁拒绝。时间归到发起请求的 Home，远端路径使用参与者实测时间，已含在 Home 的远程访问耗时内。一次本机写申请（含检查旧锁时重新取页）只要曾实际请求页权限，行锁就归到 `ownership_transfer`，否则归 `local_rw`。委托执行的行锁统一归 Home 的 `2pc_remote_rw`。读访问计入访问次数；行锁单独计数。纯 Cornus 的 Home 本机执行取页也计入 `local_rw`，远端参与者内部取页由 RPC 耗时覆盖。
+`lock_rejected_count` 是被其他持锁者拒绝的申请数。`rejected_after_page_transfer_count` 是其中在同一次写请求中实际收到其他计算节点推页的申请数（包括重新取页）。多次收页只计一次，本地权限升级和存储读页均不计。两列均按上述访问分支累计。
 `node*/page_hold.tsv.gz` 继续记录页面持有期复用。旧窗口目录里的 `page_costs.tsv` 通过链接指向对应的逐页表。
 
 ### 三阶段流程（2026-12-05）
@@ -307,7 +311,7 @@ curl -H 'Content-Type: application/json' \
 | --- | --- |
 | `transactions.tsv` | Home、事务身份、协议、结果、完整性、阶段时间、实际写节点集合 |
 | `accesses.tsv` | 事务关联的 table/key/page、执行节点、读写次数、是否产生待提交版本 |
-| `page_costs.tsv` | 本轮节点逐页成本；成功／冲突及本地／远端类型分开 |
+| `page_costs.tsv` | 本轮节点逐页成本，按本地读写、所有权转移、2PC 远程读写汇总 |
 | `nodes.tsv` | 节点本地开始／结束时间、未结束样本数及读取进度 |
 | `complete` | 成功收齐并写出后才生成；失败保留部分输出和 RPC 错误 |
 

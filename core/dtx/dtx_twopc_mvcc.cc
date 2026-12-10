@@ -161,8 +161,12 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
                     bool conflict = false;
                     itemkey_t actual_key = 0;
                     auto check = mvcc::WriteCheck::Allowed;
+                    page_cost::TxnLockSample sample;
                     data = compute_server->Fetch2pcWriteRow(table, local_rid, context, tx_id, start_ts,
-                        home, nullptr, nullptr, &conflict, &actual_key, &result.full, by_key ? &key_copy : nullptr, &check);
+                        home, nullptr, nullptr, &conflict, &actual_key, &result.full, by_key ? &key_copy : nullptr, &check,
+                        collect_epoch_id ? &sample : nullptr);
+                    if (sample.measured) compute_server->get_node()->page_cost_stats_.RecordTxnLock(
+                        collect_epoch_id, table, local_rid.page_no_, sample.route, sample.elapsed_ns, sample.rejected, sample.transferred);
                     result.si_conflict = check == mvcc::WriteCheck::SnapshotConflict;
                     result.needs_status = check == mvcc::WriteCheck::NeedStatus;
                     CHECK(!data || actual_key == key_copy);

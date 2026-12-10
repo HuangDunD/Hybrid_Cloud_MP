@@ -507,7 +507,8 @@ void ComputeServer::TryUnlockAbortedRow(const undo::RowId& id, uint64_t start) {
 }
 
 bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_id_t tx_id,
-        uint64_t start_ts, node_id_t home, Page*& page, benchmark_stats::ExecutionTiming* timing) {
+        uint64_t start_ts, node_id_t home, Page*& page, benchmark_stats::ExecutionTiming* timing,
+        page_cost::TxnLockSample* sample) {
     // Lazy and MIX home grants may outlive commit or abort.
     if (SYSTEM_MODE != 1 && SYSTEM_MODE != 4) return true;
     const auto hdr = get_file_hdr_cached(table);
@@ -527,16 +528,23 @@ bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_i
     std::optional<undo::RowImage> cached;
     // Remote queries run outside the page latch. Recheck the owner after reacquiring it.
     const bool remote = old_home != getNodeID();
-    if (remote) {
+    auto release_page = [&] {
+        if (sample) sample->Pause();
         benchmark_stats::ExecutionTiming::Scope release(timing, benchmark_stats::ExecutionTiming::Release);
         ReleaseXPage(table, rid.page_no_);
-    }
+        if (sample) sample->Resume();
+    };
+    auto reacquire_page = [&] {
+        if (sample) sample->Pause();
+        benchmark_stats::ExecutionTiming::Scope acquire(timing, benchmark_stats::ExecutionTiming::Acquire);
+        page = FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute,
+                          sample, home != getNodeID());
+        if (sample) sample->Resume();
+    };
+    if (remote) release_page();
     const auto status = QueryTxnStatus(old_home, old_ts, lookup_key, lookup_key ? &cached : nullptr);
     if (remote) {
-        {
-            benchmark_stats::ExecutionTiming::Scope acquire(timing, benchmark_stats::ExecutionTiming::Acquire);
-            page = FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute);
-        }
+        reacquire_page();
         item = reinterpret_cast<DataItem*>(page->get_data() + offset + sizeof(itemkey_t));
         if (item->lock != EXCLUSIVE_LOCKED || item->timeStamp != old_ts ||
             item->txn_home_node != old_home) return true;
@@ -551,15 +559,9 @@ bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_i
         if (IsCreator(*item, old_ts)) {
             const auto current = mvcc::CopyRow(page->get_data(), *hdr, id);
             if (!cached) {
-                {
-                    benchmark_stats::ExecutionTiming::Scope release(timing, benchmark_stats::ExecutionTiming::Release);
-                    ReleaseXPage(table, rid.page_no_);
-                }
+                release_page();
                 cached = BeforeAbortedWriter(current, current.version.creator);
-                {
-                    benchmark_stats::ExecutionTiming::Scope acquire(timing, benchmark_stats::ExecutionTiming::Acquire);
-                    page = FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute);
-                }
+                reacquire_page();
                 item = mvcc::RowAt(page->get_data(), *hdr, id);
                 if (!IsLockOwner(*item, old_ts)) return true;
             }
