@@ -288,7 +288,10 @@ bool ComputeServer::Prepare_2pc(const prepared_2pc::Requests& requests,
     for (const auto& call : calls) {
         brpc::Join(call->id);
         if (call->controller.Failed() || !call->response.ok()) {
-            LOG(ERROR) << "Prepare missing YES: " << call->controller.ErrorText();
+            LOG(ERROR) << "Prepare missing YES: txn=" << call->request.transaction_id()
+                       << " home=" << getNodeID() << " participant=" << call->peer
+                       << (call->controller.Failed() ? " RPC failure: " + call->controller.ErrorText()
+                                                     : " participant returned ok=false");
             all_yes = false;
         }
     }

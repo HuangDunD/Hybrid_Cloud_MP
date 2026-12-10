@@ -303,8 +303,17 @@ void TwoPCServiceImpl::Prepare(::google::protobuf::RpcController* controller,
         const page_id_t page_id = id.page_no();
         // Validate IDs before consulting metadata or touching a page.
         if (table_id >= server->table_name_meta.size() ||
-            write.table_name() != server->getTableNameByTableID(table_id) ||
+            write.table_name() != server->getTableNameByTableID(table_id)) {
+            server->prepared_txns_.Erase(context);
+            return;
+        }
+        // A Hybrid transaction pins an executor per key. Its participant lock ledger
+        // below binds the transaction to this row even when another node manages the page.
+        if (!(mvcc && server->HybridEnabled()) &&
             server->get_node_id_by_page_id(table_id, page_id) != request->participant_node()) {
+            LOG(ERROR) << "Prepare rejected page partition: txn=" << request->transaction_id()
+                       << " participant=" << request->participant_node()
+                       << " table=" << table_id << " page=" << page_id;
             server->prepared_txns_.Erase(context);
             return;
         }
