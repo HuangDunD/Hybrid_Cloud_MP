@@ -8,11 +8,13 @@ class Optimizer {
     const WorkloadIndex& baseline_;
 public:
     explicit Optimizer(const WorkloadIndex& baseline) : baseline_(baseline) {}
-    FixedRules RandomPages(size_t limit, double fraction, uint64_t seed) const;
+    FixedRules Candidates() const;
+    FixedRules RandomPages(const FixedRules&, size_t limit, double fraction, uint64_t seed) const;
     RuleSet Keys(const FixedRules&, uint64_t version, const std::string& protocol) const;
     FixCostTable Calibrate(const WorkloadIndex&, const FixedRules&, uint64_t rule_version,
-                           const std::string& protocol, std::ostream& diagnostics) const;
-    FixedRules Search(const FixedRules& candidates, const FixCostTable&, size_t group_size,
+                           const std::string& protocol, std::ostream& legacy,
+                           std::ostream& access_report, std::ostream& commit_report) const;
+    FixedRules Search(const FixedRules& candidates, const FixCostTable&, size_t limit, size_t group_size,
                       size_t beam_width, std::ostream& diagnostics) const;
 };
 } // namespace hybrid

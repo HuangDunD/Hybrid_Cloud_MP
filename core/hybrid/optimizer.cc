@@ -1,5 +1,7 @@
 #include "hybrid/optimizer.h"
 #include <algorithm>
+#include <iomanip>
+#include <cmath>
 #include <random>
 #include <stdexcept>
 
@@ -11,29 +13,88 @@ struct Sample {
     void Add(uint64_t n, uint64_t time) { count += n; ns += time; }
     double Mean() const { return double(ns) / count; }
 };
+
+// A Fusion write starts at Home. For commit pricing two transactions are equivalent
+// if the same candidate pages can move their writes and both retain (or lose)
+// a Home writer. Compress those transactions once for all beam configurations.
+class FusionRuleCosts {
+    struct Writes {
+        bool stays_at_home;
+        std::vector<size_t> movable;
+        size_t transactions;
+    };
+    std::map<Page, size_t> slots_;
+    std::vector<size_t> target_;
+    std::vector<double> saved_;
+    std::vector<Writes> writes_;
+    const FixCostTable& costs_;
+public:
+    FusionRuleCosts(const WorkloadIndex& baseline, const FixedRules& candidates,
+                    const std::vector<std::pair<double, Page>>& ranked, const FixCostTable& costs)
+        : costs_(costs) {
+        std::map<int, size_t> nodes;
+        for (const auto& [negative_saved, page] : ranked) {
+            slots_[page] = target_.size();
+            target_.push_back(nodes.emplace(candidates.at(page), nodes.size()).first->second);
+            saved_.push_back(-negative_saved);
+        }
+        std::map<std::pair<bool, std::vector<size_t>>, size_t> counts;
+        for (const auto& entry : baseline.Transactions()) {
+            const auto& txn = entry.record;
+            if (!txn.committed()) continue;
+            bool home = false;
+            std::vector<size_t> movable;
+            for (const auto& a : txn.accesses()) {
+                if (!a.changed()) continue;
+                if (a.executor() != txn.home()) throw std::runtime_error("expected all-Fusion baseline");
+                const Page page{a.table_id(), a.page_id()};
+                const auto slot = slots_.find(page);
+                if (slot == slots_.end() || candidates.at(page) == txn.home()) home = true;
+                else movable.push_back(slot->second);
+            }
+            if (movable.empty()) continue;
+            std::sort(movable.begin(), movable.end());
+            movable.erase(std::unique(movable.begin(), movable.end()), movable.end());
+            ++counts[{home, std::move(movable)}];
+        }
+        for (const auto& [key, count] : counts) writes_.push_back({key.first, key.second, count});
+    }
+
+    std::optional<double> Net(const FixedRules& rules) const {
+        double saved = 0;
+        std::vector<bool> fixed(target_.size());
+        for (const auto& [page, node] : rules) {
+            const auto slot = slots_.at(page);
+            fixed[slot] = true;
+            saved += saved_[slot];
+        }
+        // Distinct remote writers per transaction group, even when several pages share a target.
+        std::vector<size_t> seen(target_.size());
+        const auto before = costs_.commit_ns.find({1, true});
+        for (size_t i = 0; i < writes_.size(); ++i) {
+            const auto& w = writes_[i];
+            size_t remote = 0;
+            bool home = w.stays_at_home;
+            for (auto slot : w.movable) {
+                if (!fixed[slot]) home = true;
+                else if (seen[target_[slot]] != i + 1) { seen[target_[slot]] = i + 1; ++remote; }
+            }
+            if (!remote) continue;
+            const auto after = costs_.commit_ns.find({remote + home, home});
+            if (before == costs_.commit_ns.end() || after == costs_.commit_ns.end()) return {};
+            saved -= w.transactions * (after->second - before->second);
+        }
+        return saved;
+    }
+};
 }
 
-FixedRules Optimizer::RandomPages(size_t limit, double fraction, uint64_t seed) const {
-    std::vector<std::pair<double, Page>> ranked;
+FixedRules Optimizer::Candidates() const {
+    FixedRules selected;
     for (const auto& [page, entry] : baseline_.Pages()) {
         if (page.first >= 10000 || page.second <= 0 || entry.transactions.empty()) continue;
-        double acquire = 0;
-        for (const auto& sample : entry.costs)
-            if (sample.record.operation().compare(0, 8, "acquire_") == 0)
-                acquire += sample.record.total_ns();
-        if (acquire > 0) ranked.emplace_back(-acquire, page);
-    }
-    std::sort(ranked.begin(), ranked.end());
-    if (ranked.size() > limit) ranked.resize(limit);
-    // Sample whole observed page-key groups. Independent key coins would mix
-    // Fixed/Fusion on the same page and not calibrate the action we evaluate.
-    std::mt19937_64 random(seed);
-    FixedRules selected;
-    for (const auto& [_, page] : ranked) {
-        const double coin = double(random() >> 11) / double(uint64_t(1) << 53);
-        if (coin >= fraction) continue;
         std::map<int, uint64_t> demand;
-        for (size_t number : baseline_.Pages().at(page).transactions) {
+        for (size_t number : entry.transactions) {
             const auto& t = baseline_.Transactions()[number];
             for (const auto& visit : t.pages) if (visit.page == page)
                 demand[t.record.home()] += visit.reads + visit.writes;
@@ -44,6 +105,27 @@ FixedRules Optimizer::RandomPages(size_t limit, double fraction, uint64_t seed) 
         if (target >= 0) selected[page] = target;
     }
     return selected;
+}
+
+// Sample distinct pages in proportion to the number of baseline transactions
+// that touched them. Cold pages remain eligible without dominating the calibration.
+FixedRules Optimizer::RandomPages(const FixedRules& candidates, size_t limit, double fraction, uint64_t seed) const {
+    std::mt19937_64 random(seed);
+    std::vector<std::pair<double, Page>> draw;
+    for (const auto& [page, target] : candidates) {
+        const double u = (1 + (random() >> 11)) / double(uint64_t(1) << 53);
+        draw.emplace_back(-std::log(u) / baseline_.Pages().at(page).transactions.size(), page);
+    }
+    const auto n = std::min(limit, draw.size());
+    std::partial_sort(draw.begin(), draw.begin() + n, draw.end());
+    FixedRules sampled;
+    for (size_t i = 0; i < n; ++i) {
+        if (double(random() >> 11) / double(uint64_t(1) << 53) < fraction) {
+            const auto page = draw[i].second;
+            sampled.emplace(page, candidates.at(page));
+        }
+    }
+    return sampled;
 }
 
 RuleSet Optimizer::Keys(const FixedRules& pages, uint64_t version, const std::string& protocol) const {
@@ -65,60 +147,71 @@ RuleSet Optimizer::Keys(const FixedRules& pages, uint64_t version, const std::st
 }
 
 FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedRules& pages,
-        uint64_t version, const std::string& protocol, std::ostream& out) const {
-    FixCostTable result; result.distributed_protocol = protocol;
-    out << "kind\ttable\tpage\thome\ttarget\twrite\tcount\tmean_ns\n";
+        uint64_t version, const std::string& protocol, std::ostream& legacy,
+        std::ostream& access_report, std::ostream& commit_report) const {
+    FixCostTable result;
+    result.distributed_protocol = protocol;
+    legacy << "kind\ttable\tpage\thome\ttarget\twrite\tcount\tmean_ns\n" << std::setprecision(15);
+    access_report << "route\toperation\tcount\ttotal_us\tus_per_call\n" << std::fixed << std::setprecision(6);
+    commit_report << "phase\tprotocol\twriters\thome_writes\tcount\ttotal_us\tus_per_commit\n"
+                  << std::fixed << std::setprecision(6);
+    Sample samples[2][2];
     for (const auto& [page, target] : pages) {
-        std::map<std::pair<int, bool>, Sample> samples;
-        const auto fixed = calibration.Pages().find(page);
-        if (fixed != calibration.Pages().end()) {
-            for (const auto& sample : fixed->second.costs) {
-                const auto& c = sample.record;
-                // Participant Fetch time is nested inside this remote timing.
-                if (c.operation() == "remote_read" || c.operation() == "remote_write")
-                    samples[{sample.node, c.operation() == "remote_write"}].Add(c.count(), c.total_ns());
-            }
-        }
-        // Same-node accesses retain the existing local Fetch approximation.
-        // No synthetic zero or cross-page fallback for unobserved combinations.
-        for (const auto& sample : baseline_.Pages().at(page).costs) {
-            const auto& c = sample.record;
-            if (sample.node == target && (c.operation() == "local_read" || c.operation() == "local_write"))
-                samples[{target, c.operation() == "local_write"}].Add(c.count(), c.total_ns());
-        }
-        for (const auto& [key, sample] : samples) if (sample.count) {
-            result.access_ns[{page, key.first, target, key.second}] = sample.Mean();
-            out << "access\t" << page.first << '\t' << page.second << '\t' << key.first << '\t'
-                << target << '\t' << key.second << '\t' << sample.count << '\t' << sample.Mean() << '\n';
+        const auto entry = calibration.Pages().find(page);
+        if (entry == calibration.Pages().end()) continue;
+        for (const auto& [home, cost] : entry->second.costs) {
+            const auto& op = cost.operation();
+            const bool remote = home != target;
+            const bool read = remote ? (op == "remote_read" || op == "remote_conflict_read")
+                                     : (op == "local_read" || op == "acquire_read");
+            const bool write = remote ? (op == "remote_write" || op == "remote_conflict_write")
+                                      : (op == "local_write" || op == "acquire_write" || op == "acquire_upgrade");
+            if (read || write) samples[remote][write].Add(cost.count(), cost.total_ns());
         }
     }
-    std::map<FixCostTable::CommitKey, Sample> commits;
-    auto observe = [&](const WorkloadIndex& index, bool baseline) {
+    for (bool remote : {false, true}) for (bool write : {false, true}) {
+        const auto& sample = samples[remote][write];
+        access_report << (remote ? "remote" : "local") << '\t' << (write ? "write" : "read")
+                      << '\t' << sample.count << '\t' << sample.ns / 1e3 << '\t';
+        if (sample.count) {
+            result.access_ns[remote][write] = sample.Mean();
+            access_report << *result.access_ns[remote][write] / 1e3;
+            legacy << (remote ? "remote_access" : "local_access") << "\t-1\t-1\t-1\t-1\t"
+                   << write << '\t' << sample.count << '\t' << sample.Mean() << '\n';
+        } else {
+            access_report << "N/A";
+        }
+        access_report << '\n';
+    }
+    for (bool fixed : {false, true}) {
+        const auto& index = fixed ? calibration : baseline_;
+        std::map<FixCostTable::CommitKey, Sample> commits;
         for (const auto& entry : index.Transactions()) {
             const auto& t = entry.record;
             if (!t.complete() || !t.committed()) continue;
-            if (t.protocol() != protocol) throw std::runtime_error("mixed commit protocols in calibration");
-            if (!baseline && t.rule_version() != version)
-                throw std::runtime_error("transaction used a different calibration rule version");
+            if (t.protocol() != protocol || (fixed && t.rule_version() != version))
+                throw std::runtime_error("unexpected protocol or rule version in calibration");
             const std::set<int> writers(t.writers().begin(), t.writers().end());
-            const bool local = writers.count(t.home());
-            const bool distributed = writers.size() > size_t(local);
-            // Keep the Fusion baseline for local paths, calibration for remote paths.
-            if (distributed == baseline) continue;
-            commits[{writers.size(), local}].Add(1, t.commit_ns());
+            commits[{writers.size(), writers.count(t.home()) != 0}].Add(1, t.commit_ns());
         }
-    };
-    observe(baseline_, true); observe(calibration, false);
-    for (const auto& [path, sample] : commits) {
-        result.commit_ns[path] = sample.Mean();
-        out << "commit\t-1\t-1\t" << path.second << '\t' << path.first << "\t-1\t"
-            << sample.count << '\t' << sample.Mean() << '\n';
+        for (const auto& [path, sample] : commits) {
+            commit_report << (fixed ? "calibration" : "baseline") << '\t' << protocol << '\t'
+                          << path.first << '\t' << path.second << '\t' << sample.count << '\t'
+                          << sample.ns / 1e3 << '\t' << sample.Mean() / 1e3 << '\n';
+            // Fusion supplies the original local path. Price every path with a remote
+            // writer from the fixed calibration window. Both windows remain visible above.
+            if (fixed == (path.first > size_t(path.second))) {
+                result.commit_ns[path] = sample.Mean();
+                legacy << "commit\t-1\t-1\t" << path.second << '\t' << path.first << "\t-1\t"
+                       << sample.count << '\t' << sample.Mean() << '\n';
+            }
+        }
     }
     return result;
 }
 
 FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& costs,
-        size_t group_size, size_t beam_width, std::ostream& out) const {
+        size_t limit, size_t group_size, size_t beam_width, std::ostream& out) const {
     CostEvaluator evaluator(baseline_);
     FixedRules usable;
     out << "kind\ttable\tpage\ttarget\texecution_saved_ns\tcommit_added_ns\tnet_saved_ns\treason\n";
@@ -132,10 +225,12 @@ FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& c
         for (const auto& missing : e.missing_costs) out << ' ' << missing;
         out << '\n';
         if (!e.error.empty() || !e.execution_saved_ns) continue;
-        usable[page] = target;
         seeds.emplace_back(-*e.execution_saved_ns, page);
     }
     std::sort(seeds.begin(), seeds.end());
+    if (seeds.size() > limit) seeds.resize(limit);
+    for (const auto& seed : seeds) usable.emplace(seed.second, candidates.at(seed.second));
+    const FusionRuleCosts score(baseline_, usable, seeds, costs);
     FixedRules best;
     double best_saved = 0;
     for (const auto& [_, seed] : seeds) {
@@ -162,7 +257,7 @@ FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& c
             for (const auto& state : beam) for (bool fixed : {false, true}) {
                 auto rules = state.rules;
                 if (fixed) rules[page] = usable.at(page); else rules.erase(page);
-                if (!expanded.count(rules)) expanded[rules] = evaluator.EvaluateFixedPages(rules, costs).net_saved_ns;
+                if (!expanded.count(rules)) expanded[rules] = score.Net(rules);
             }
             beam.clear();
             for (auto& [rules, saved] : expanded) beam.push_back({rules, saved});
@@ -177,6 +272,9 @@ FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& c
             best = beam.front().rules; best_saved = *beam.front().saved;
         }
     }
+    const auto exact = evaluator.EvaluateFixedPages(best, costs).net_saved_ns;
+    if (!exact || std::abs(*exact - best_saved) > 1e-3 + 1e-8 * std::abs(best_saved))
+        throw std::runtime_error("search gain disagrees with baseline transaction replay");
     out << "selected\t-1\t-1\t-1\tN/A\tN/A\t" << best_saved << "\tpages=" << best.size() << '\n';
     return best;
 }

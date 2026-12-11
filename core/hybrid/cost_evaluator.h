@@ -10,10 +10,8 @@ namespace hybrid {
 using FixedRules = std::map<WorkloadIndex::PageKey, int>;
 
 struct FixCostTable {
-    // Mean cost per logical read/write, including local access when home == target.
-    // Calibration explicitly uses local Fetch as an approximation for home == target.
-    using AccessKey = std::tuple<WorkloadIndex::PageKey, int, int, bool>; // page, home, target, write
-    std::map<AccessKey, double> access_ns;
+    // Phase-two request-weighted mean by [remote][write]. No samples means no price.
+    std::optional<double> access_ns[2][2];
     // Total commit-path cost for a chosen protocol/environment, not per-participant cost.
     // (0,false): read-only; (1,true): home-only; (1,false): one remote writer.
     using CommitKey = std::pair<size_t, bool>; // distinct writers, home is a writer

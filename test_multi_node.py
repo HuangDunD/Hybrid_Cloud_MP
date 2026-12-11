@@ -1227,6 +1227,8 @@ def fetch_collection_results(combo_dir, build_dir, mode):
                                 # The case root already contains this window. Preserve the old reader path.
                                 (local / 'page_costs.tsv').symlink_to(os.path.relpath(
                                     Path(combo_dir, entry.filename), local))
+                            elif entry.filename in ('cost_model_access.tsv', 'cost_model_commit.tsv'):
+                                sftp.get(source, str(Path(combo_dir, entry.filename)))
                             else:
                                 sftp.get(source, str(target))
                 download(reply['directory'], Path(combo_dir, 'hybrid'))
@@ -1716,7 +1718,7 @@ class BenchmarkPlan:
         BenchmarkPlan.set_state(root, case, mode, run_fingerprint, 'running')
         directory = BenchmarkPlan.result_path(root, case, mode)
         for pattern in (
-            'summary_human.txt', 'summary_matrix.txt', 'stats.log', 'page_cost_*.tsv', 'page_cost_*.tsv.tmp', 'hybrid_reply.json', 'hybrid/**/*.tsv',
+            'summary_human.txt', 'summary_matrix.txt', 'stats.log', 'page_cost_*.tsv', 'page_cost_*.tsv.tmp', 'cost_model_access.tsv', 'cost_model_commit.tsv', 'hybrid_reply.json', 'hybrid/**/*.tsv',
             'hybrid/**/*.json', 'hybrid/**/complete', 'node*/result.txt',
             'node*/effective_config.json', 'node*/compute.out', 'node*/page_hold.tsv',
             'node*/page_cost.tsv', 'node*/page_cost_prewarm.tsv', 'node*/page_*.tsv.gz',

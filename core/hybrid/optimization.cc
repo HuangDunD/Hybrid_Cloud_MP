@@ -90,15 +90,20 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         publish(fusion, "baseline");
         auto baseline = collect("baseline", request->baseline_seconds(), version);
         Optimizer optimizer(*baseline);
-        const auto random = optimizer.RandomPages(request->candidate_pages(), request->random_fraction(), request->seed());
+        const auto candidates = optimizer.Candidates();
+        const auto random = optimizer.RandomPages(candidates, request->candidate_pages(), request->random_fraction(), request->seed());
         const auto calibration_version = ++version;
         publish(optimizer.Keys(random, version, request->protocol()), "calibration");
         auto calibration = collect("calibration", request->calibration_seconds(), version);
         std::ofstream costs(directory / "calibrated_costs.tsv");
-        const auto table = optimizer.Calibrate(*calibration, random, calibration_version, request->protocol(), costs);
+        std::ofstream access(directory / "cost_model_access.tsv"), commits(directory / "cost_model_commit.tsv");
+        const auto table = optimizer.Calibrate(*calibration, random, calibration_version, request->protocol(),
+                                              costs, access, commits);
+        access.close(); commits.close();
+        if (!access || !commits) throw std::runtime_error("cannot save cost model tables");
         costs.close();
         std::ofstream search(directory / "search.tsv");
-        const auto selected = optimizer.Search(random, table, request->group_size(), request->beam_width(), search);
+        const auto selected = optimizer.Search(candidates, table, request->candidate_pages(), request->group_size(), request->beam_width(), search);
         search.close();
         if (!costs || !search) throw std::runtime_error("cannot save calibration/search diagnostics");
         const auto estimate = CostEvaluator(*baseline).EvaluateFixedPages(selected, table);

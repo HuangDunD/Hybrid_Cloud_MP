@@ -110,12 +110,12 @@ FixEstimate CostEvaluator::EvaluateFixNewPage(WorkloadIndex::PageKey page, int t
         for (bool write : {false, true}) {
             const uint64_t count = write ? visits.second : visits.first;
             if (!count) continue;
-            const auto cost = costs.access_ns.find({page, home, target_node, write});
-            if (cost == costs.access_ns.end() || !ValidCost(cost->second)) {
+            const auto cost = costs.access_ns[home != target_node][write];
+            if (!cost || !ValidCost(*cost)) {
                 have_fixed = false;
                 missing.insert("fixed logical access: home=" + std::to_string(home) +
                     " target=" + std::to_string(target_node) + (write ? " write" : " read"));
-            } else fixed += count * cost->second;
+            } else fixed += count * *cost;
         }
     }
     if (have_observed) result.observed_access_ns = observed;
