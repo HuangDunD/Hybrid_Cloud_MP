@@ -56,6 +56,13 @@ Hybrid 使用原有三个阶段的时长。两种模式共用同一个逐页导�
    同一事务的提交增量在完整候选配置里只计算一次。空规则一直保留为收益为零的基线。
    发布选择结果后再收集一个 `optimized` 窗口，给出实际执行／提交时间与成功、回滚数量。
 
+束搜索按候选页排名分配位图下标，每位表示该页是否 Fixed，目标节点在搜索前确定。
+保留页面状态的分支沿用父状态的得分。翻转一位时，加减该页的执行节省，再通过倒排索引
+找到受影响的压缩写集合，撤销旧提交增量并计入新提交增量。缺少提交单价的集合单独计数，
+后续翻转可能使其重新可计价。得分接近浮点舍入误差时，按原有顺序复算。
+同分时仍按选中页面的表号和页号序列比较。最终方案继续通过基线事务回放校验。
+回归测试目标为 `hybrid_optimizer_test`。
+
 每个 DTX 在 TxBegin 保存不可变规则快照，执行时 `MixExecutor(table,key,rid,write)`
 查找目标；旧事务继续使用旧规则，新事务使用新规则。节点逐个收到规则后即可接纳新事务，
 不暂停负载。全部节点确认后才开始新阶段采集；采集事务按 rule_version 过滤，
@@ -100,8 +107,12 @@ run_mode = 'time'
 run_seconds = 60  # 包含采集、快照导出、搜索和发布；留出计算时间
 hybrid_options = dict(protocol='2pc-cornus', baseline_seconds=5, calibration_seconds=5,
                       evaluation_seconds=5, random_fraction=0.5, seed=1,
-                      candidate_pages=64, group_size=4, beam_width=8)
+                      candidate_pages=1000, group_size=8, beam_width=8)
 ```
+
+`candidate_pages` 同时限制随机标定的抽样池和按收益排序的搜索范围，两阶段独立选页。
+候选页充足且 `random_fraction=0.5` 时，默认标定期预计固定 500 页（原来为 32 页），
+实际数量随抽样结果变化。扩大标定范围可能改变远程访问比例和测得的单价。
 
 脚本将参数写入配置；meta server 读取 `hybrid_pipeline`，在现有预热完成同步点
 自动启动三阶段流程。预热为 0 时在初始启动同步点启动。没有额外的 Optimize RPC，

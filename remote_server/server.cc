@@ -56,8 +56,8 @@ public:
             hybrid_request_.set_evaluation_seconds(options.get("evaluation_seconds").get_uint64(5));
             hybrid_request_.set_random_fraction(options.get("random_fraction").get_double(0.5));
             hybrid_request_.set_seed(options.get("seed").get_uint64(1));
-            hybrid_request_.set_candidate_pages(options.get("candidate_pages").get_uint64(64));
-            hybrid_request_.set_group_size(options.get("group_size").get_uint64(4));
+            hybrid_request_.set_candidate_pages(options.get("candidate_pages").get_uint64(1000));
+            hybrid_request_.set_group_size(options.get("group_size").get_uint64(8));
             hybrid_request_.set_beam_width(options.get("beam_width").get_uint64(8));
         }
 

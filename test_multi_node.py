@@ -50,9 +50,10 @@ modes = ['2pc-cornus']
 # Add 'hybrid' to modes for one Fusion → random Fixed → optimized run.
 # Use time mode; leave enough run_seconds for all windows plus search/publication (e.g. 60).
 # One chosen distributed commit protocol for the entire Hybrid run.
+# candidate_pages limits both the random calibration pool and the search pool.
 hybrid_options = dict(protocol='2pc-cornus', baseline_seconds=5, calibration_seconds=5,
                       evaluation_seconds=5, random_fraction=0.5, seed=1,
-                      candidate_pages=64, group_size=4, beam_width=8)
+                      candidate_pages=1000, group_size=8, beam_width=8)
 bench_names = ['ycsb']
 thread_num = 8
 # YCSB 按每笔事务的操作数分配读写，SmallBank 按事务类型分配读写。

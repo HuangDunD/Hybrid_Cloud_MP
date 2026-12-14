@@ -30,7 +30,7 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
     if (!request->baseline_seconds() || !request->calibration_seconds() || !request->evaluation_seconds() ||
         request->baseline_seconds() > 3600 || request->calibration_seconds() > 3600 || request->evaluation_seconds() > 3600 ||
         !std::isfinite(request->random_fraction()) || request->random_fraction() <= 0 || request->random_fraction() > 1 ||
-        !request->candidate_pages() || request->candidate_pages() > 1024 ||
+        !request->candidate_pages() || request->candidate_pages() > Optimizer::kMaxCandidates ||
         !request->group_size() || request->group_size() > 8 || !request->beam_width() || request->beam_width() > 64 ||
         (request->protocol() != "2pc" && request->protocol() != "2pc-cornus" && request->protocol() != "2pc-cornus-opt")) {
         reply->set_error("invalid collection duration, sampling/search budget or commit protocol"); return;

@@ -1,7 +1,10 @@
 #include "hybrid/optimizer.h"
 #include <algorithm>
-#include <iomanip>
+#include <array>
+#include <bitset>
 #include <cmath>
+#include <iomanip>
+#include <limits>
 #include <random>
 #include <stdexcept>
 
@@ -27,11 +30,33 @@ class FusionRuleCosts {
     std::vector<size_t> target_;
     std::vector<double> saved_;
     std::vector<Writes> writes_;
-    const FixCostTable& costs_;
+    using Bitmap = std::bitset<Optimizer::kMaxCandidates>;
+    std::vector<std::vector<size_t>> affected_; // candidate slot -> compressed write groups
+    std::vector<size_t> page_order_;            // slots in FixedRules key order
+    std::vector<std::array<std::optional<double>, 2>> delta_; // [remote writers][home writes]
+    double rounding_unit_ = 0;
+
+    std::optional<double> CommitDelta(const Writes& w, const Bitmap& fixed) const {
+        bool home = w.stays_at_home;
+        Bitmap seen;
+        size_t remote = 0;
+        for (auto slot : w.movable) {
+            if (!fixed[slot]) home = true;
+            else if (!seen[target_[slot]]) {
+                seen.set(target_[slot]);
+                ++remote;
+            }
+        }
+        if (!remote) return 0.0;
+        return delta_[remote][home];
+    }
+
 public:
     FusionRuleCosts(const WorkloadIndex& baseline, const FixedRules& candidates,
                     const std::vector<std::pair<double, Page>>& ranked, const FixCostTable& costs)
-        : costs_(costs) {
+        : affected_(ranked.size()) {
+        if (ranked.size() > Optimizer::kMaxCandidates)
+            throw std::invalid_argument("too many Hybrid search candidates");
         std::map<int, size_t> nodes;
         for (const auto& [negative_saved, page] : ranked) {
             slots_[page] = target_.size();
@@ -57,34 +82,118 @@ public:
             movable.erase(std::unique(movable.begin(), movable.end()), movable.end());
             ++counts[{home, std::move(movable)}];
         }
-        for (const auto& [key, count] : counts) writes_.push_back({key.first, key.second, count});
+        for (const auto& [key, count] : counts) {
+            for (auto slot : key.second) affected_[slot].push_back(writes_.size());
+            writes_.push_back({key.first, key.second, count});
+        }
+        for (const auto& entry : slots_) page_order_.push_back(entry.second);
+
+        // Preprice each reachable writer count. A missing bucket must not
+        // discard a partial state: another flip can make it priceable again.
+        delta_.resize(nodes.size() + 1);
+        const auto before = costs.commit_ns.find({1, true});
+        double max_delta = 0;
+        bool integral = true;
+        for (size_t n = 1; n < delta_.size(); ++n) for (bool home : {false, true}) {
+            const auto after = costs.commit_ns.find({n + home, home});
+            if (before == costs.commit_ns.end() || after == costs.commit_ns.end()) continue;
+            const double delta = after->second - before->second;
+            delta_[n][home] = delta;
+            max_delta = std::max(max_delta, std::abs(delta));
+            integral &= std::trunc(delta) == delta;
+        }
+        // Bound roundoff per addition, including cancellation. Integer sums
+        // that fit exactly need no slow path even on tie-heavy workloads.
+        double magnitude = max_delta * baseline.Transactions().size();
+        for (double value : saved_) {
+            magnitude += std::abs(value);
+            integral &= std::trunc(value) == value;
+        }
+        if (!integral || magnitude >= 0x1p52)
+            rounding_unit_ = 8 * std::numeric_limits<double>::epsilon() * magnitude;
     }
 
-    std::optional<double> Net(const FixedRules& rules) const {
+    struct State {
+        Bitmap fixed;
         double saved = 0;
-        std::vector<bool> fixed(target_.size());
-        for (const auto& [page, node] : rules) {
-            const auto slot = slots_.at(page);
-            fixed[slot] = true;
-            saved += saved_[slot];
-        }
-        // Distinct remote writers per transaction group, even when several pages share a target.
-        std::vector<size_t> seen(target_.size());
-        const auto before = costs_.commit_ns.find({1, true});
-        for (size_t i = 0; i < writes_.size(); ++i) {
+        size_t missing = 0;
+        size_t operations = 0;
+        mutable std::optional<double> ordered;
+    };
+
+    size_t Slot(Page page) const { return slots_.at(page); }
+
+    State Flip(const State& parent, size_t slot) const {
+        State next = parent;
+        next.fixed.flip(slot);
+        next.ordered.reset();
+        next.saved += next.fixed[slot] ? saved_[slot] : -saved_[slot];
+        next.operations += 1 + 2 * affected_[slot].size();
+        for (auto i : affected_[slot]) {
             const auto& w = writes_[i];
-            size_t remote = 0;
-            bool home = w.stays_at_home;
-            for (auto slot : w.movable) {
-                if (!fixed[slot]) home = true;
-                else if (seen[target_[slot]] != i + 1) { seen[target_[slot]] = i + 1; ++remote; }
-            }
-            if (!remote) continue;
-            const auto after = costs_.commit_ns.find({remote + home, home});
-            if (before == costs_.commit_ns.end() || after == costs_.commit_ns.end()) return {};
-            saved -= w.transactions * (after->second - before->second);
+            if (auto old = CommitDelta(w, parent.fixed)) next.saved += w.transactions * *old;
+            else --next.missing;
+            if (auto now = CommitDelta(w, next.fixed)) next.saved -= w.transactions * *now;
+            else ++next.missing;
         }
+        return next;
+    }
+
+    // Preserve the original addition order for diagnostics and close calls.
+    double Ordered(const State& state) const {
+        if (state.ordered) return *state.ordered;
+        double saved = 0;
+        for (auto slot : page_order_) if (state.fixed[slot]) saved += saved_[slot];
+        for (const auto& w : writes_)
+            saved -= w.transactions * CommitDelta(w, state.fixed).value();
+        state.ordered = saved;
         return saved;
+    }
+
+    int Compare(const State& a, const State& b) const {
+        if (a.missing || b.missing) return int(!a.missing) - int(!b.missing);
+        double x = a.saved, y = b.saved;
+        if (rounding_unit_ && std::abs(x - y) <= rounding_unit_ *
+            (a.operations + b.operations + 2 * (saved_.size() + writes_.size()))) {
+            x = Ordered(a);
+            y = Ordered(b);
+        }
+        return (x > y) - (x < y);
+    }
+
+    // Only group members can differ. Keep one common selected key after
+    // each run of variable keys to distinguish a prefix from a later key.
+    std::vector<size_t> TieOrder(const State& winner, const std::vector<Page>& group) const {
+        Bitmap variable;
+        for (const auto& page : group) variable.set(Slot(page));
+        std::vector<size_t> order;
+        order.reserve(2 * group.size());
+        for (auto slot : page_order_) {
+            if (variable[slot] || (winner.fixed[slot] && !order.empty() && variable[order.back()]))
+                order.push_back(slot);
+        }
+        return order;
+    }
+
+    bool Better(const State& a, const State& b, const std::vector<size_t>& order) const {
+        if (int cmp = Compare(a, b)) return cmp > 0;
+        // FixedRules compares the sorted *selected* keys, including the case
+        // where one list is a prefix of the other. Rank order is different.
+        for (auto it = order.begin(); it != order.end(); ++it) {
+            if (a.fixed[*it] == b.fixed[*it]) continue;
+            const bool left = a.fixed[*it];
+            const auto& other = left ? b.fixed : a.fixed;
+            const bool more = std::any_of(it + 1, order.end(), [&](auto s) { return other[s]; });
+            return left == more;
+        }
+        return false;
+    }
+
+    FixedRules Rules(const State& state, const FixedRules& candidates) const {
+        FixedRules result;
+        for (const auto& [page, slot] : slots_)
+            if (state.fixed[slot]) result.emplace(page, candidates.at(page));
+        return result;
     }
 };
 }
@@ -231,8 +340,9 @@ FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& c
     if (seeds.size() > limit) seeds.resize(limit);
     for (const auto& seed : seeds) usable.emplace(seed.second, candidates.at(seed.second));
     const FusionRuleCosts score(baseline_, usable, seeds, costs);
-    FixedRules best;
-    double best_saved = 0;
+    using State = FusionRuleCosts::State;
+    State winner;
+    std::vector<State> beam, expanded;
     for (const auto& [_, seed] : seeds) {
         // Jointly reconsider pages sharing transactions, including already selected
         // pages. A seed need not remain Fixed in the winning configuration.
@@ -250,28 +360,27 @@ FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& c
             if (group.size() == group_size) break;
             group.push_back(page);
         }
-        struct State { FixedRules rules; std::optional<double> saved; };
-        std::vector<State> beam{{best, best_saved}};
+        const auto tie_order = score.TieOrder(winner, group);
+        beam.assign(1, winner);
         for (const auto& page : group) {
-            std::map<FixedRules, std::optional<double>> expanded;
-            for (const auto& state : beam) for (bool fixed : {false, true}) {
-                auto rules = state.rules;
-                if (fixed) rules[page] = usable.at(page); else rules.erase(page);
-                if (!expanded.count(rules)) expanded[rules] = score.Net(rules);
+            const auto slot = score.Slot(page);
+            expanded.clear();
+            // Group pages are distinct. Keeping or flipping this new slot
+            // cannot merge two different prefixes, so no dedup map is needed.
+            for (const auto& state : beam) {
+                expanded.push_back(state);
+                expanded.push_back(score.Flip(state, slot));
             }
-            beam.clear();
-            for (auto& [rules, saved] : expanded) beam.push_back({rules, saved});
-            std::sort(beam.begin(), beam.end(), [](const State& a, const State& b) {
-                if (bool(a.saved) != bool(b.saved)) return bool(a.saved);
-                if (a.saved && a.saved != b.saved) return *a.saved > *b.saved;
-                return a.rules < b.rules;
+            std::sort(expanded.begin(), expanded.end(), [&](const State& a, const State& b) {
+                return score.Better(a, b, tie_order);
             });
-            if (beam.size() > beam_width) beam.resize(beam_width);
+            if (expanded.size() > beam_width) expanded.resize(beam_width);
+            beam.swap(expanded);
         }
-        if (!beam.empty() && beam.front().saved && *beam.front().saved > best_saved) {
-            best = beam.front().rules; best_saved = *beam.front().saved;
-        }
+        if (!beam.empty() && score.Compare(beam.front(), winner) > 0) winner = beam.front();
     }
+    const auto best = score.Rules(winner, usable);
+    const auto best_saved = score.Ordered(winner);
     const auto exact = evaluator.EvaluateFixedPages(best, costs).net_saved_ns;
     if (!exact || std::abs(*exact - best_saved) > 1e-3 + 1e-8 * std::abs(best_saved))
         throw std::runtime_error("search gain disagrees with baseline transaction replay");
