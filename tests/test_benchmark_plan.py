@@ -34,6 +34,64 @@ class NodeConfigTest(unittest.TestCase):
                 self.assertEqual(path.read_text(), raw)
 
 
+class HybridCalibrationTest(unittest.TestCase):
+    def test_cli_selects_hybrid_without_editing_script(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, 'modes', ['2pc-cornus']):
+            root = Path(tmp, 'plan')
+            bench.main(['--plan-only', '--result-dir', str(root), '--modes', 'hybrid',
+                        '--run-seconds', '60', '--calibration-pages', 'hot', '--calibration-home'])
+            self.assertEqual(bench.modes, ['2pc-cornus'])
+            self.assertEqual(bench.plan.read_plan(root)[0]['modes'], ['hybrid'])
+            saved = json.loads((root / 'config.json').read_text())
+            pipeline = saved['config']['compute_node_config.json']['hybrid_pipeline']
+            self.assertTrue(pipeline['calibration_hot_pages'] and pipeline['calibration_home'])
+            self.assertEqual(pipeline['min_home_samples'], 100)
+
+    def test_cli_plan_and_node_configs(self):
+        def plan(*flags):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp, 'plan')
+                bench.main(['--plan-only', '--result-dir', str(root), *flags])
+                saved = json.loads((root / 'config.json').read_text())
+                case = bench.plan.read_plan(root)[0]
+                pipeline = saved['config']['compute_node_config.json']['hybrid_pipeline']
+                for node in (None, 0):
+                    files = bench.case_configs(saved['config'], case, 'hybrid', node)
+                    self.assertEqual(files['compute_node_config.json']['hybrid_pipeline'], pipeline)
+                return pipeline, saved['run_fingerprint']
+
+        defaults = bench.hybrid_options.copy()
+        with patch.object(bench, 'modes', ['hybrid']):
+            original, old_id = plan()
+            self.assertEqual(original['random_fraction'], 0.5)
+            self.assertFalse({'calibration_hot_pages', 'calibration_home', 'min_home_samples'} & original.keys())
+            self.assertEqual(dict(original, calibration_hot_pages=False, calibration_home=False,
+                                  min_home_samples=100), defaults)
+            self.assertEqual(plan('--calibration-pages', 'weighted_random', '--random-fraction', '0.5',
+                                  '--min-home-samples', '100'), (original, old_id))
+            full, full_id = plan('--random-fraction', '1')
+            self.assertEqual(full, dict(original, random_fraction=1.0))
+            self.assertNotEqual(full_id, old_id)
+            hot, hot_id = plan('--calibration-pages', 'hot')
+            self.assertEqual(hot, dict(defaults, calibration_hot_pages=True))
+            self.assertNotEqual(hot_id, old_id)
+            self.assertEqual(plan('--calibration-pages', 'hot', '--random-fraction', '0.75'), (hot, hot_id))
+            adjusted, adjusted_id = plan('--calibration-pages', 'hot', '--calibration-home',
+                                         '--min-home-samples', '25')
+            self.assertEqual(adjusted, dict(hot, calibration_home=True, min_home_samples=25))
+            self.assertNotEqual(adjusted_id, hot_id)
+        self.assertEqual(bench.hybrid_options, defaults)
+
+    def test_invalid_calibration_options(self):
+        for option, values in [('--calibration-pages', ['unknown']),
+                               ('--random-fraction', ['0', '-0.1', '1.01', 'nan', 'inf']),
+                               ('--min-home-samples', ['0', '-1', '0.5', str(2**64)])]:
+            for value in values:
+                with self.subTest(option=option, value=value), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        bench.parse_options([option, value])
+
+
 class IdReusePlanTest(unittest.TestCase):
     def setUp(self):
         self.settings = dict(

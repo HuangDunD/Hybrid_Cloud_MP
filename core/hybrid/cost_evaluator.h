@@ -17,6 +17,7 @@ struct FixCostTable {
     using CommitKey = std::pair<size_t, bool>; // distinct writers, home is a writer
     std::map<CommitKey, double> commit_ns;
     std::string distributed_protocol;
+    bool home_from_calibration = false;
 };
 
 struct FixEstimate {

@@ -56,6 +56,82 @@ struct Fixture {
 
 int main() {
     {
+        // Rank by distinct transactions, including aborts. Page 1 has four
+        // keys but only one transaction. Page 2 wins the tie with page 4.
+        Fixture f;
+        f.Page(1, 1, 1);
+        f.Page(2, 2, 1);
+        f.Page(3, 1, 1);
+        f.Page(4, 0, 1);
+        f.Write({1, 1, 1, 1, 2, 3, 4});
+        f.Write({2, 3, 4});
+        f.Write({3});
+        f.rows.mutable_transactions(2)->set_committed(false);
+        f.index.Append(0, f.rows);
+        const Optimizer opt(f.index);
+        if (!opt.HotPages(f.targets, 0).empty() ||
+            opt.HotPages(f.targets, 1) != FixedRules{{{0, 3}, 1}} ||
+            opt.HotPages(f.targets, 2) != FixedRules{{{0, 2}, 2}, {{0, 3}, 1}} ||
+            opt.HotPages(f.targets, 8) != f.targets)
+            throw std::runtime_error("unexpected Hybrid calibration page ranking");
+    }
+    {
+        Fixture f;
+        f.Page(1, 1, 40);
+        f.Write({1, 2});
+        f.rows.mutable_transactions(0)->set_protocol("2pc-cornus");
+        f.rows.mutable_transactions(0)->set_commit_ns(100);
+        f.index.Append(0, f.rows);
+
+        WorkloadIndex calibration{2};
+        ReadReply rows;
+        auto* op = rows.add_costs();
+        op->set_operation("remote_write");
+        op->set_page_id(1);
+        op->set_count(1);
+        op->set_total_ns(10);
+        auto sample = [&](std::initializer_list<int> writers, int ns) {
+            auto* t = rows.add_transactions();
+            t->set_protocol("2pc-cornus");
+            t->set_rule_version(2);
+            t->set_committed(true);
+            t->set_complete(true);
+            for (int writer : writers) t->add_writers(writer);
+            t->set_commit_ns(ns);
+            return t;
+        };
+        sample({0}, 140);
+        sample({0}, 160);
+        sample({0}, 500)->set_committed(false);
+        sample({0}, 500)->set_complete(false);
+        sample({0, 1}, 170);
+        sample({1}, 180);
+        calibration.Append(0, rows);
+
+        const Optimizer opt(f.index);
+        auto prices = [&](auto... policy) {
+            std::ostringstream legacy, access, commits;
+            return opt.Calibrate(calibration, f.targets, 2, "2pc-cornus", legacy, access, commits, policy...);
+        };
+        const auto original = prices();
+        const auto adjusted = prices(true, 2);
+        if (original.commit_ns.at({1, true}) != 100 ||
+            prices(true, 3).commit_ns != original.commit_ns ||
+            adjusted.commit_ns.at({1, true}) != 150)
+            throw std::runtime_error("unexpected Hybrid home-only calibration or fallback");
+        for (const auto* table : {&original, &adjusted})
+            if (table->commit_ns.at({2, true}) != 170 || table->commit_ns.at({1, false}) != 180 ||
+                table->commit_ns.count({3, true}))
+                throw std::runtime_error("unexpected Hybrid remote commit prices");
+
+        // Page 2 stays at home. Moving page 1 saves 30 ns in access time,
+        // against 70 ns of extra commit time by default or 20 ns when adjusted.
+        std::ostringstream log;
+        if (!opt.Search(f.targets, original, 1, 1, 8, log).empty() ||
+            opt.Search(f.targets, adjusted, 1, 1, 8, log) != f.targets)
+            throw std::runtime_error("unexpected Hybrid calibrated decision: " + log.str());
+    }
+    {
         // Neither single page is priceable. Both together have one remote
         // writer, even with repeated keys on a page and two identical patterns.
         Fixture f;

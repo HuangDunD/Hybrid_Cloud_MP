@@ -54,7 +54,11 @@ public:
             hybrid_request_.set_baseline_seconds(options.get("baseline_seconds").get_uint64(5));
             hybrid_request_.set_calibration_seconds(options.get("calibration_seconds").get_uint64(5));
             hybrid_request_.set_evaluation_seconds(options.get("evaluation_seconds").get_uint64(5));
-            hybrid_request_.set_random_fraction(options.get("random_fraction").get_double(0.5));
+            const auto fraction = options.get("random_fraction");
+            hybrid_request_.set_random_fraction(fraction.is_int64() ? double(fraction.get_int64()) : fraction.get_double(0.5));
+            hybrid_request_.set_calibration_hot_pages(options.get("calibration_hot_pages").get_bool(false));
+            hybrid_request_.set_calibration_home(options.get("calibration_home").get_bool(false));
+            hybrid_request_.set_min_home_samples(options.get("min_home_samples").get_uint64(100));
             hybrid_request_.set_seed(options.get("seed").get_uint64(1));
             hybrid_request_.set_candidate_pages(options.get("candidate_pages").get_uint64(1000));
             hybrid_request_.set_group_size(options.get("group_size").get_uint64(8));

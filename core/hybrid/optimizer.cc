@@ -237,6 +237,24 @@ FixedRules Optimizer::RandomPages(const FixedRules& candidates, size_t limit, do
     return sampled;
 }
 
+FixedRules Optimizer::HotPages(const FixedRules& candidates, size_t limit) const {
+    // WorkloadIndex counts each transaction once per page, including aborts.
+    std::vector<std::pair<size_t, Page>> ranked;
+    ranked.reserve(candidates.size());
+    for (const auto& entry : candidates)
+        ranked.emplace_back(baseline_.Pages().at(entry.first).transactions.size(), entry.first);
+    const auto n = std::min(limit, ranked.size());
+    std::partial_sort(ranked.begin(), ranked.begin() + n, ranked.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    FixedRules sampled;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& page = ranked[i].second;
+        sampled.emplace(page, candidates.at(page));
+    }
+    return sampled;
+}
+
 RuleSet Optimizer::Keys(const FixedRules& pages, uint64_t version, const std::string& protocol) const {
     RuleSet result; result.set_version(version); result.set_protocol(protocol);
     std::map<std::pair<int, uint64_t>, int> keys;
@@ -257,7 +275,8 @@ RuleSet Optimizer::Keys(const FixedRules& pages, uint64_t version, const std::st
 
 FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedRules& pages,
         uint64_t version, const std::string& protocol, std::ostream& legacy,
-        std::ostream& access_report, std::ostream& commit_report) const {
+        std::ostream& access_report, std::ostream& commit_report,
+        bool calibration_home, uint64_t min_home_samples) const {
     FixCostTable result;
     result.distributed_protocol = protocol;
     legacy << "kind\ttable\tpage\thome\ttarget\twrite\tcount\tmean_ns\n" << std::setprecision(15);
@@ -292,6 +311,7 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
         }
         access_report << '\n';
     }
+    std::map<FixCostTable::CommitKey, Sample> chosen;
     for (bool fixed : {false, true}) {
         const auto& index = fixed ? calibration : baseline_;
         std::map<FixCostTable::CommitKey, Sample> commits;
@@ -307,14 +327,21 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
             commit_report << (fixed ? "calibration" : "baseline") << '\t' << protocol << '\t'
                           << path.first << '\t' << path.second << '\t' << sample.count << '\t'
                           << sample.ns / 1e3 << '\t' << sample.Mean() / 1e3 << '\n';
-            // Fusion supplies the original local path. Price every path with a remote
-            // writer from the fixed calibration window. Both windows remain visible above.
+            // Keep both raw windows in the report. Override only the Home-only
+            // bucket when enough complete, successful samples were collected.
             if (fixed == (path.first > size_t(path.second))) {
-                result.commit_ns[path] = sample.Mean();
-                legacy << "commit\t-1\t-1\t" << path.second << '\t' << path.first << "\t-1\t"
-                       << sample.count << '\t' << sample.Mean() << '\n';
+                chosen[path] = sample;
+            } else if (fixed && calibration_home && path.first == 1 && path.second &&
+                       sample.count >= min_home_samples) {
+                chosen[path] = sample;
+                result.home_from_calibration = true;
             }
         }
+    }
+    for (const auto& [path, sample] : chosen) {
+        result.commit_ns[path] = sample.Mean();
+        legacy << "commit\t-1\t-1\t" << path.second << '\t' << path.first << "\t-1\t"
+               << sample.count << '\t' << sample.Mean() << '\n';
     }
     return result;
 }

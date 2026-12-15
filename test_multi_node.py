@@ -47,13 +47,14 @@ undo_buffer_pool_size_pages = None  # 默认 1_310_720 页（5 GiB）
 
 # 按 bench_names 的顺序跑负载，每组参数按 modes 顺序跑完。
 modes = ['2pc-cornus']
-# Add 'hybrid' to modes for one Fusion → random Fixed → optimized run.
+# Add 'hybrid' to modes for one Fusion → Fixed calibration → optimized run.
 # Use time mode; leave enough run_seconds for all windows plus search/publication (e.g. 60).
 # One chosen distributed commit protocol for the entire Hybrid run.
-# candidate_pages limits both the random calibration pool and the search pool.
+# candidate_pages limits both the calibration pool and the search pool.
+_CALIBRATION_DEFAULTS = dict(calibration_hot_pages=False, calibration_home=False, min_home_samples=100)
 hybrid_options = dict(protocol='2pc-cornus', baseline_seconds=5, calibration_seconds=5,
                       evaluation_seconds=5, random_fraction=0.5, seed=1,
-                      candidate_pages=1000, group_size=8, beam_width=8)
+                      candidate_pages=1000, group_size=8, beam_width=8, **_CALIBRATION_DEFAULTS)
 bench_names = ['ycsb']
 thread_num = 8
 # YCSB 按每笔事务的操作数分配读写，SmallBank 按事务类型分配读写。
@@ -1758,12 +1759,22 @@ plan = BenchmarkPlan
 
 def parse_options(argv=None):
     parser = argparse.ArgumentParser(description='Plan or execute a fresh benchmark run.')
+    parser.add_argument('--modes', nargs='+', choices=plan.MODES,
+                        help='execution modes in order, e.g. --modes hybrid (defaults to modes)')
     parser.add_argument('--workloads', nargs='+', choices=tuple(attempt_num_by_bench),
                         help='workloads for a new plan (defaults to bench_names)')
     parser.add_argument('--id-reuse-probs', '--id-reuse-prob', type=float, nargs='+',
                         help='one or more record ID reuse probabilities for YCSB/SmallBank (0..1; positive values require Zipfian access)')
     parser.add_argument('--id-reuse-window-size', type=int,
                         help='worker ID reuse window capacity for YCSB/SmallBank (positive integer)')
+    parser.add_argument('--calibration-pages', choices=('weighted_random', 'hot'),
+                        help='Hybrid calibration pages: weighted_random (default) or most frequently visited')
+    parser.add_argument('--random-fraction', type=float,
+                        help='fraction of pages for weighted_random in (0, 1] (default 0.5, ignored for hot)')
+    parser.add_argument('--calibration-home', action='store_true',
+                        help='price home-only commits from Hybrid calibration when enough samples exist')
+    parser.add_argument('--min-home-samples', type=int,
+                        help='minimum successful home-only commits for --calibration-home (default 100)')
     parser.add_argument('--plan-only', action='store_true', help='save case_plan.tsv/md without deployment or SSH')
     parser.add_argument('--dry-run', action='store_true', help='print the plan without running or writing files')
     parser.add_argument('--reuse-wal-files', action='store_true',
@@ -1785,7 +1796,26 @@ def parse_options(argv=None):
         args.case_ids = list(dict.fromkeys(args.case_ids))
     if args.id_reuse_window_size is not None and args.id_reuse_window_size < 1:
         parser.error('--id-reuse-window-size must be a positive integer')
+    if args.random_fraction is not None and not 0 < args.random_fraction <= 1:
+        parser.error('--random-fraction must be in (0, 1]')
+    if args.min_home_samples is not None and not 1 <= args.min_home_samples < 2**64:
+        parser.error('--min-home-samples must be a positive 64-bit unsigned integer')
     return args
+
+
+def apply_calibration_options(options, args):
+    if args.calibration_pages is not None:
+        options['calibration_hot_pages'] = args.calibration_pages == 'hot'
+    if args.random_fraction is not None and not options.get('calibration_hot_pages'):
+        options['random_fraction'] = args.random_fraction
+    if args.calibration_home:
+        options['calibration_home'] = True
+    if args.min_home_samples is not None:
+        options['min_home_samples'] = args.min_home_samples
+    # Preserve the original plan and its fingerprint when the server defaults apply.
+    if all(options.get(k, v) == v for k, v in _CALIBRATION_DEFAULTS.items()):
+        for key in _CALIBRATION_DEFAULTS:
+            options.pop(key, None)
 
 
 def prepare_plan(args, current):
@@ -1849,6 +1879,11 @@ def main(argv=None):
     args = parse_options(argv)
     compute_opt_arg()  # Reject a typo before creating results or deploying.
     current = run_settings()
+    if args.modes:
+        current['modes'] = list(dict.fromkeys(args.modes))
+    pipeline = current['config'].get('compute_node_config.json', {}).get('hybrid_pipeline')
+    if pipeline is not None:
+        apply_calibration_options(pipeline, args)
     if args.reuse_wal_files:
         current['reuse_wal_files'] = True
     if args.id_reuse_probs is not None:

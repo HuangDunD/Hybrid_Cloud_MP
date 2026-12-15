@@ -77,6 +77,9 @@ message OptimizeRequest {
     uint32 group_size = 7;
     uint32 beam_width = 8;
     string protocol = 9;
+    bool calibration_hot_pages = 10;
+    bool calibration_home = 11;
+    uint64 min_home_samples = 12;
 }
 message OptimizeReply {
     bool complete = 1;
@@ -86,6 +89,7 @@ message OptimizeReply {
     uint32 selected_pages = 5;
     uint64 rule_version = 6;
     double estimated_saved_ns = 7;
+    string home_cost_source = 8;
 }
 message CollectRequest { uint32 seconds = 1; uint64 rule_version = 2; }
 message CollectReply {

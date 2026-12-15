@@ -30,6 +30,7 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
     if (!request->baseline_seconds() || !request->calibration_seconds() || !request->evaluation_seconds() ||
         request->baseline_seconds() > 3600 || request->calibration_seconds() > 3600 || request->evaluation_seconds() > 3600 ||
         !std::isfinite(request->random_fraction()) || request->random_fraction() <= 0 || request->random_fraction() > 1 ||
+        (request->calibration_home() && !request->min_home_samples()) ||
         !request->candidate_pages() || request->candidate_pages() > Optimizer::kMaxCandidates ||
         !request->group_size() || request->group_size() > 8 || !request->beam_width() || request->beam_width() > 64 ||
         (request->protocol() != "2pc" && request->protocol() != "2pc-cornus" && request->protocol() != "2pc-cornus-opt")) {
@@ -48,6 +49,9 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
             << ",\"calibration_seconds\":" << request->calibration_seconds()
             << ",\"evaluation_seconds\":" << request->evaluation_seconds()
             << ",\"random_fraction\":" << request->random_fraction() << ",\"seed\":" << request->seed()
+            << ",\"calibration_hot_pages\":" << (request->calibration_hot_pages() ? "true" : "false")
+            << ",\"calibration_home\":" << (request->calibration_home() ? "true" : "false")
+            << ",\"min_home_samples\":" << request->min_home_samples()
             << ",\"candidate_pages\":" << request->candidate_pages() << ",\"group_size\":" << request->group_size()
             << ",\"beam_width\":" << request->beam_width() << ",\"protocol\":\"" << request->protocol() << "\"}\n";
         parameters.close();
@@ -91,14 +95,19 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         auto baseline = collect("baseline", request->baseline_seconds(), version);
         Optimizer optimizer(*baseline);
         const auto candidates = optimizer.Candidates();
-        const auto random = optimizer.RandomPages(candidates, request->candidate_pages(), request->random_fraction(), request->seed());
+        const auto sampled = request->calibration_hot_pages()
+            ? optimizer.HotPages(candidates, request->candidate_pages())
+            : optimizer.RandomPages(candidates, request->candidate_pages(), request->random_fraction(), request->seed());
         const auto calibration_version = ++version;
-        publish(optimizer.Keys(random, version, request->protocol()), "calibration");
+        publish(optimizer.Keys(sampled, version, request->protocol()), "calibration");
         auto calibration = collect("calibration", request->calibration_seconds(), version);
         std::ofstream costs(directory / "calibrated_costs.tsv");
         std::ofstream access(directory / "cost_model_access.tsv"), commits(directory / "cost_model_commit.tsv");
-        const auto table = optimizer.Calibrate(*calibration, random, calibration_version, request->protocol(),
-                                              costs, access, commits);
+        const auto table = optimizer.Calibrate(*calibration, sampled, calibration_version, request->protocol(),
+                                              costs, access, commits, request->calibration_home(), request->min_home_samples());
+        if (!table.commit_ns.count({1, true})) reply->set_home_cost_source("missing");
+        else if (table.home_from_calibration) reply->set_home_cost_source("calibration");
+        else reply->set_home_cost_source(request->calibration_home() ? "baseline_fallback" : "baseline");
         access.close(); commits.close();
         if (!access || !commits) throw std::runtime_error("cannot save cost model tables");
         costs.close();
@@ -110,7 +119,7 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         if (!estimate.net_saved_ns) throw std::runtime_error("selected configuration lacks measured costs");
         publish(optimizer.Keys(selected, ++version, request->protocol()), "optimized");
         collect("optimized", request->evaluation_seconds(), version);
-        reply->set_sampled_pages(random.size()); reply->set_selected_pages(selected.size());
+        reply->set_sampled_pages(sampled.size()); reply->set_selected_pages(selected.size());
         reply->set_rule_version(version); reply->set_estimated_saved_ns(*estimate.net_saved_ns);
         std::ofstream complete(directory / "complete"); complete << version << '\n'; complete.close();
         if (!complete) throw std::runtime_error("cannot save completion marker");
