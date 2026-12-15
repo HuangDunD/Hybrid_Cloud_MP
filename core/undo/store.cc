@@ -40,9 +40,10 @@ int Store::File(const PageKey& key, bool create) {
     const int fd = disk_.open_file(name);
     CHECK(fd >= 0);
     const auto expected = SpaceHeader(key);
-    if (!exists)
+    if (!exists) {
         disk_.write_page(fd, 0, expected.data(), PAGE_SIZE);
-    else {
+        if (flusher_) flusher_->Mark(fd, 0);
+    } else {
         PageBytes actual{};
         disk_.read_page(fd, 0, actual.data(), PAGE_SIZE);
         CHECK(actual == expected) << "undo space identity/format";
@@ -96,6 +97,7 @@ uint64_t Store::Submit(std::shared_ptr<Redo> redo) {
         state->lsn = header.lsn;
         const int fd = File(header.key, true);
         disk_.write_page(fd, header.key.number, page.data(), PAGE_SIZE);
+        if (flusher_) flusher_->Mark(fd, header.key.number);
     }
     lock.unlock();
     if (applied) state->changed.notify_all();
@@ -147,11 +149,13 @@ bool Store::Ready(const Ref& ref, const RowId& row, const mvcc::TxnId& creator,
     return true;
 }
 void Store::Sync() {
-    std::lock_guard<std::mutex> lock(file_mutex_);
-    for (const auto& file : files_) {
-        const int result = fdatasync(file.second);
-        CHECK(result == 0) << "undo replay drain sync";
+    std::vector<int> fds;
+    {
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        for (const auto& file : files_) fds.push_back(file.second);
     }
+    if (flusher_) flusher_->SyncAll(fds);
+    else for (int fd : fds) storage::PageFlusher::SyncFd(fd);
 }
 bool Store::WaitForReadWaits(uint64_t count, std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(observer_mutex_);

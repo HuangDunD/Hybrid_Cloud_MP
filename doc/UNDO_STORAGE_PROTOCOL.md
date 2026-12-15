@@ -95,6 +95,28 @@ SQL 在 OpenDb 选定数据库目录后恢复 heap 和 undo，随后重建索引
 
 undo 的 `Store::Submit` 维护每个 PageKey 的前驱队列，完整写页后推进该页 applied LSN 并唤醒读者。文件为 `UNDO_<epoch hex>_<writer>.pages`，第 0 页是空间头，数据页用本地 number。Store 没有另建常驻数据页缓冲池。
 
+### 可选的 Undo 和普通数据页后台回写
+
+在 `config/storage_node_config.json` 的 `local_storage_node` 中配置。默认开启 Undo 后台回写，普通数据页回写默认关闭。旧配置缺少相应字段时也使用下表的缺省值。
+
+| 参数 | 缺省值 | 含义 |
+|---|---|---|
+| `undo_flush_enabled` | true | 登记并定期同步 Undo 页 |
+| `undo_flush_threshold_mb` | 16 | 所有 Undo 文件合计的待同步页面量，单位 MiB，正整数 |
+| `undo_flush_max_interval_ms` | 5000 | 两类文件共同使用的最早待同步页面等待时间，单位毫秒，范围 1 至 86400000 |
+| `data_flush_enabled` | false | 同一个线程也处理普通数据页回放，允许独立开关 |
+| `data_flush_threshold_mb` | 50 | 普通数据文件合计的待同步页面量，单位 MiB，正整数 |
+
+要复现关闭回写的基线，请将 `undo_flush_enabled` 和 `data_flush_enabled` 都设为 `false`。此时不创建额外线程，也不维护位图。5 秒是调度目标，磁盘忙或正在同步其他文件时，完成时间可以更晚。
+
+Undo 的 `Store` 在页面写入成功后按文件描述符和页号登记，包括新建的空间头。普通数据页由 `LogReplay::Dispatch` 在实际应用页日志后登记，覆盖插入、删除、行更新、锁和解锁。跳过的重复日志和仍在等前驱的日志不触发。范围仅限原本在 `replayed_files_` 中管理的数据文件，不含 WAL、索引、FSM 和脱离回放的直接文件写操作。DDL 移除表进度前等待相关文件同步完毕，防止关闭后复用文件描述符。
+
+两类各有独立总量，每轮使用稀疏位图去重。总量达到阈值时，线程选择该类中待同步量最大的文件，两类都满足时轮流选择。若有文件超时，优先选择最早待同步的文件。每次只对一个文件调用 `fdatasync`，完成后重新检查。阈值控制触发时机，实际设备写入量和完成时间取决于内核及磁盘负载。
+
+同步前将该文件的位图移出待处理集合。同步过程中不持有文件表、页面或位图锁，新写入落在下一轮位图，重复修改同页也会再次登记。遇到 EINTR 重试，其他同步错误沿用存储端的致命错误处理。显式 Drain 等当前后台同步完成后仍逐文件同步。压测的 snapshot 退出路径等待在途同步并停止线程，保留原来跳过最终 Drain 的行为。
+
+`storage_timing_stats.txt` 的 `storage_undo_flush_*` 和 `storage_data_flush_*` 指标覆盖进程全程，含预热。size_calls 和 age_calls 分别统计两种触发，total_ns 和 max_ns 统计后台同步时间。submitted_bytes 是各次同步登记的页面字节之和，pending_bytes、peak_pending_bytes 和 inflight_bytes 分别为当前待处理量、待处理量峰值和在途量。关闭时这些计数为零，无法据此判断内核实际脏页数。后台回写不推进 WAL 回收位置，也不代替原有的 WAL 持久化和恢复检查。
+
 ### 主行引用和历史读取的区别
 
 MVC2 的主行 UPDATE 复用原有 flags 字节，最低位仍表示附带旧行，另两位标记本次是安装新版本（Install）还是保留已有历史引用（Retain）。Lazy 覆盖、2PC 安装使用 Install。回滚恢复旧行、解锁和交接使用 Retain。存储回放 Install 时核对 writer、同流 LSN 先后、undo 页所属完整事务身份及记录的表、RID 和 key。Retain 走主行页前驱队列，可携带另一 writer 生成的历史引用。旧格式的 0/1 字节仍可读，对能识别为同流的历史引用执行顺序检查。

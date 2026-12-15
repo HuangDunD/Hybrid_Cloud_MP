@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <thread>
 #include <iostream>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -60,6 +61,81 @@ void Death(const std::function<void()>& fn) {
     int status = 0;
     const auto waited = waitpid(pid, &status, 0);
     CHECK(waited == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+}
+void CheckUndoFlush() {
+    using namespace std::chrono_literals;
+    auto until = [](auto ready) {
+        const auto end = std::chrono::steady_clock::now() + 5s;
+        while (!ready()) {
+            CHECK(std::chrono::steady_clock::now() < end);
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    // Deliberately block the first sync to race it against a re-dirty and Drain.
+    std::promise<int> entered;
+    std::promise<void> release;
+    auto resume = release.get_future();
+    std::atomic<int> calls{0};
+    storage::PageFlusher flusher({3 * PAGE_SIZE, 30s}, [&](int fd) {
+        if (++calls == 1) {
+            entered.set_value(fd);
+            resume.wait();
+        }
+    });
+    flusher.Mark(10, 0);
+    flusher.Mark(10, 0);
+    flusher.Mark(11, 63);
+    CHECK(flusher.Stats().pending_bytes == 2 * PAGE_SIZE);
+    auto started = entered.get_future();
+    flusher.Mark(11, UINT32_MAX);
+    CHECK(started.wait_for(5s) == std::future_status::ready);
+    CHECK(started.get() == 11);
+    flusher.Mark(11, 63);
+    CHECK(flusher.Stats().inflight_bytes == 2 * PAGE_SIZE);
+    CHECK(flusher.Stats().pending_bytes == 2 * PAGE_SIZE);
+    auto drain = std::async(std::launch::async, [&] { flusher.SyncAll({10, 11}); });
+    CHECK(drain.wait_for(10ms) == std::future_status::timeout);
+    release.set_value();
+    drain.get();
+    CHECK(calls == 3 && !flusher.Stats().pending_bytes);
+    CHECK(flusher.Stats().size_calls == 1 && flusher.Stats().submitted_bytes == 2 * PAGE_SIZE);
+    flusher.Stop();
+    flusher.Stop();
+    std::atomic<int> last{-1};
+    storage::PageFlusher timed({16 * PAGE_SIZE, 25ms}, [&](int fd) { last = fd; });
+    timed.Mark(3, 64);
+    until([&] { return timed.Stats().age_calls == 1; });
+    CHECK(last == 3 && timed.Stats().pending_bytes == 0);
+    // A partial generation survives a snapshot stop. No implicit full drain.
+    storage::PageFlusher snapshot({16 * PAGE_SIZE, 30s}, [&](int) { CHECK(false); });
+    snapshot.Mark(4, 42);
+    snapshot.Stop();
+    CHECK(snapshot.Stats().pending_bytes == PAGE_SIZE);
+    // Both classes may reach the threshold while one file is in flight.
+    // The shared worker must give the other class the next turn.
+    std::promise<void> busy, finish;
+    auto second = finish.get_future();
+    std::vector<int> order;
+    storage::PageFlusher shared({PAGE_SIZE, 30s, 2 * PAGE_SIZE}, [&](int fd) {
+        order.push_back(fd);
+        if (order.size() == 1) {
+            busy.set_value();
+            second.wait();
+        }
+    });
+    shared.Mark(5, 0);
+    CHECK(busy.get_future().wait_for(5s) == std::future_status::ready);
+    shared.Mark(6, 1);
+    shared.Mark(7, 1, storage::PageKind::Data);
+    shared.Mark(7, 1, storage::PageKind::Data);
+    CHECK(shared.Stats(storage::PageKind::Data).pending_bytes == PAGE_SIZE);
+    shared.Mark(7, 2, storage::PageKind::Data);
+    finish.set_value();
+    until([&] { return shared.Stats().size_calls == 2 &&
+                       shared.Stats(storage::PageKind::Data).size_calls == 1; });
+    shared.Stop();
+    CHECK((order == std::vector<int>{5, 7, 6}));
+    std::cout << "PASS undo background sync threshold, bitmap, concurrent write, drain, age and stop\n";
 }
 void CheckDeltaChain() {
     auto original = Old(256, '\0');
@@ -380,7 +456,8 @@ public:
     }
     std::string Address() { return "127.0.0.1:" + std::to_string(server.listen_address().port); }
 };
-void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wrong_successor = false) {
+void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wrong_successor = false,
+                          storage::FlushOptions options = {}) {
     Scratch scratch;
     if (legacy) {
         for (int writer : {0, 1}) {
@@ -449,7 +526,7 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
     }
     undo::PageBytes applied{};
     {
-        LogReplay replay(&disk, nullptr, "ycsb");
+        LogReplay replay(&disk, nullptr, "ycsb", {}, options);
         LogManager durable(&disk, nullptr);
         LogManager reads(&disk, &replay);
         storage_service::StoragePoolImpl storage(&reads, &disk, nullptr, nullptr, 0, nullptr);
@@ -490,11 +567,29 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
         CHECK(reader.wait_for(0s) == std::future_status::timeout);
         replay.PublishDurable(0, undo_end, undo_bytes.size());
         CHECK(reader.get() == initial.value);
+        if (options.undo_bytes) {
+            const auto end = std::chrono::steady_clock::now() + 5s;
+            while (!replay.BackgroundStats(storage::PageKind::Undo).size_calls) {
+                CHECK(std::chrono::steady_clock::now() < end);
+                std::this_thread::sleep_for(1ms);
+            }
+        }
         replay.Drain();
+        CHECK(replay.BackgroundStats(storage::PageKind::Undo).pending_bytes == 0);
+        CHECK(replay.BackgroundStats(storage::PageKind::Undo).inflight_bytes == 0);
         disk.read_page(fd, 1, applied.data(), PAGE_SIZE);
         CHECK(applied == page1); // replaying undo alone must not install the main row
         replay.PublishDurable(0, main_end, main_bytes.size());
+        if (options.data_bytes) {
+            const auto end = std::chrono::steady_clock::now() + 5s;
+            while (!replay.BackgroundStats(storage::PageKind::Data).size_calls) {
+                CHECK(std::chrono::steady_clock::now() < end);
+                std::this_thread::sleep_for(1ms);
+            }
+        }
         replay.Drain();
+        CHECK(replay.BackgroundStats(storage::PageKind::Data).pending_bytes == 0);
+        CHECK(replay.BackgroundStats(storage::PageKind::Data).inflight_bytes == 0);
         disk.read_page(fd, 1, applied.data(), PAGE_SIZE);
         CHECK(undo::EncodeRow(mvcc::CopyRow(applied.data(), file, rid)) == undo::EncodeRow(current));
         auto next_record = record;
@@ -569,7 +664,7 @@ void CheckReferenceReplay(bool main_first = false, bool legacy = false, bool wro
     disk.write_page(fd, 1, page1.data(), PAGE_SIZE);
     std::filesystem::remove(undo::SpaceFile(key));
     for (int pass = 0; pass < 2; ++pass) {
-        LogReplay replay(&disk, nullptr, "ycsb");
+        LogReplay replay(&disk, nullptr, "ycsb", {}, options);
         undo::PageBytes actual{};
         disk.read_page(fd, 1, actual.data(), PAGE_SIZE);
         CHECK(actual == applied);
@@ -839,6 +934,7 @@ int main() {
     CheckMainLayout();
     Death([] { CheckReferenceReplay(true); });
     std::cout << "PASS main-before-undo WAL violates the replay invariant\n";
+    CheckUndoFlush();
     CheckPinnedFrameWait(true);
     CheckPinnedFrameWait(false);
     CheckLastUndoPage();
@@ -846,5 +942,8 @@ int main() {
     CheckOutOfOrderReplay();
     CheckReferenceReplay();
     CheckReferenceReplay(false, true);
+    CheckReferenceReplay(false, false, false, {2 * PAGE_SIZE, 30s});
+    CheckReferenceReplay(false, false, false, {2 * PAGE_SIZE, 30s, PAGE_SIZE});
+    CheckReferenceReplay(false, false, false, {0, 30s, PAGE_SIZE});
     std::cout << "PASS undo P2 storage foundation (not business-row MVCC)\n";
 }

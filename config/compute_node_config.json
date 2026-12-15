@@ -10,6 +10,7 @@
     "txn_system": 1,
     "batch_size": 400,
     "generate_log": 1,
+    "mvcc_commit_ts_push": true,
     "cornus_prepare_commit": 0,
     "benchmark_run_mode": "time",
     "page_cost_collect_seconds": 10,

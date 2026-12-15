@@ -22,13 +22,15 @@
 #include "util/bitmap.h"
 #include "storage/sql_recovery.h"
 #include "wal_segments.h"
+#include "storage/page_flusher.h"
 
 // A shared replay scheduler reads independent node WALs. The ordering unit is
 // (table, page): apply a record only after its prev_lsn, never by file arrival.
 class LogReplay {
 public:
     LogReplay(DiskManager* disk, SmManager* sm, const std::string mode,
-              std::unordered_map<table_id_t, std::string> table_names = {});
+              std::unordered_map<table_id_t, std::string> table_names = {},
+              storage::FlushOptions flush = {});
     ~LogReplay();
     // Finish the active replay pass and join the worker without consuming the remaining WAL.
     void StopBackgroundReplay();
@@ -60,6 +62,9 @@ public:
     void set_table_name_map(std::unordered_map<table_id_t, std::string> names);
     void BeginBenchmarkBoot(const storage_service::OpendbRequest& req, unsigned members);
     SqlRecovery& SqlImage() { return sql_recovery_; }
+    storage::FlushStats BackgroundStats(storage::PageKind kind) const {
+        return flusher_ ? flusher_->Stats(kind) : storage::FlushStats{};
+    }
     undo::Store& UndoStore() { return undo_store_; }
 private:
     SqlRecovery sql_recovery_;
@@ -104,6 +109,8 @@ private:
     std::string ResolveTableName(table_id_t table_id, const char* name, size_t size) const;
 
     DiskManager* disk_manager_;
+    std::unique_ptr<storage::PageFlusher> flusher_;
+    const bool flush_data_;
     undo::Store undo_store_;
     SmManager* sm_manager;
     std::string mode;

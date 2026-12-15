@@ -8,13 +8,15 @@
 #include <bthread/mutex.h>
 #include <bthread/condition_variable.h>
 #include "undo/redo.h"
+#include "storage/page_flusher.h"
 #include "storage/disk_manager.h"
 
 namespace undo {
 // 负责 undo 日志的回放和获取，因为后续可能调整，为了可拓展性，所以单独搞一个文件
 class Store {
 public:
-    explicit Store(DiskManager& disk) : disk_(disk) {}
+    explicit Store(DiskManager& disk, storage::PageFlusher* flusher = nullptr)
+        : disk_(disk), flusher_(flusher) {}
     ~Store();
     uint64_t Submit(std::shared_ptr<Redo> redo);  // applied count, including queued predecessors/duplicates
     PageBytes ReadPage(const PageKey& key, uint64_t required_lsn);
@@ -36,6 +38,7 @@ private:
     int File(const PageKey& key, bool create);
     bool Load(const PageKey& key, PageBytes& bytes, Header* header = nullptr);
     DiskManager& disk_;
+    storage::PageFlusher* const flusher_;  // owned and stopped by LogReplay
     std::mutex map_mutex_, file_mutex_, observer_mutex_;
     std::map<PageKey, std::shared_ptr<Progress>> progress_;
     std::map<std::string, int> files_;

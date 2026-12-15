@@ -65,6 +65,8 @@ private:
 struct RemoteTso {
     std::function<Timestamp()> snapshot;
     std::function<Timestamp(Timestamp)> commit;
+    // Client policy: allow a reader to force one replacement timestamp.
+    bool allow_commit_ts_push = true;
 };
 
 class SnapshotNode {
@@ -72,6 +74,7 @@ public:
     SnapshotNode(NodeId self, std::set<NodeId> members,
                  RemoteTso remote_tso, const Recovery& recovery = {});
     Snapshot Begin(uint64_t local_id);
+    bool CommitTsPushEnabled() const { return remote_tso_.allow_commit_ts_push; }
     uint64_t PendingTitWaiters() const;
     Timestamp AllocateCommitTs(const Context& context);
     void CertifyRemoteCommit(const Context& context, Timestamp commit_ts);
@@ -98,6 +101,13 @@ private:
         std::map<NodeId, bool> exports; // true = remote execution drained
     };
     struct PendingCommit {
+        PendingCommit(Timestamp snapshot, bool allow_push)
+            : writer_snapshot(snapshot), floor(snapshot), can_push(allow_push) {}
+        const Timestamp writer_snapshot;
+        // Under mutex_, readers may raise this exclusive lower bound until
+        // the allocator processes the first reply. Only the final C is exposed.
+        mutable Timestamp floor;
+        bool can_push;
         Timestamp commit_ts = 0; // the home installs this entry before asking the TSO
         mutable std::shared_ptr<bthread::CountdownEvent> changed;
         std::shared_ptr<bthread::CountdownEvent> WaitHandle() const;

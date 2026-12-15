@@ -58,7 +58,7 @@ target_link_libraries(undo_storage_test storage load_table core global ${BRPC_LI
 # Recompile P2 implementation as well as its checks with NDEBUG.
 add_executable(undo_storage_ndebug_test test_cases/undo_storage_test.cc
     ../core/undo/format.cc ../core/undo/redo.cc ../core/undo/store.cc
-    ../core/undo/manager.cc)
+    ../core/undo/manager.cc ../core/storage/page_flusher.cc)
 target_compile_definitions(undo_storage_ndebug_test PRIVATE NDEBUG)
 target_link_libraries(undo_storage_ndebug_test storage load_table core global ${BRPC_LIB} ${DYNAMIC_LIB})
 

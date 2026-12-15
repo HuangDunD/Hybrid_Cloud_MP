@@ -336,11 +336,13 @@ public:
             }
         }
         bool preload_pages = false;
+        mvcc::RemoteTso tso;
         {
             std::string config_filepath = "../../config/compute_node_config.json";
             auto json_config = JsonConfig::load_file(config_filepath);
             auto local_compute_node = json_config.get("local_compute_node");
             preload_pages = local_compute_node.get("benchmark_preload_pages").get_bool(false);
+            tso.allow_commit_ts_push = local_compute_node.get("mvcc_commit_ts_push").get_bool(true);
             hybrid_enabled_ = SYSTEM_MODE == 4 && local_compute_node.get("hybrid_enabled").get_bool(false);
             two_pc_variant_configured_ = TwoPCVariantConfigured(local_compute_node);
             two_pc_variant_ = ReadTwoPCVariant(local_compute_node, SYSTEM_MODE == 4);
@@ -435,14 +437,13 @@ public:
             std::set<mvcc::NodeId> members;
             for (int i = 0; i < ComputeNodeCount; ++i) members.insert(mvcc::NodeId(i));
             CHECK(members.size() == size_t(ComputeNodeCount));
-            mvcc::RemoteTso tso;
             tso.snapshot = [this, floor = recovery.max_commit_ts] {
                 benchmark_stats::ScopedTimer timer(benchmark_stats::tso_snapshot_rpc);
                 return mvcc::GetSnapshotTs(node_->page_table_channel, floor);
             };
-            tso.commit = [this](mvcc::Timestamp snapshot) {
+            tso.commit = [this](mvcc::Timestamp floor) {
                 benchmark_stats::ScopedTimer timer(benchmark_stats::tso_commit_rpc);
-                return mvcc::GetCommitTs(node_->page_table_channel, snapshot);
+                return mvcc::GetCommitTs(node_->page_table_channel, floor);
             };
             mvcc_runtime_ = std::make_unique<mvcc::LazyRuntime>(epoch, node_->getNodeID(),
                 std::move(members), MakeUndoWal(), *this, nodes_channel, std::move(tso),

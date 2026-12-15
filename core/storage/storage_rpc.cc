@@ -147,6 +147,19 @@ namespace storage_service{
             out << "storage_page_replay_wait_time_ns=" << replay->PageWaitTimeNs() << std::endl;
             benchmark_stats::storage_undo_redo.Dump(out, "storage_undo_redo");
             benchmark_stats::storage_undo_validate.Dump(out, "storage_undo_validate");
+            auto dump_flush = [&](const char* prefix, storage::PageKind kind) {
+                const auto flush = replay->BackgroundStats(kind);
+                out << prefix << "size_calls=" << flush.size_calls << '\n'
+                    << prefix << "age_calls=" << flush.age_calls << '\n'
+                    << prefix << "submitted_bytes=" << flush.submitted_bytes << '\n'
+                    << prefix << "total_ns=" << flush.total_ns << '\n'
+                    << prefix << "max_ns=" << flush.max_ns << '\n'
+                    << prefix << "pending_bytes=" << flush.pending_bytes << '\n'
+                    << prefix << "inflight_bytes=" << flush.inflight_bytes << '\n'
+                    << prefix << "peak_pending_bytes=" << flush.peak_pending_bytes << '\n';
+            };
+            dump_flush("storage_undo_flush_", storage::PageKind::Undo);
+            dump_flush("storage_data_flush_", storage::PageKind::Data);
             out << "storage_wal_durable_bytes=" << replay->DurableBytes() << std::endl;
             out << "storage_replay_read_bytes=" << replay->ReadBytes() << std::endl;
             out << "storage_replay_records_read=" << replay->RecordsRead() << std::endl;

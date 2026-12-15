@@ -498,7 +498,24 @@ int main(int argc, char* argv[]) {
       LoadData(machine_id, machine_num, mode, rm_manager.get(), compute_config, recovering, replay_tables);
     }
 
-    auto log_replay = std::make_shared<LogReplay>(disk_manager.get(), sm_manager, mode, std::move(replay_tables));
+    storage::FlushOptions flush;
+    auto threshold = [&](const std::string& prefix, bool enabled_by_default, int64_t default_mb) -> uint64_t {
+      if (!local_node.get(prefix + "_flush_enabled").get_bool(enabled_by_default)) return 0;
+      const auto mb = local_node.get(prefix + "_flush_threshold_mb").get_int64(default_mb);
+      CHECK(mb > 0 && mb <= (1LL << 30)) << "invalid " << prefix << "_flush_threshold_mb";
+      return uint64_t(mb) << 20;
+    };
+    flush.undo_bytes = threshold("undo", true, 16);
+    flush.data_bytes = threshold("data", false, 50);
+    if (flush.undo_bytes || flush.data_bytes) {
+      const auto age = local_node.get("undo_flush_max_interval_ms").get_int64(5000);
+      CHECK(age > 0 && age <= 86400000) << "invalid undo_flush_max_interval_ms";
+      flush.max_age = std::chrono::milliseconds(age);
+      LOG(INFO) << "Replay background sync: undo=" << flush.undo_bytes << " data=" << flush.data_bytes
+                << " bytes, max age=" << age << " ms";
+    }
+    auto log_replay = std::make_shared<LogReplay>(disk_manager.get(), sm_manager, mode,
+                                                  std::move(replay_tables), flush);
     const auto wal_preallocate_size = local_node.get("wal_preallocate_size");
     const double wal_preallocate_bytes = wal_preallocate_size.get_size_bytes();
     CHECK_LT(wal_preallocate_bytes, std::ldexp(1.0, 64));

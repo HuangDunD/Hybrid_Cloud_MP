@@ -6,6 +6,11 @@
     "local_meta_port": 15981,
     "random_generate": true,
     "page_read_io": "buffered",
+    "undo_flush_enabled": true,
+    "undo_flush_threshold_mb": 16,
+    "undo_flush_max_interval_ms": 5000,
+    "data_flush_enabled": false,
+    "data_flush_threshold_mb": 50,
     "wal_preallocate_size": "8GB"
   }
 }

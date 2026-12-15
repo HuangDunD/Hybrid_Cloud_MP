@@ -134,6 +134,7 @@ int main(int argc, char* argv[]) {
             result_file << "hybrid_online_active=" << g_compute_server->OnlineCostActive() << '\n';
             if (g_compute_server->IsMvccWorkload()) {
                 result_file << "mvcc_commit_protocol=remote_tso_tit" << '\n';
+                result_file << "mvcc_commit_ts_push=" << g_compute_server->Mvcc().Snapshots().CommitTsPushEnabled() << '\n';
                 benchmark_stats::DumpMvccTimings(result_file);
                 undo_create_stats::Dump(result_file);
                 result_file << "mvcc_epoch=" << g_compute_server->Mvcc().Epoch() << '\n';

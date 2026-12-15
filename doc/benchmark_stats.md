@@ -294,15 +294,25 @@ stats.log 和 comparison.csv 使用 case_id。旧 final_human/final_matrix 的�
 
 2026-12-06 的数值事务 ID 修改同时缩小了行头：`RowFields` 为 80 字节，`DataItem` 为 152 字节；主行/文件格式为 MVC3/RMV3，undo 页与完整记录格式为 3、紧凑 redo 为 4。各节点需统一更新二进制，旧格式数据需重新生成；不支持用本版直接续跑旧数据文件。
 
-Lazy、2PC 和 mix 的事务均向 `remote_server` 获取时间戳。每笔事务在 home 节点 begin 时取一次快照 S；写事务完成版本安装后，提交时取一次 C。参与节点复用同一事务的 S，只读提交不申请 C。从旧协议升级时整集群停机并统一替换二进制。SQL 重启时沿用数据库 WAL 和 remote_server 工作目录，`mvcc_tso.watermark` 保存预留编号上限。
+Lazy、2PC、mix 和 Hybrid 的事务均向 `remote_server` 获取时间戳。每笔事务在 Home 节点 Begin 时取一次快照 S，参与节点复用同一事务的 S。写事务提交时申请 C，只读提交不申请 C。从旧协议升级时整集群停机并统一替换二进制。SQL 重启时沿用数据库 WAL 和 remote_server 工作目录，`mvcc_tso.watermark` 保存预留编号上限。
+
+`compute_node_config.json` 中的 `local_compute_node.mvcc_commit_ts_push` 默认开启。
+在 Home 处理首次取号回复前，读者可提高提交下界并读旧版本。若候选号不大于下界，写者补取一次。
+设置为 `false` 后只保留写事务自身快照提供的下界。每个计算节点在 `result.txt` 输出实际开关值。
 
 | 输出字段 | 计时范围 |
 | --- | --- |
 | `tso_snapshot_rpc` | Begin 向 remote_server 取 S，在调用端从进入取号函数到拿到回复 |
-| `tso_commit_rpc` | Commit 向 remote_server 取 C，相同的调用端计时边界 |
+| `tso_commit_rpc` | 向 remote_server 申请写事务时间戳的所有请求，包含补取 |
+| `tso_commit_retry` | 因读者提高下界而补取的请求，已计入上一行 |
 | `commit_wal_wait` | 写事务带 C 的提交记录从入队到拿回持久化应答 |
 | `tit_local_commit` | 在 home 把事务标记为已提交并通知等待者 |
 | `tit_status_rpc`、`tit_pending_wait` | 跨节点查创建者状态的往返耗时、在创建者节点等待确定状态的耗时 |
+
+`stats.log` 的 `mvcc_commit_ts_push` 表汇总各节点的 `tit_push_bypass_count`、首次取号数、补取数和补取百分比。
+读者计数按 Home 状态查询统计，只计 S 高于写者快照且借助提高后的下界提前返回的查询，包含补取期间复用下界的查询。
+同一事务可能查询多次。补取百分比为 `100 × 补取数 / (取号总数 - 补取数)`，无首次请求时显示 N/A。
+`comparison.csv` 对应字段为 `tit_push_bypass_count`、`tso_commit_retry_count` 和 `tso_commit_retry_pct`。
 
 每个计算节点的 `node*/result.txt` 记录 `*_count` 和累计 `*_ns`。终端和 `stats.log` 的 `mvcc_timing` 表列出 `calls`、`total_ms`、`us_per_call` 和 `us_per_attempt`。跨节点的每次调用均值为累计纳秒之和除以调用次数之和，再除以 1000。每次尝试分摊值的分母包括回滚。调用数为零时，每次调用均值显示 `N/A`。`summary_human.txt` 和 `comparison.csv` 也包含两种取号的 `*_us_per_call`。
 

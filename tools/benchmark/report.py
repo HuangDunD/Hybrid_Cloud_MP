@@ -184,7 +184,8 @@ def storage_device_io(directory, files):
 # A few existing counters predate the <operation>_count naming convention.
 MVCC_COMPUTE_TIMINGS = {
     "tso_snapshot_rpc": "Begin: caller elapsed time to fetch snapshot S from remote_server",
-    "tso_commit_rpc": "Commit: caller elapsed time to fetch writer timestamp C from remote_server",
+    "tso_commit_rpc": "all writer timestamp requests to remote_server, including replacements",
+    "tso_commit_retry": "replacement requests when readers pushed past the first candidate (part of tso_commit_rpc)",
     "commit_wal_wait": "physical writer, stamped commit record enqueue through durable WAL acknowledgement",
     "tit_local_commit": "publish the durable commit decision in the writer home TIT",
     "tit_status_rpc": "creator status RPC for reads and write checks; includes any pending wait",
@@ -307,7 +308,7 @@ def create_breakdown(cluster):
 # execution slices in time_details form a partition of coordinator latency.
 MVCC_TIMING_GROUPS = {
     "mvcc_begin": ("tso_snapshot_rpc",),
-    "mvcc_commit": ("tso_commit_rpc", "commit_wal_wait", "tit_local_commit"),
+    "mvcc_commit": ("tso_commit_rpc", "tso_commit_retry", "commit_wal_wait", "tit_local_commit"),
     "mvcc_visibility": ("mvcc_visible", "tit_status_rpc", "tit_pending_wait", "undo_history_step"),
     "mvcc_record_lock": ("tit_lock_local", "tit_lock_rpc"),
     "mvcc_undo_write": ("undo_admit", "undo_begin", "undo_append", "undo_seal"),
@@ -325,7 +326,7 @@ def mvcc_timing_report(cluster, storage, attempts, *, execution_details=False, l
         per_attempt = divide(ns, attempts, 1e-3)
         overview[name + "_us_per_attempt"] = per_attempt
         per_call = divide(ns, calls, 1e-3)
-        if name in ("tso_snapshot_rpc", "tso_commit_rpc"):
+        if name in ("tso_snapshot_rpc", "tso_commit_rpc", "tso_commit_retry"):
             overview[name + "_us_per_call"] = per_call
         calls_per_attempt = divide(calls, attempts)
         overview[name + "_calls_per_attempt"] = calls_per_attempt
@@ -369,6 +370,18 @@ def mvcc_timing_report(cluster, storage, attempts, *, execution_details=False, l
                     rows.append((f"  {branch} {path}", *values))
                     titles.append(title)
     sections.append(table("mvcc_timing", columns, rows, row_titles=titles))
+    # A writer issues one initial request and at most one replacement.
+    calls = total(cluster, "tso_commit_rpc_count")
+    retries = total(cluster, "tso_commit_retry_count")
+    writers = calls - retries if number(calls) and number(retries) else None
+    bypasses = total(cluster, "tit_push_bypass_count")
+    retry_pct = divide(retries, writers, 100)
+    overview.update(tit_push_bypass_count=bypasses, tso_commit_retry_count=retries,
+                    tso_commit_retry_pct=retry_pct)
+    if number(bypasses) or number(retries):
+        sections.append(table("mvcc_commit_ts_push",
+                              ("reader_bypasses", "initial_requests", "retries", "retry_pct"),
+                              [(bypasses, writers, retries, retry_pct)]))
     if append_warning:
         sections.append(append_warning)
     zero_calls -= duplicates

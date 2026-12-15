@@ -16,6 +16,22 @@ def rows(report, section):
 
 
 class MvccReportTest(unittest.TestCase):
+    def test_commit_ts_push_counts_retries_per_writer(self):
+        nodes = [
+            dict(tso_commit_rpc_count=6, tso_commit_retry_count=2, tit_push_bypass_count=8),
+            dict(tso_commit_rpc_count=7, tso_commit_retry_count=1, tit_push_bypass_count=4),
+        ]
+        text, stats = mvcc_timing_report(nodes, {}, 20)
+        self.assertEqual(stats["tit_push_bypass_count"], 12)
+        self.assertEqual(stats["tso_commit_retry_count"], 3)
+        self.assertEqual(stats["tso_commit_retry_pct"], 30)
+        self.assertIn("mvcc_commit_ts_push", text)
+        _, idle = mvcc_timing_report([dict(tso_commit_rpc_count=0, tso_commit_retry_count=0)], {}, 1)
+        self.assertIsNone(idle["tso_commit_retry_pct"])
+        old, legacy = mvcc_timing_report([dict(tso_commit_rpc_count=4)], {}, 5)
+        self.assertNotIn("mvcc_commit_ts_push", old)
+        self.assertIsNone(legacy["tso_commit_retry_count"])
+
     def report(self, nodes, expected, mode="lazy"):
         with tempfile.TemporaryDirectory() as directory:
             case = Path(directory)

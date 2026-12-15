@@ -91,6 +91,7 @@ set(Storage_SRC
         storage/sql_recovery.cc
         storage/logreplay.cc
         undo/store.cc
+        storage/page_flusher.cc
         storage/storage_rpc.cc
         storage/sm_manager.cc
         storage/storage_service.pb.cc

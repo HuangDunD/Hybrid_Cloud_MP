@@ -189,17 +189,30 @@ Timestamp SnapshotNode::AllocateCommitTs(const Context& c) {
         }
         CHECK(!registration->second.ended);
         // A reader must see this intent before the shared TSO can expose C.
-        auto [entry, inserted] = committing_.try_emplace(c.id);
+        auto [entry, inserted] = committing_.try_emplace(c.id, c.snapshot, remote_tso_.allow_commit_ts_push);
         if (inserted) break;
         if (entry->second.commit_ts) return entry->second.commit_ts;
         WaitForChange(entry->second.WaitHandle(), lock);
     }
     lock.unlock();
-    const auto commit_ts = remote_tso_.commit(c.snapshot);
+    auto commit_ts = remote_tso_.commit(c.snapshot);
     CHECK(commit_ts > c.snapshot);
     lock.lock();
     auto& pending = committing_.at(c.id);
     CHECK(pending.commit_ts == 0);
+    // Freeze under the same mutex as ReadCreatorAt. A superseded candidate
+    // never reaches Prepare, WAL, or another caller of AllocateCommitTs.
+    pending.can_push = false;
+    if (commit_ts <= pending.floor) {
+        const Timestamp floor = pending.floor;
+        lock.unlock();
+        {
+            benchmark_stats::ScopedTimer retry(benchmark_stats::tso_commit_retry);
+            commit_ts = remote_tso_.commit(floor);
+        }
+        CHECK(commit_ts > floor);
+        lock.lock();
+    }
     pending.commit_ts = commit_ts;
     pending.Notify(); // readers with older snapshots can now follow undo
     return commit_ts;
@@ -230,12 +243,22 @@ std::optional<Status> SnapshotNode::ReadCreatorAt(const TxnId& id, Timestamp sna
     for (;;) {
         auto entry = committing_.find(id);
         if (entry == committing_.end()) return LookupLocked(id);
-        // Before C is bound even the writer doesn't know whether C <= S.
-        // Once bound, readers older than C can bypass this pending creator.
-        if (entry->second.commit_ts > snapshot) return Status{State::Committing, 0};
+        const auto& pending = entry->second;
+        if (snapshot <= pending.writer_snapshot || snapshot < pending.commit_ts)
+            return Status{State::Committing, 0};
+        if (!pending.commit_ts) {
+            // A reader may skip this version only after the home guarantees
+            // final C > S. During a retry the frozen floor still covers earlier readers.
+            if (pending.can_push && snapshot > pending.floor && snapshot < UINT64_MAX - 1)
+                pending.floor = snapshot;
+            if (snapshot <= pending.floor) {
+                benchmark_stats::tit_push_bypass_count.fetch_add(1, std::memory_order_relaxed);
+                return Status{State::Committing, 0};
+            }
+        }
         if (!waiting) waiting.emplace(benchmark_stats::tit_pending_wait);
         ++tit_waiters_;
-        WaitForChange(entry->second.WaitHandle(), lock);
+        WaitForChange(pending.WaitHandle(), lock);
         --tit_waiters_;
     }
 }

@@ -748,8 +748,11 @@ std::string LogReplay::LogFilePath(node_id_t node) {
 }
 
 LogReplay::LogReplay(DiskManager* disk, SmManager* sm, const std::string m,
-                     std::unordered_map<table_id_t, std::string> names)
-    : disk_manager_(disk), undo_store_(*disk), sm_manager(sm), mode(m), table_name_map_(std::move(names)) {
+                     std::unordered_map<table_id_t, std::string> names, storage::FlushOptions flush)
+    : disk_manager_(disk),
+      flusher_(flush.undo_bytes || flush.data_bytes ? std::make_unique<storage::PageFlusher>(flush) : nullptr),
+      flush_data_(flush.data_bytes != 0), undo_store_(*disk, flush.undo_bytes ? flusher_.get() : nullptr),
+      sm_manager(sm), mode(m), table_name_map_(std::move(names)) {
     if (mode != "sql" || !sm_manager) RecoverAndStart();
 }
 
@@ -865,6 +868,7 @@ void LogReplay::StopBackgroundReplay() {
     replay_stop_.store(true);
     cv_.notify_all();
     if (replay_thread_.joinable()) replay_thread_.join();
+    if (flusher_) flusher_->Stop();
 }
 
 void LogReplay::RegisterStream(node_id_t node, uint64_t end, bool segmented, uint64_t payload_bytes,
@@ -948,8 +952,12 @@ void LogReplay::Drain(bool report_progress) {
     }
     if (pending_records_.load() != 0) ReplayError("missing predecessor after WAL drain");
     if (report_progress) std::cerr << "[WAL drain] replay complete, syncing data and undo" << std::endl;
-    for (int fd : replayed_files_)
-        if (fdatasync(fd) != 0) ReplayError("cannot sync replayed data file");
+    if (flush_data_) {
+        flusher_->SyncAll(std::vector<int>(replayed_files_.begin(), replayed_files_.end()));
+    } else {
+        for (int fd : replayed_files_)
+            if (fdatasync(fd) != 0) ReplayError("cannot sync replayed data file");
+    }
     undo_store_.Sync();
     if (report_progress) std::cerr << "[WAL drain] sync complete" << std::endl;
 }
@@ -1012,7 +1020,8 @@ void LogReplay::PublishPageApplied(const std::string& table, page_id_t page, LLS
 void LogReplay::ForgetTableProgress(const std::string& table) {
     // DDL holds every SQL schema gate and has drained the durable WAL prefix.
     // Drop the fd before close/reuse and let a new file initialize from its own header.
-    replayed_files_.erase(disk_manager_->open_file(table));
+    const int fd = disk_manager_->open_file(table);
+    if (replayed_files_.erase(fd) && flush_data_) flusher_->SyncAll({fd});
     std::lock_guard<bthread::Mutex> guard(page_progress_mutex_);
     for (auto it = page_progress_.lower_bound({table, 0});
          it != page_progress_.end() && it->first.first == table;) {
@@ -1137,6 +1146,7 @@ void LogReplay::Dispatch(const std::shared_ptr<LogRecord>& log) {
         CheckHistory(*current);
         apply_single_log(current.get());
         replayed_files_.insert(fd);
+        if (flush_data_) flusher_->Mark(fd, key.second, storage::PageKind::Data);
         records_replayed_.fetch_add(1);
         auto page = waiting_.find(key);
         if (page == waiting_.end()) break;

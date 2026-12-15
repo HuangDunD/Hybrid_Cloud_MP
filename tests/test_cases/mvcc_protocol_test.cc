@@ -1,4 +1,5 @@
 #include "common/fatal_checks.h"
+#include "dtx/benchmark_stats.h"
 #include "mvcc/protocol.h"
 #include <atomic>
 #include <chrono>
@@ -31,7 +32,7 @@ struct Cluster {
 };
 void RemoteTsoDelayedReply() {
     using namespace std::chrono_literals;
-    std::atomic<Timestamp> timestamp{0};
+    std::atomic<Timestamp> timestamp{80};
     std::promise<void> allocated, deliver;
     auto allocated_at_tso = allocated.get_future();
     auto reply = deliver.get_future();
@@ -42,40 +43,128 @@ void RemoteTsoDelayedReply() {
         reply.wait();
         return c;
     }};
+    tso.allow_commit_ts_push = false;
     SnapshotNode home(0, {0, 1}, tso);
     SnapshotNode peer(1, {0, 1}, tso);
+    const auto old = peer.Begin(1);
+    timestamp = 100;
     const auto writer = home.Begin(1);
     const Version changed{writer.context().id, false, false};
-    const auto old = peer.Begin(1);
-    CHECK_EQ(old.context().snapshot, 0);
+    const auto same = peer.Begin(2);
+    // An unrelated commit advances the TSO before this writer requests C.
+    timestamp = 101;
+    const auto between = peer.Begin(3);
     auto commit = std::async(std::launch::async, [&] { return home.AllocateCommitTs(writer.context()); });
     CHECK(allocated_at_tso.wait_for(5s) == std::future_status::ready);
-    const auto recent = peer.Begin(2);
-    CHECK_EQ(recent.context().snapshot, 1);
+    const auto recent = peer.Begin(4);
+    CHECK_EQ(recent.context().snapshot, 102);
 
     auto read = [&](const Snapshot& view) {
         return Visible(view, changed, home.ReadCreatorAt(changed.creator, view.context().snapshot));
     };
-    auto read_old = std::async(std::launch::async, [&] { return read(old); });
+    // Even with pushes disabled, S <= writer.snapshot can skip C.
+    auto early = std::async(std::launch::async, [&] {
+        return read(old) == Visibility::FollowHistory && read(same) == Visibility::FollowHistory;
+    });
+    CHECK(early.wait_for(5s) == std::future_status::ready && early.get());
+    CHECK_EQ(home.PendingTitWaiters(), 0);
+    auto read_between = std::async(std::launch::async, [&] { return read(between); });
     auto read_recent = std::async(std::launch::async, [&] { return read(recent); });
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (home.PendingTitWaiters() != 2) {
-        CHECK(std::chrono::steady_clock::now() < deadline) << "both readers must wait for the unbound C";
+        CHECK(std::chrono::steady_clock::now() < deadline) << "readers above the writer snapshot must wait for C";
         std::this_thread::yield();
     }
 
     deliver.set_value();
-    CHECK(commit.wait_for(5s) == std::future_status::ready && commit.get() == 1);
-    CHECK(read_old.wait_for(5s) == std::future_status::ready && read_old.get() == Visibility::FollowHistory);
+    CHECK(commit.wait_for(5s) == std::future_status::ready && commit.get() == 102);
+    CHECK(read_between.wait_for(5s) == std::future_status::ready && read_between.get() == Visibility::FollowHistory);
     CHECK(home.Lookup(changed.creator)->state == State::Committing);
     CHECK_EQ(home.PendingTitWaiters(), 1);
     CHECK(read_recent.wait_for(0s) != std::future_status::ready);
-    home.CertifyRemoteCommit(writer.context(), 1);
+    home.CertifyRemoteCommit(writer.context(), 102);
     CHECK(read_recent.wait_for(5s) == std::future_status::ready && read_recent.get() == Visibility::Value);
-    CHECK(read(old) == Visibility::FollowHistory && read(recent) == Visibility::Value);
+    CHECK(read(old) == Visibility::FollowHistory && read(same) == Visibility::FollowHistory);
+    CHECK(read(between) == Visibility::FollowHistory && read(recent) == Visibility::Value);
     home.End(writer, State::Committed);
     peer.End(old);
+    peer.End(same);
+    peer.End(between);
     peer.End(recent);
+}
+
+void ReaderPushesCommitFloor(bool retry) {
+    using namespace std::chrono_literals;
+    benchmark_stats::ResetBenchmarkStats();
+    std::atomic<Timestamp> timestamp{100};
+    std::atomic<unsigned> calls{0};
+    std::promise<void> allocated[2], deliver[2];
+    RemoteTso tso{[&] { return timestamp.load(); }, [&](Timestamp floor) {
+        const auto i = calls++;
+        CHECK(i < 2);
+        CHECK_EQ(floor, i == 0 ? 100u : 105u);
+        const auto c = ++timestamp;
+        allocated[i].set_value();
+        CHECK(deliver[i].get_future().wait_for(5s) == std::future_status::ready);
+        return c;
+    }};
+    SnapshotNode home(0, {0, 1}, tso), peer(1, {0, 1}, tso);
+    const auto writer = home.Begin(1);
+    const Version changed{writer.context().id, false, false};
+    auto allocate = [&] { return home.AllocateCommitTs(writer.context()); };
+    auto read = [&](const Snapshot& view) {
+        return Visible(view, changed, home.ReadCreatorAt(changed.creator, view.context().snapshot));
+    };
+    timestamp = 101;
+    const auto between = peer.Begin(1);
+    auto commit = std::async(std::launch::async, allocate);
+    CHECK(allocated[0].get_future().wait_for(5s) == std::future_status::ready);
+    const auto first = peer.Begin(2); // S = 102, equal to the first candidate
+    CHECK(read(between) == Visibility::FollowHistory); // C = 102 still suffices
+    if (retry) {
+        CHECK(read(first) == Visibility::FollowHistory);
+        timestamp = 105; // unrelated writers advance the clock
+    }
+    const auto high = peer.Begin(3);
+    if (retry) {
+        CHECK(read(high) == Visibility::FollowHistory);
+        CHECK(read(between) == Visibility::FollowHistory); // cannot lower the floor
+    }
+    auto duplicate = std::async(std::launch::async, allocate);
+    deliver[0].set_value();
+    if (retry) {
+        CHECK(allocated[1].get_future().wait_for(5s) == std::future_status::ready);
+        CHECK(read(high) == Visibility::FollowHistory); // covered by the frozen floor
+    } else {
+        CHECK(commit.wait_for(5s) == std::future_status::ready);
+    }
+    const auto final_view = peer.Begin(4);
+    auto latest = std::async(std::launch::async, [&] { return read(final_view); });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (home.PendingTitWaiters() != 1) {
+        CHECK(std::chrono::steady_clock::now() < deadline) << "cannot push a retry or a bound C";
+        std::this_thread::yield();
+    }
+    if (retry) deliver[1].set_value();
+    CHECK(commit.wait_for(5s) == std::future_status::ready);
+    const auto c = commit.get();
+    CHECK_EQ(c, retry ? 106u : 102u);
+    CHECK(duplicate.wait_for(5s) == std::future_status::ready && duplicate.get() == c);
+    CHECK_EQ(calls.load(), retry ? 2u : 1u);
+    CHECK_EQ(benchmark_stats::tso_commit_retry.count.load(), retry ? 1u : 0u);
+    CHECK_EQ(benchmark_stats::tit_push_bypass_count.load(), retry ? 5u : 1u);
+    CHECK(latest.wait_for(0s) != std::future_status::ready);
+    home.CertifyRemoteCommit(writer.context(), c);
+    CHECK(latest.wait_for(5s) == std::future_status::ready && latest.get() == Visibility::Value);
+    CHECK(read(between) == Visibility::FollowHistory);
+    CHECK(read(first) == (retry ? Visibility::FollowHistory : Visibility::Value));
+    CHECK(read(high) == (retry ? Visibility::FollowHistory : Visibility::Value));
+    CHECK(CheckWrite(between, changed, home.Lookup(changed.creator)) == WriteCheck::SnapshotConflict);
+    home.End(writer, State::Committed);
+    peer.End(between);
+    peer.End(first);
+    peer.End(high);
+    peer.End(final_view);
 }
 void VisibilityAndConflict() {
     Cluster x;
@@ -178,5 +267,7 @@ int main() {
     RecoveredSnapshot();
     VisibilityAndConflict();
     RemoteTsoDelayedReply();
+    ReaderPushesCommitFloor(true);
+    ReaderPushesCommitFloor(false);
     std::cout << "mvcc_protocol_test: all checks passed\n";
 }

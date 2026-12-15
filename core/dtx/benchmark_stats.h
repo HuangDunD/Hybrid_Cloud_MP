@@ -205,6 +205,8 @@ inline std::array<LogWaitRow, LogWaitCount> log_waits;
 inline LogWaitRow commit_wal_wait;
 inline LogWaitRow tso_snapshot_rpc;
 inline LogWaitRow tso_commit_rpc;
+inline LogWaitRow tso_commit_retry; // subset of tso_commit_rpc
+inline std::atomic<uint64_t> tit_push_bypass_count{0};
 inline LogWaitRow tit_local_commit;
 inline LogWaitRow tit_status_rpc;
 inline LogWaitRow tit_pending_wait;
@@ -230,6 +232,7 @@ inline const NamedTiming mvcc_timings[] = {
     {"commit_wal_wait", commit_wal_wait},
     {"tso_snapshot_rpc", tso_snapshot_rpc},
     {"tso_commit_rpc", tso_commit_rpc},
+    {"tso_commit_retry", tso_commit_retry},
     {"tit_local_commit", tit_local_commit},
     {"tit_status_rpc", tit_status_rpc},
     {"tit_pending_wait", tit_pending_wait},
@@ -249,6 +252,7 @@ inline const NamedTiming mvcc_timings[] = {
 
 inline void DumpMvccTimings(std::ostream& out) {
     for (const auto& timing : mvcc_timings) timing.row.Dump(out, timing.name);
+    out << "tit_push_bypass_count=" << tit_push_bypass_count.load(std::memory_order_relaxed) << '\n';
 }
 
 inline LogWaitRow storage_undo_redo, storage_undo_validate;
@@ -315,6 +319,7 @@ inline void ResetBenchmarkStats() {
             row.transfer_log_wait_ns = 0; row.transfer_log_wait_count = 0;
         }
     for (const auto& timing : mvcc_timings) timing.row.Reset();
+    tit_push_bypass_count = 0;
     for (auto& row : log_waits) row.Reset();
     for (auto& row : remote_fetch) row.Reset();
     for (auto& row : log_details) row.Reset();
