@@ -1,5 +1,6 @@
 #include "hybrid/cost_evaluator.h"
 #include <cmath>
+#include <stdexcept>
 
 namespace hybrid {
 namespace {
@@ -122,7 +123,8 @@ FixEstimate CostEvaluator::EvaluateFixNewPage(WorkloadIndex::PageKey page, int t
     if (have_fixed) result.fixed_access_ns = fixed;
     if (have_observed && have_fixed) result.execution_saved_ns = observed - fixed;
 
-    double commit = 0;
+    // Only the first page crosses from the Fusion to the calibrated window.
+    double commit = current_rules.empty() ? costs.HomeShiftNs() : 0;
     bool have_commit = true;
     for (const auto& [transition, count] : transitions) {
         auto lookup = [&](FixCostTable::CommitKey path) -> std::optional<double> {
@@ -144,7 +146,7 @@ FixEstimate CostEvaluator::EvaluateFixNewPage(WorkloadIndex::PageKey page, int t
 }
 FixEstimate CostEvaluator::EvaluateFixedPages(const FixedRules& rules, const FixCostTable& costs) const {
     FixEstimate result;
-    double execution = 0, commit = 0;
+    double execution = 0, commit = rules.empty() ? 0 : costs.HomeShiftNs();
     std::set<size_t> affected;
     for (const auto& [page, target] : rules) {
         // Only reuse the execution term here: a single-page commit bucket may be

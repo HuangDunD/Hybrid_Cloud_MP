@@ -517,16 +517,16 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         (k, settings.get(k)) for k in ("case_id", "bench_name", "system_name", "node_count", "thread_num",
         "run_mode", "run_seconds", "prewarm_seconds", "mvcc_commit_protocol",
         "attempts_per_thread", "local_ratio", "zipf_theta", "tx_hot", "write_txn_ratio", "id_reuse_prob",
-        "id_reuse_window_size",
+        "id_reuse_window_size", "affinity_txn_ratio", "friend_seed",
         "generate_log", "parallel_page_fetch", "rpc_transport", "wal_transport", "hybrid_skew_threshold", "hot_key_top_n", "code_revision",
-        "source_fingerprint", "run_fingerprint")] ))
+        "source_fingerprint", "run_fingerprint") if k != "local_ratio" or k in settings] ))
     sections.append(table("node_throughput", ("node", "run_mode", "measured_s", "drain_s", "committed_tps",
         "completed_tps", "window_commits", "final_commits"), [
         (f.parent.name, n.get("benchmark_run_mode"), n.get("benchmark_measurement_seconds"),
          n.get("benchmark_drain_seconds"), n.get("benchmark_committed_tps"), n.get("benchmark_completed_tps"),
          n.get("benchmark_window_commits"), n.get("benchmark_final_commits")) for f, n in zip(files, nodes)]))
 
-    if settings.get("bench_name") in ("tatp", "sysbench"):
+    if settings.get("bench_name") in ("tatp", "sysbench", "tatp-friend", "sysbench-friend"):
         metrics = ("all_local_attempts", "zero_writer_attempts", "single_writer_attempts",
                    "multi_writer_attempts", "business_misses")
         rows = []
@@ -1035,7 +1035,7 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
         "Storage data-page count excludes metadata pages; all-page fetch time cannot be divided by that count.",
     ] + ["WARNING: " + x for x in warnings]
     overview = {k: settings.get(k) for k in ("case_id", "bench_name", "system_name", "case_name",
-                "run_mode", "run_seconds", "prewarm_seconds", "generate_log", "thread_num", "node_count", "local_ratio", "write_txn_ratio", "zipf_theta", "id_reuse_prob", "id_reuse_window_size")}
+                "run_mode", "run_seconds", "prewarm_seconds", "generate_log", "thread_num", "node_count", "local_ratio", "write_txn_ratio", "zipf_theta", "id_reuse_prob", "id_reuse_window_size", "affinity_txn_ratio", "friend_seed")}
     overview.update(sum_node_window_tps=total(cluster, "benchmark_committed_tps"), attempts=attempts, commits=commits, abort_pct=divide(aborts, attempts, 100),
                     legacy_sum_worker_tps=total(cluster, "throughput"),
                     avg_completed_attempt_ms=divide(total(cluster, "stats_txn_total_ns"), measured, 1e-6),

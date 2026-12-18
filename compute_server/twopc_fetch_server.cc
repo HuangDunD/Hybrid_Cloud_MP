@@ -229,7 +229,7 @@ bool ComputeServer::PrepareLegacy_2pc(const std::unordered_set<node_id_t>& nodes
 
 bool ComputeServer::Prepare_2pc(const prepared_2pc::Requests& requests,
                                 std::map<node_id_t, LLSN>* prepare_lsn,
-                                benchmark_stats::PrepareSample* sample){
+                                benchmark_stats::PrepareSample* sample, LLSN home_install){
     CHECK(SYSTEM_MODE == 2 || SYSTEM_MODE == 4);
     CHECK(requests.size() > 1);
     for (const auto& entry : requests) {
@@ -241,8 +241,8 @@ bool ComputeServer::Prepare_2pc(const prepared_2pc::Requests& requests,
         }
     }
     const bool local_vote = requests.count(getNodeID()) && requests.at(getNodeID()).has_mvcc();
-    auto prepare_local = [this](const auto& request, auto& response) {
-        if (SYSTEM_MODE == 4) PrepareInstalledMix(request, response);
+    auto prepare_local = [this, home_install](const auto& request, auto& response) {
+        if (SYSTEM_MODE == 4) PrepareInstalledMix(request, response, home_install);
         else {
             // Use the same validation, install, durable vote and retry path as RPC.
             twopc_service::TwoPCServiceImpl service(this);

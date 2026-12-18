@@ -1,4 +1,5 @@
 #pragma once
+#include "workload/friend_graph.h"
 #include "catalog.h"
 #include "schema.h"
 #include "compute_server/server.h"
@@ -24,7 +25,7 @@ public:
         CHECK(configured_size > 0 && configured_size <= INT32_MAX);
         CHECK(configured_range > 0 && configured_range <= configured_size);
         CHECK(WR_TXN_RATE >= 0 && WR_TXN_RATE <= 1);
-        CHECK(LOCAL_TRASACTION_RATE >= 0 && LOCAL_TRASACTION_RATE <= 1);
+        if (!affinity::workload) CHECK(LOCAL_TRASACTION_RATE >= 0 && LOCAL_TRASACTION_RATE <= 1);
         size = configured_size;
         range = configured_range;
         if (tatp) {
@@ -55,6 +56,9 @@ public:
                 }
             }
         }
+        hot_percent = cfg.get("hot_percent").get_int64();
+        CHECK(hot_percent >= 0 && hot_percent <= 100);
+        if (affinity::workload) return;  // Owners still serve the observed locality counters.
         // Walk backward to find every start whose whole logical interval is local.
         int contiguous = 0, previous = -1;
         for (int id=size-1; id>=0; --id) {
@@ -66,24 +70,22 @@ public:
             if (!tatp && !by_key && contiguous >= range) ranges[n].push_back(id);
         }
         zipf = cfg.get("use_zipfian").get_int64() == 1;
-        hot_percent = cfg.get("hot_percent").get_int64();
         auto skew = cfg.get("zipf_theta");
         double theta = skew.is_int64() ? skew.get_int64() : skew.get_double();
-        CHECK(hot_percent >= 0 && hot_percent <= 100);
         for (int n=0; n<ComputeNodeCount; ++n) {
             CHECK(!points[n].empty()) << "Every compute node needs at least one workload key";
             std::reverse(points[n].begin(), points[n].end());
             std::reverse(ranges[n].begin(), ranges[n].end());
             if (!tatp && !by_key && n == home && LOCAL_TRASACTION_RATE > 0)
                 CHECK(!ranges[n].empty()) << "range_size exceeds the local contiguous span";
-            point_gen.emplace_back(points[n].size(), theta, Next());
-            range_gen.emplace_back(std::max<size_t>(1,ranges[n].size()), theta, Next());
+            point_gen.emplace_back(points[n].size(), theta, Next(), affinity::FiniteRanks());
+            range_gen.emplace_back(std::max<size_t>(1,ranges[n].size()), theta, Next(), affinity::FiniteRanks());
         }
     }
     Outcome Run(DTX& dtx, tx_id_t tx) {
         Outcome out;
         const bool write = Chance(WR_TXN_RATE);
-        const bool local = Chance(LOCAL_TRASACTION_RATE);
+        const bool local = !affinity::workload && Chance(LOCAL_TRASACTION_RATE);
         dtx.TxBegin(tx);
         if (tatp) Tatp(dtx, write, local, out);
         else Sysbench(dtx, write, local, out);
@@ -92,6 +94,7 @@ public:
 private:
     bool tatp, by_key, zipf;
     int size, range, home, hot_percent;
+    int subscriber_anchor = -1;
     uint64_t random, checksum = 0;
     std::string distribution = "system";
     std::vector<int> owner, index_keys;
@@ -102,7 +105,9 @@ private:
     bool Chance(double probability) { return Next() < probability * 4294967296.0; }
     int Owner(int id) const { return owner[id]; }
 
-    int Pick(DTX& dtx, bool local, bool interval = false) {
+    int Pick(bool local, int anchor, bool interval = false) {
+        if (affinity::workload)
+            return affinity::PickId(anchor, size, HOT_KEY_TOP_N, hot_percent, [&] { return Next() / 4294967296.0; });
         const int node = local ? home : int(Next()%ComputeNodeCount);
         const bool restrict_range = local && interval;
         const auto& keys = restrict_range ? ranges[node] : points[node];
@@ -138,7 +143,9 @@ private:
     }
 
     void Tatp(DTX& dtx, bool write, bool local, Outcome& out) {
-        const int id = Pick(dtx, local);
+        // A TATP transaction has one subscriber. Pair consecutive requests on this worker.
+        const int id = Pick(local, subscriber_anchor);
+        if (affinity::graph.enabled()) subscriber_anchor = subscriber_anchor < 0 ? id : -1;
         const auto draw = Next()%(write ? 20 : 80);
         out.type = write ? (draw < 2 ? 3 : draw < 16 ? 4 : draw < 18 ? 5 : 6)
                          : (draw < 35 ? 0 : draw < 45 ? 1 : 2);
@@ -227,14 +234,19 @@ private:
             heap.emplace(id,nullptr);
             if (!by_key) out.local &= Owner(id) == home;
         };
-        for (auto& id : point_ids) { id = Pick(dtx,local); plan(id); }
+        int anchor = -1;
+        for (auto& id : point_ids) {
+            id = Pick(local, anchor);
+            if (anchor < 0) anchor = id;
+            plan(id);
+        }
         auto length = [&](int first) { return std::min(range, size-first); };
         for (auto& first : starts) {
-            first = Pick(dtx,local,!by_key); // modulo ownership constrains only the start
+            first = Pick(local, anchor, !by_key); // modulo ownership constrains only the start
             for (int i=0; i<length(first); ++i) plan(first+i);
         }
         if (write) for (auto& id : writes) {
-            id = Pick(dtx,local);
+            id = Pick(local, anchor);
             plan(id);
             writable.insert(id);
             writers.insert(Owner(id));

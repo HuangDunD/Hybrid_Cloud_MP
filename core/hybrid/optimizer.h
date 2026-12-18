@@ -7,7 +7,8 @@ namespace hybrid {
 class Optimizer {
     const WorkloadIndex& baseline_;
 public:
-    static constexpr size_t kMaxCandidates = 1024;
+    static constexpr size_t kMaxCalibrationPages = 1024;
+    static constexpr size_t kMaxCandidates = 8192;
     explicit Optimizer(const WorkloadIndex& baseline) : baseline_(baseline) {}
     FixedRules Candidates() const;
     FixedRules RandomPages(const FixedRules&, size_t limit, double fraction, uint64_t seed) const;

@@ -61,6 +61,7 @@ public:
             hybrid_request_.set_min_home_samples(options.get("min_home_samples").get_uint64(100));
             hybrid_request_.set_seed(options.get("seed").get_uint64(1));
             hybrid_request_.set_candidate_pages(options.get("candidate_pages").get_uint64(1000));
+            hybrid_request_.set_search_pages(options.get("search_pages").get_uint64(0));
             hybrid_request_.set_group_size(options.get("group_size").get_uint64(8));
             hybrid_request_.set_beam_width(options.get("beam_width").get_uint64(8));
         }

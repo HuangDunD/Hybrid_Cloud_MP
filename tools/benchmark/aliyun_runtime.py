@@ -270,6 +270,7 @@ def execution(b, result_dir):
                     raise RuntimeError(f'Compute binary transfer failed on {node[0]}')
 
         def run_case(root, case, mode, settings, fingerprint):
+            tpcc = case['workload'] in ('tpcc', 'tpcc-friend')
             started = time.monotonic()
             report = Path(b.plan.result_path(root, case, mode)).resolve()
             reuse = settings.get('reuse_wal_files', False)
@@ -292,7 +293,7 @@ def execution(b, result_dir):
                     if active:
                         raise RuntimeError(f'{node[0]} already running database services: {active}')
                     remote(client, f'mkdir -p {q(str(binary.parent))} && ln {q(str(cached))} {q(str(binary))}')
-                    if case['workload'] == 'tpcc':
+                    if tpcc:
                         inputs = [workspace/'config/tpcc_config.json',
                                   *(workspace/'workload/tpcc/tpcc_tables').glob('*.json')]
                         with client.open_sftp() as sftp:
@@ -310,7 +311,7 @@ def execution(b, result_dir):
                         link_image(build/name, runtime_build/name)
                     if reuse:
                         (runtime_build / 'storage_server/.benchmark-wal-ready').touch(exist_ok=False)
-                    if case['workload'] == 'tpcc':
+                    if tpcc:
                         (runtime/'config').mkdir()
                         shutil.copy2(workspace/'config/tpcc_config.json', runtime/'config')
                         (runtime/'workload').symlink_to(workspace/'workload', target_is_directory=True)

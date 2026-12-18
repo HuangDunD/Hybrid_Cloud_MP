@@ -1,4 +1,5 @@
 #include "oltp/catalog.h"
+#include "workload/friend_graph.h"
 #include "tpcc/zipf_heat.h"
 // Author: Chunyue Huang
 // Copyright (c) 2024
@@ -185,12 +186,20 @@ void MetaManager::BuildNodeKeyLists(int node_count, int mix_hot_top_n) {
       (name == "tatp" && cfg.get("key_distribution").get_str("system") != "system")) return;
 
   if (name == "tpcc") {
-    tpcc_warehouses_.Reset(node_key_lists_.at(int(TPCCTableType::kWarehouseTable)));
+    const auto& warehouses = node_key_lists_.at(int(TPCCTableType::kWarehouseTable));
+    if (affinity::workload) {
+      // Rank all warehouse IDs together, matching the global warehouse draw.
+      std::vector<itemkey_t> all;
+      for (const auto& keys : warehouses) all.insert(all.end(), keys.begin(), keys.end());
+      tpcc_warehouses_.Reset({all});
+    } else {
+      tpcc_warehouses_.Reset(warehouses);
+    }
     if (mix_hot_top_n <= 0) return;
     const auto field = cfg.get("zipf_theta");
     const double theta = field.is_int64() ? static_cast<double>(field.get_int64()) : field.get_double();
     const tpcc::RowHeat heat(tpcc_warehouses_, tpcc_partition::Dimensions::Read(),
-                             theta, LOCAL_TRASACTION_RATE, WR_TXN_RATE);
+                             theta, affinity::workload ? 1.0 : LOCAL_TRASACTION_RATE, WR_TXN_RATE);
     for (const auto& [id, owners] : node_key_lists_) {
       if (id < 0 || id > int(TPCCTableType::kOrderIndexTable)) continue;
       const auto table = TPCCTableType(id);
@@ -202,13 +211,14 @@ void MetaManager::BuildNodeKeyLists(int node_count, int mix_hot_top_n) {
     }
     return;
   }
+  const bool global_ids = affinity::workload && !cfg.get("write_owner_count").get_int64(0);
   for (const auto& [table, owners] : node_key_lists_) {
     if (name == "sysbench" && table != 0) continue;  // Index leaves have no Zipf rank.
     auto& hot = mix_zipf_hot_keys_[table];
     for (const auto& keys : owners) {
       const size_t k = std::min<size_t>(mix_hot_top_n, keys.size());
-      if (logical_id_order) {
-        // TATP and Sysbench rank point IDs in ascending order within each owner.
+      if (logical_id_order || global_ids) {
+        // Retain the per-owner top-N budget, ordered by the workload's logical ranks.
         std::vector<itemkey_t> head(k);
         std::partial_sort_copy(keys.begin(), keys.end(), head.begin(), head.end());
         hot.insert(head.begin(), head.end());

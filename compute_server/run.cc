@@ -66,7 +66,7 @@ int main(int argc, char* argv[]) {
         int thread_num_local = (int)cfg.get("local_compute_node").get("thread_num_per_machine").get_int64();
 
         handler.StartInteractiveBench(node_id , thread_num_local , SYSTEM_MODE , bench_name);
-    }else if (argc == 7) {
+    }else if (argc == 6 || argc == 7) {
         // 负载运行模式
         Handler handler;
         handler.ConfigureComputeNodeRunBench(argc, argv);
@@ -129,6 +129,7 @@ int main(int argc, char* argv[]) {
         result_file << "fetch_storage_page_time=" << (double)global_fetch_storage_page_time_ns / 1000000000.0 << '\n';
         result_file << "stats_thread_count=" << thread_num_per_node << '\n';
         if (g_compute_server != nullptr) {
+            result_file << "compact_prepare_log=" << g_compute_server->CompactPrepareLog() << '\n';
             result_file << "stats_generate_log=" << g_compute_server->IsLogEnabled() << '\n';
             result_file << "hybrid_cost_active=" << g_compute_server->CostModelActive() << '\n';
             result_file << "hybrid_online_active=" << g_compute_server->OnlineCostActive() << '\n';
@@ -331,6 +332,7 @@ int main(int argc, char* argv[]) {
         result_file << "log_flush_max_batch=" << global_log_flush_max_batch_size << std::endl;
         result_file << "log_flush_total_batch=" << global_log_flush_total_batch_size << std::endl;
         result_file << "log_bytes=" << global_log_bytes << std::endl;
+        result_file << "prepared_log_bytes=" << global_prepared_bytes << std::endl;
         result_file << "tx_commit_time=" << tx_commit_time << std::endl;
         result_file << "tx_abort_time=" << tx_abort_time << std::endl;
         result_file << "TxWaitAbortLogTime=" << TxWaitAbortLogTime << std::endl;

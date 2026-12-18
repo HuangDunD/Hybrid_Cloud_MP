@@ -6,6 +6,7 @@
 #include <chrono>
 
 #include "util/fast_random.h"
+#include "util/finite_zipf.h"
 
 inline long unsigned int GetCPUCycle() {
     // 使用高精度时钟获取纳秒级时间戳来模拟 CPU 周期
@@ -16,7 +17,14 @@ inline long unsigned int GetCPUCycle() {
 
 class ZipFanGen{
 public:
-    ZipFanGen(uint64_t n , double theta , uint64_t rand_seed){
+    ZipFanGen(uint64_t n, double theta, uint64_t rand_seed, const FiniteZipf* finite = nullptr)
+        : finite_(finite) {
+        if (finite_) {
+            n_ = n;
+            theta_ = theta;
+            rand_ = Rand(rand_seed);
+            return;
+        }
         assert(n > 0);
         if (theta > 0.992 && theta < 1)
         fprintf(stderr, "warning: theta > 0.992 will be inaccurate due to approximation\n");
@@ -53,44 +61,11 @@ public:
       rand_ = Rand(rand_seed);
     }
 
-    ZipFanGen(const ZipFanGen& src) {
-        n_ = src.n_;
-        theta_ = src.theta_;
-        alpha_ = src.alpha_;
-        thres_ = src.thres_;
-        last_n_ = src.last_n_;
-        dbl_n_ = src.dbl_n_;
-        zetan_ = src.zetan_;
-        eta_ = src.eta_;
-        seq_ = src.seq_;
-        rand_ = src.rand_;
-    }
+    ZipFanGen(const ZipFanGen& src) = default;
+    ZipFanGen& operator=(const ZipFanGen& src) = default;
 
-    ZipFanGen(const ZipFanGen& src, uint64_t rand_seed) {
-        n_ = src.n_;
-        theta_ = src.theta_;
-        alpha_ = src.alpha_;
-        thres_ = src.thres_;
-        last_n_ = src.last_n_;
-        dbl_n_ = src.dbl_n_;
-        zetan_ = src.zetan_;
-        eta_ = src.eta_;
-        seq_ = src.seq_;
+    ZipFanGen(const ZipFanGen& src, uint64_t rand_seed) : ZipFanGen(src) {
         rand_ = Rand(rand_seed);
-    }
-
-    ZipFanGen& operator=(const ZipFanGen& src) {
-        n_ = src.n_;
-        theta_ = src.theta_;
-        alpha_ = src.alpha_;
-        thres_ = src.thres_;
-        last_n_ = src.last_n_;
-        dbl_n_ = src.dbl_n_;
-        zetan_ = src.zetan_;
-        eta_ = src.eta_;
-        seq_ = src.seq_;
-        rand_ = src.rand_;
-        return *this;
     }
 
     void change_n(uint64_t value) {
@@ -130,6 +105,7 @@ public:
     }
 
     uint64_t next() {
+        if (finite_) return finite_->Offset(n_, rand_.next_f64());
         if (last_n_ != n_) {
           if (theta_ > 0. && theta_ < 1.) {
             zetan_ = zeta(last_n_, zetan_, n_, theta_);
@@ -237,15 +213,16 @@ private:
     }
 
 private:
+    const FiniteZipf* finite_;
     uint64_t n_;
     double theta_;
-    double alpha_;
-    double thres_;
-    uint64_t last_n_;
-    double dbl_n_;
-    double zetan_;
-    double eta_;
-    uint64_t seq_;
+    double alpha_ = 0;
+    double thres_ = 0;
+    uint64_t last_n_ = 0;
+    double dbl_n_ = 0;
+    double zetan_ = 0;
+    double eta_ = 0;
+    uint64_t seq_ = 0;
     Rand rand_;
 }__attribute__((aligned(128)));;
 

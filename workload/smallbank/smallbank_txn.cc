@@ -1,7 +1,17 @@
 // Author: Hongyao Zhao
 // Copyright (c) 2024
 
+#include "workload/friend_graph.h"
 #include "smallbank/smallbank_txn.h"
+
+// Friends, anchors and fallback accounts all use the same logical account space.
+static uint64_t PickAccount(const SmallBank* bank, uint64_t* seed, int first = -1) {
+  auto draw = [&] { return FastRand(seed) / 4294967296.0; };
+  int id = affinity::PickId(first, bank->num_accounts_global, bank->num_hot_global, bank->tx_hot_rate, draw);
+  while (id == first)
+    id = affinity::PickId(-1, bank->num_accounts_global, bank->num_hot_global, bank->tx_hot_rate, draw);
+  return id;
+}
 
 /******************** The original logic (Transaction) start ********************/
 bool SmallBankDTX::TxAmalgamate(SmallBank* smallbank_client, uint64_t* seed, tx_id_t tx_id, DTX* dtx, bool is_partitioned , std::vector<std::vector<ZipFanGen>> *zipfans, IdReuseWindow* id_window) {
@@ -11,14 +21,17 @@ bool SmallBankDTX::TxAmalgamate(SmallBank* smallbank_client, uint64_t* seed, tx_
   
   // 生成账号
   uint64_t acct_id_0, acct_id_1;
-  if (zipfans == nullptr){
+  if (affinity::workload) {
+    acct_id_0 = PickAccount(smallbank_client, seed);
+    acct_id_1 = PickAccount(smallbank_client, seed, acct_id_0);
+  } else if (zipfans == nullptr){
     // 非 zipfans 模式，在此模式下，冷热分区，每个热页面的访问概率是一样的，每个冷页面的访问概率也是一样的，可以在 smallbank_config.json 里面设置 TX_HOT 来控制冷热页面访问的比例
     // 第一个账号 acct_id_0，是 saving 表的
     smallbank_client->get_account(seed, &acct_id_0, dtx, is_partitioned, dtx->compute_server->get_node()->getNodeID() , 0);
     // 第二个账号，acct_id_1，checking 表
     do {
       smallbank_client->get_account(seed , &acct_id_1 , dtx , is_partitioned , dtx->compute_server->get_node()->get_node_id() , 1);
-    }while(acct_id_0 == acct_id_1);
+    } while (acct_id_0 == acct_id_1);
   }else{
     // zipfian 负载模式
     node_id_t target_node_id;
@@ -33,7 +46,7 @@ bool SmallBankDTX::TxAmalgamate(SmallBank* smallbank_client, uint64_t* seed, tx_
     smallbank_client->get_account(acct_id_0 , &(*zipfans)[target_node_id][1] , dtx , seed , 1 , target_node_id, id_window);
     do {
       smallbank_client->get_account(acct_id_1 , &(*zipfans)[target_node_id][0] , dtx , seed , 0 , target_node_id, id_window, &acct_id_0);
-    }while(acct_id_0 == acct_id_1);
+    } while (acct_id_0 == acct_id_1);
   }
 
   // Update the account window after all targets are chosen, even if execution later aborts.
@@ -100,7 +113,9 @@ bool SmallBankDTX::TxBalance(SmallBank* smallbank_client, uint64_t* seed, tx_id_
   dtx->TxBegin(tx_id);
   /* Transaction parameters */
   uint64_t acct_id;
-  if (zip_fans == nullptr){
+  if (affinity::workload) {
+    acct_id = PickAccount(smallbank_client, seed);
+  } else if (zip_fans == nullptr){
     // 只在 saving 表
     smallbank_client->get_account(seed, &acct_id, dtx, is_partitioned,dtx->compute_server->get_node()->getNodeID() , 0);
   }else{
@@ -153,7 +168,9 @@ bool SmallBankDTX::TxDepositChecking(SmallBank* smallbank_client, uint64_t* seed
   dtx->TxBegin(tx_id);
   /* Transaction parameters */
   uint64_t acct_id;
-  if (zip_fans == nullptr){
+  if (affinity::workload) {
+    acct_id = PickAccount(smallbank_client, seed);
+  } else if (zip_fans == nullptr){
     // checking 表账号
     smallbank_client->get_account(seed, &acct_id, dtx, is_partitioned,dtx->compute_server->get_node()->getNodeID() , 1);
   }else {
@@ -204,11 +221,14 @@ bool SmallBankDTX::TxSendPayment(SmallBank* smallbank_client, uint64_t* seed, tx
   dtx->TxBegin(tx_id);
   /* Transaction parameters: send money from acct_id_0 to acct_id_1 */
   uint64_t acct_id_0, acct_id_1;
-  if (zip_fans == nullptr){
+  if (affinity::workload) {
+    acct_id_0 = PickAccount(smallbank_client, seed);
+    acct_id_1 = PickAccount(smallbank_client, seed, acct_id_0);
+  } else if (zip_fans == nullptr){
     smallbank_client->get_account(seed , &acct_id_0 , dtx , is_partitioned , dtx->compute_server->getNodeID() , 1);
     do {
       smallbank_client->get_account(seed , &acct_id_1 , dtx , is_partitioned , dtx->compute_server->getNodeID() , 0);
-    }while(acct_id_0 == acct_id_1);
+    } while (acct_id_0 == acct_id_1);
   }else {
     node_id_t target_node_id;
     if (is_partitioned){
@@ -222,7 +242,7 @@ bool SmallBankDTX::TxSendPayment(SmallBank* smallbank_client, uint64_t* seed, tx
     smallbank_client->get_account(acct_id_0 , &(*zip_fans)[target_node_id][1] , dtx , seed , 1 , target_node_id, id_window);
     do {
       smallbank_client->get_account(acct_id_1 , &(*zip_fans)[target_node_id][0] , dtx , seed , 0 , target_node_id, id_window, &acct_id_0);
-    }while(acct_id_0 == acct_id_1);
+    } while (acct_id_0 == acct_id_1);
   }
 
   // Update the account window after all targets are chosen, even if execution later aborts.
@@ -279,7 +299,9 @@ bool SmallBankDTX::TxTransactSaving(SmallBank* smallbank_client, uint64_t* seed,
   dtx->TxBegin(tx_id);
 
   uint64_t acct_id;
-  if (zip_fans == nullptr){
+  if (affinity::workload) {
+    acct_id = PickAccount(smallbank_client, seed);
+  } else if (zip_fans == nullptr){
     smallbank_client->get_account(seed, &acct_id,dtx, is_partitioned,dtx->compute_server->get_node()->getNodeID() , 0);
   }else{
     node_id_t target_node_id;
@@ -332,7 +354,9 @@ bool SmallBankDTX::TxWriteCheck(SmallBank* smallbank_client, uint64_t* seed, tx_
   dtx->TxBegin(tx_id);
   /* Transaction parameters */
   uint64_t acct_id;
-  if (zip_fans == nullptr){
+  if (affinity::workload) {
+    acct_id = PickAccount(smallbank_client, seed);
+  } else if (zip_fans == nullptr){
     smallbank_client->get_account(seed, &acct_id, dtx, is_partitioned,dtx->compute_server->get_node()->getNodeID() , 0);
   }else{
     node_id_t target_node_id;

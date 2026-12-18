@@ -129,6 +129,10 @@ void SqlRecovery::ObserveBenchmark(const LogRecord& log) {
         if (log.log_type_ == LogType::ROW_UPDATE) {
             const auto& update = static_cast<const RowUpdateLogRecord&>(log);
             if (update.rollback) return;
+            // Compact votes no longer repeat the per-row undo head. Validate
+            // it on its own ROW_UPDATE while scanning the durable prefix.
+            const auto& ref = update.target.previous;
+            CHECK(!ref.empty() && ref.page.epoch == epoch_ && ref.page.writer == producer && ref.lsn < log.lsn_);
             creator = update.target.version.creator;
         } else {
             const auto& update = static_cast<const UpdateLogRecord&>(log);
@@ -160,6 +164,11 @@ void SqlRecovery::ObserveBenchmark(const LogRecord& log) {
         CHECK(vote.ParseFromString(static_cast<const PreparedLogRecord&>(log).payload()));
         if (!vote.has_mvcc()) return;
         CHECK(vote.participant_node() == log.log_node_id_);
+        if (vote.last_install_lsn()) {
+            const auto it = benchmark_installs_.find({vote.mvcc().home(), tid, producer});
+            CHECK(it != benchmark_installs_.end() && it->second == vote.last_install_lsn() &&
+                  it->second < log.lsn_) << "Prepare vote does not match the final local install";
+        }
         auto& ballot = ballots_[{vote.mvcc().home(), tid}];
         const auto manifest = prepared_2pc::Metadata(vote);
         if (ballot.voters.empty()) ballot.manifest = manifest;

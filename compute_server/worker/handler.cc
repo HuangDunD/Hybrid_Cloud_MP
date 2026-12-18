@@ -31,6 +31,7 @@
 #include "util/json_config.h"
 #include "worker.h"
 #include "fiber/scheduler.h"
+#include "workload/friend_graph.h"
 #include "workload/ycsb/ycsb_db.h"
 
 #define LISTEN_PORT_BEGIN 9095
@@ -138,7 +139,7 @@ void Handler::ConfigureComputeNodeRunBench(int argc, char* argv[]) {
   std::string system_name = std::string(argv[2]);
 
   // 根据输入的参数，配置一些东西
-  if (argc == 7) {
+  if (argc == 6 || argc == 7) {
     std::string s2 = "sed -i 's/^[[:space:]]*\"thread_num_per_machine\".*/    \"thread_num_per_machine\": " + std::string(argv[3]) + ",/' " + config_file;
     thread_num_per_node = std::stoi(argv[3]);
     // 这里的协程数量目前没啥用，设置为 1 即可
@@ -146,11 +147,13 @@ void Handler::ConfigureComputeNodeRunBench(int argc, char* argv[]) {
     system(s2.c_str());
     system(s3.c_str());
     WR_TXN_RATE = std::stod(argv[4]);
-    LOCAL_TRASACTION_RATE = std::stod(argv[5]);
-    CrossNodeAccessRatio = 1 - LOCAL_TRASACTION_RATE;
+    if (argc == 7) {
+      LOCAL_TRASACTION_RATE = std::stod(argv[5]);
+      CrossNodeAccessRatio = 1 - LOCAL_TRASACTION_RATE;
+    }
 
     {
-      std::string s1 = "sed -i 's/^[[:space:]]*\"machine_id\".*/    \"machine_id\": " + std::string(argv[6]) + ",/' " + config_file;
+      std::string s1 = "sed -i 's/^[[:space:]]*\"machine_id\".*/    \"machine_id\": " + std::string(argv[argc - 1]) + ",/' " + config_file;
       system(s1.c_str());
     }
 
@@ -195,6 +198,8 @@ void Handler::ConfigureComputeNodeRunBench(int argc, char* argv[]) {
   auto json_config = JsonConfig::load_file(config_file);
   ConfigureRpcTransport(json_config.get("use_rdma").get_bool(false));
   auto local_compute_node = json_config.get("local_compute_node");
+  CHECK(argc == 7 || local_compute_node.get("affinity_txn_ratio").exists())
+      << "A local transaction ratio is required for the regular workload";
   auto compute_nodes = json_config.get("remote_compute_nodes");
   auto remote_compute_ips = compute_nodes.get("remote_compute_node_ips");
   ComputeNodeCount = static_cast<int>(remote_compute_ips.size());
@@ -664,6 +669,7 @@ void Handler::GenThreads(std::string bench_name) {
   std::string config_filepath = "../../config/compute_node_config.json";
   auto json_config = JsonConfig::load_file(config_filepath);
   auto client_conf = json_config.get("local_compute_node");
+  affinity::workload = client_conf.get("affinity_txn_ratio").exists();
   auto number_or = [&](const char* key, double fallback) {
     auto value = client_conf.get(key);
     if (!value.exists()) return fallback;
@@ -734,6 +740,7 @@ void Handler::GenThreads(std::string bench_name) {
   TPCC* tpcc_client = nullptr;
   YCSB *ycsb_client = nullptr;
 
+  const bool friend_workload = affinity::workload;
   if (bench_name == "smallbank") {
     std::string config_path = "../../config/smallbank_config.json";
     auto config = JsonConfig::load_file(config_path);
@@ -779,7 +786,7 @@ void Handler::GenThreads(std::string bench_name) {
     assert(read_cnt + write_cnt == 100);
     assert(field_len > 0);
     assert(tx_hot_rate > 0 && tx_hot_rate < 100);
-    assert(zipf_theta == -1.0 || (zipf_theta >= 0.0 && zipf_theta < 1.0) || zipf_theta >= 40.0);
+    assert(friend_workload || zipf_theta == -1.0 || (zipf_theta >= 0.0 && zipf_theta < 1.0) || zipf_theta >= 40.0);
     auto* mm = compute_server->get_node()->getMetaManager();
     bool random_generate = mm->GetRandomGenerate();
     ycsb_client = new YCSB(nullptr , record_cnt , hot_cnt , use_zipfian , read_cnt , write_cnt , field_len , tx_hot_rate , zipf_theta , random_generate, write_owner_count,
@@ -793,6 +800,29 @@ void Handler::GenThreads(std::string bench_name) {
     LOG(FATAL) << "Unsupported benchmark name: " << bench_name;
   }
 
+  if (friend_workload) {
+    const double affinity_ratio = number_or("affinity_txn_ratio", 0);
+    const uint32_t seed = client_conf.get("friend_seed").get_int64(42);
+    const auto cfg = JsonConfig::load_file("../../config/" + bench_name + "_config.json").get(bench_name);
+    int size;
+    if (ycsb_client) size = ycsb_client->getRecordCount();
+    else if (smallbank_client) size = smallbank_client->num_accounts_global;
+    else if (tpcc_client) size = tpcc_client->num_item;
+    else size = cfg.get(bench_name == "tatp" ? "subscribers" : "table_size").get_int64();
+    // Keep the same finite distribution for the zero-affinity control. TPC-C has its own CDF.
+    if (!tpcc_client && cfg.get("use_zipfian").get_int64()) {
+      const auto theta = cfg.get("zipf_theta");
+      affinity::ranks.Configure(size, theta.is_int64() ? theta.get_int64() : theta.get_double());
+    }
+    if (affinity_ratio > 0) affinity::graph.Build(size, affinity_ratio, seed);
+    if (ycsb_client && ycsb_client->fixedWriters() && affinity_ratio > 0) {
+      affinity::owner.resize(size);
+      for (int n = 0; n < machine_num; ++n)
+        for (auto id : global_meta_man->GetNodeKeys(0, n)) affinity::owner[id] = n;
+    }
+    std::cout << "Friend graph size=" << size << " ratio=" << affinity_ratio << " seed=" << seed
+              << " sampling=" << (ycsb_client && ycsb_client->fixedWriters() ? "fixed-writers" : "global") << std::endl;
+  }
 
   auto reset_storage_stats = [&] {
     if (machine_id == 0) {

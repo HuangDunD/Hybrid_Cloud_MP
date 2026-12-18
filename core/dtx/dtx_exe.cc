@@ -530,7 +530,8 @@ void DTX::TxAbortWorkLoad() {
   stats_attempt.Finish(stats_totals, SYSTEM_MODE, false, false);
 }
 
-bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification, const std::vector<MvccWrite>& writes){
+bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
+                    const std::vector<MvccWrite>& writes, LLSN& home_install) {
   CHECK(SYSTEM_MODE == 2 || SYSTEM_MODE == 4);
   CHECK(compute_server->IsLogEnabled()) << "Durable Prepare requires generate_log=1";
   CHECK(insert_set.empty() && delete_set.empty()) << "Prepared 2PC supports existing-record UPDATE only";
@@ -561,6 +562,8 @@ bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
       CHECK(!route.installed.empty() && route.installed.page.writer == node &&
             route.install_lsn > route.installed.lsn && locked_locks_.at({write.table, write.key}) == write.rid);
       prepared->set_undo(undo::EncodeRef(route.installed));
+      // The ledger is sorted by key, not by installation order.
+      home_install = std::max(home_install, route.install_lsn);
     } else {
       prepared->set_value(item.value, item.value_size);
     }

@@ -2,6 +2,7 @@
 // Created by lwh on 24-9-27.
 //
 
+#include "workload/friend_graph.h"
 #include "tpcc/tpcc_txn.h"
 
 /******************** The business logic (Transaction) start ********************/
@@ -59,9 +60,21 @@ bool TxNewOrder(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, 
 
     const int num_items = tpcc_client->RandomNumber(random_generator[dtx->coro_id], tpcc_order_line_val_t::MIN_OL_CNT, tpcc_order_line_val_t::MAX_OL_CNT);
 
+    auto& rng = random_generator[dtx->coro_id];
+    int first_item = 0;
     for (int i = 0; i < num_items; i++) {
-        int64_t item_id = tpcc_client->GetItemId(random_generator[dtx->coro_id]);
-        if (tpcc_client->num_warehouse == 1 || is_partitioned) {
+        int related = -1;
+        if (i && affinity::graph.enabled()) {
+            related = affinity::graph.Pick(first_item - 1, [&] { return rng.NextUniform(); }, [&](int id) {
+                return std::find(local_item_ids, local_item_ids + num_local_stocks, id + 1) == local_item_ids + num_local_stocks &&
+                       std::find(remote_item_ids, remote_item_ids + num_remote_stocks, id + 1) == remote_item_ids + num_remote_stocks;
+            });
+        }
+        const int64_t item_id = related >= 0 ? related + 1 : tpcc_client->GetItemId(rng);
+        if (i == 0) first_item = item_id;
+        // MP-Router draws a different supplier on 1% of lines, independent of node ownership.
+        if (tpcc_client->num_warehouse == 1 ||
+            (affinity::workload ? tpcc_client->RandomNumber(rng, 1, 100) != 1 : is_partitioned)) {
             // local stock case
             uint32_t supplier_warehouse_id = warehouse_id;
             int64_t s_key = tpcc_client->MakeStockKey(supplier_warehouse_id, item_id);
@@ -78,11 +91,16 @@ bool TxNewOrder(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, 
             // remote stock case
             int64_t s_key;
             uint32_t supplier_warehouse_id;
-            do {
-                supplier_warehouse_id = tpcc_client->UseWarehouseOwners(dtx->compute_server) && ComputeNodeCount > 1
-                        ? tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse, dtx, false)
-                        : tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse);
-            } while (supplier_warehouse_id == warehouse_id);
+            if (affinity::workload) {
+                supplier_warehouse_id = tpcc_client->RandomNumber(rng, 1, tpcc_client->num_warehouse - 1);
+                if (supplier_warehouse_id >= warehouse_id) ++supplier_warehouse_id;
+            } else {
+                do {
+                    supplier_warehouse_id = tpcc_client->UseWarehouseOwners(dtx->compute_server) && ComputeNodeCount > 1
+                            ? tpcc_client->PickWarehouseId(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse, dtx, false)
+                            : tpcc_client->PickKeyNumber(random_generator[dtx->coro_id], 1, tpcc_client->num_warehouse);
+                } while (supplier_warehouse_id == warehouse_id);
+            }
 
             all_local = 0;
 
@@ -353,13 +371,12 @@ bool TxPayment(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, D
 
     int32_t c_w_id;
     int32_t c_d_id;
-    // if (tpcc_client->num_warehouse == 1 || x <= 85) {
-    if (tpcc_client->num_warehouse == 1 || is_partitioned) {
-    // 85%: paying through own warehouse (or there is only 1 warehouse)
+    // MP-Router Payment addresses the customer in the selected warehouse and district.
+    if (affinity::workload || tpcc_client->num_warehouse == 1 || is_partitioned) {
         c_w_id = warehouse_id;
         c_d_id = district_id;
     } else {
-        // 15%: paying through another warehouse:
+        // Paying through another warehouse.
         // select in range [1, num_warehouses] excluding w_id
         do {
             c_w_id = tpcc_client->UseWarehouseOwners(dtx->compute_server) && ComputeNodeCount > 1

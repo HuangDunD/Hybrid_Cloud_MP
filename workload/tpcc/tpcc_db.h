@@ -12,6 +12,7 @@
 #include "base/data_item.h"
 #include "tpcc/partition.h"
 #include "tpcc/zipf.h"
+#include "workload/friend_graph.h"
 #include "partitioned_heap.h"
 #include "util/fast_random.h"
 #include "util/json_config.h"
@@ -641,6 +642,7 @@ public:
     // pick a number between [start, end)
     ALWAYS_INLINE
     unsigned PickWarehouseId(FastRandom& r, unsigned start, unsigned end, const DTX* dtx = nullptr, bool is_partitioned = true, node_id_t gen_node_id = -1) {
+        if (affinity::workload && dtx) return PickKeyNumber(r, start, end);
         if (dtx && UseWarehouseOwners(dtx->compute_server)) {
             CHECK(start == 1 && end == num_warehouse);
             const auto* meta = dtx->compute_server->get_node()->getMetaManager();

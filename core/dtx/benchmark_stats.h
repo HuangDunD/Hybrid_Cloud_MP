@@ -381,13 +381,35 @@ struct ExecutionTiming {
     }
 };
 
+// The last third of a timed benchmark is independent of Hybrid's collector.
+// Classify by start time so long operations crossing the deadline still count.
+struct TailStats {
+    uint64_t success = 0, failed = 0, total_ns = 0, failed_ns = 0;
+    uint64_t begin_ns = 0, execute_ns = 0, commit_ns = 0;
+    void Merge(const TailStats& other) {
+        success += other.success; failed += other.failed;
+        total_ns += other.total_ns; failed_ns += other.failed_ns;
+        begin_ns += other.begin_ns; execute_ns += other.execute_ns; commit_ns += other.commit_ns;
+    }
+    void Dump(std::ostream& out) const {
+        out << "stats_tail_success=" << success << '\n'
+            << "stats_tail_failed=" << failed << '\n'
+            << "stats_tail_success_ns=" << total_ns << '\n'
+            << "stats_tail_failed_ns=" << failed_ns << '\n'
+            << "stats_tail_success_begin_ns=" << begin_ns << '\n'
+            << "stats_tail_success_execute_ns=" << execute_ns << '\n'
+            << "stats_tail_success_commit_ns=" << commit_ns << '\n';
+    }
+};
 struct Totals {
+    TailStats tail;
     std::array<uint64_t, ExecutionTiming::Count> execution_ns{};
     uint64_t mix_lazy_keys = 0, mix_remote_keys = 0;
     std::array<Row, 6> rows{};
     std::array<CommitRow, CommitPathCount> commits{};
     std::map<unsigned, CommitRow> writers;
     void Merge(const Totals& other) {
+        tail.Merge(other.tail);
         for (size_t i = 0; i < execution_ns.size(); ++i) execution_ns[i] += other.execution_ns[i];
         mix_lazy_keys += other.mix_lazy_keys;
         mix_remote_keys += other.mix_remote_keys;
@@ -417,6 +439,7 @@ struct Totals {
             rows[i].Dump(out, std::string("stats_path_") + paths[i] + "_");
         }
         all.Dump(out, "stats_txn_");
+        tail.Dump(out);
         for (size_t i = 0; i < commits.size(); ++i)
             commits[i].Dump(out, std::string("stats_commit_") + commit_paths[i] + "_");
         for (const auto& entry : writers) entry.second.Dump(out, "stats_writer_" + std::to_string(entry.first) + "_");
@@ -426,11 +449,11 @@ struct Attempt {
     ExecutionTiming execution;
     bool remote_row_fetch = false;
     bool active = false;
-    uint64_t start_ns = 0;
+    uint64_t start_ns = 0, elapsed_ns = 0;
     std::array<uint64_t, StageCount> stage_ns{};
     std::array<uint64_t, 3> commit_part_ns{};
     PrepareSample prepare;
-    void Start() { execution = {}; remote_row_fetch = false; active = true; start_ns = NowNs(); stage_ns.fill(0); commit_part_ns.fill(0); prepare = {}; }
+    void Start() { execution = {}; remote_row_fetch = false; active = true; start_ns = NowNs(); elapsed_ns = 0; stage_ns.fill(0); commit_part_ns.fill(0); prepare = {}; }
     void ExecuteFinished(uint64_t start) {
         const auto now = NowNs();
         execution.Stop(now);
@@ -455,6 +478,21 @@ struct Attempt {
         if (path < 0 || path >= 6) return;
         auto& row = totals.rows[path];
         const auto elapsed = NowNs() - start_ns;
+        elapsed_ns = elapsed;
+        if (runtime.timed && runtime.phase.load(std::memory_order_relaxed) == Runtime::Measure) {
+            const auto origin = runtime.start_ns.load(std::memory_order_relaxed);
+            const auto length = static_cast<uint64_t>(runtime.run_seconds * 1e9);
+            if (origin && start_ns >= origin + length * 2 / 3 && start_ns < origin + length) {
+                auto& tail = totals.tail;
+                if (success) {
+                    ++tail.success; tail.total_ns += elapsed;
+                    tail.begin_ns += stage_ns[Begin]; tail.execute_ns += stage_ns[Execute];
+                    tail.commit_ns += stage_ns[Commit];
+                } else {
+                    ++tail.failed; tail.failed_ns += elapsed;
+                }
+            }
+        }
         ++row.completed; row.total_ns += elapsed;
         if (success) { ++row.committed; row.committed_ns += elapsed; }
         else { ++row.aborted; row.aborted_ns += elapsed; }

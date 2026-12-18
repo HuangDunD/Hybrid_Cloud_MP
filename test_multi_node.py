@@ -50,7 +50,7 @@ modes = ['2pc-cornus']
 # Add 'hybrid' to modes for one Fusion → Fixed calibration → optimized run.
 # Use time mode; leave enough run_seconds for all windows plus search/publication (e.g. 60).
 # One chosen distributed commit protocol for the entire Hybrid run.
-# candidate_pages limits both the calibration pool and the search pool.
+# candidate_pages controls calibration. Search inherits it unless --search-pages is set.
 _CALIBRATION_DEFAULTS = dict(calibration_hot_pages=False, calibration_home=False, min_home_samples=100)
 hybrid_options = dict(protocol='2pc-cornus', baseline_seconds=5, calibration_seconds=5,
                       evaluation_seconds=5, random_fraction=0.5, seed=1,
@@ -59,9 +59,13 @@ bench_names = ['ycsb']
 thread_num = 8
 # YCSB 按每笔事务的操作数分配读写，SmallBank 按事务类型分配读写。
 write_txn_ratios = [0.6]
-local_ratios = [0.5]
+local_ratios = [0.5]  # 仅普通负载，*-friend 按全局逻辑 ID 生成事务。
 use_zipfian = True
 zipfian_theta = [0.6]
+# *-friend uses MP-Router's Fig. 6 settings, independently of the ID reuse window.
+friend_zipfian_theta = [0.8]  # Fig. 4 SmallBank sweep: [0.1, 0.6, 0.8, 0.9, 1.1]
+affinity_txn_ratios = [0.8]  # Fig. 6 sweep: [0, 0.2, 0.4, 0.6, 0.8, 1]
+friend_seed = 42
 id_reuse_probs = [0.9]  # YCSB / SmallBank 记录 ID 复用概率；None = 沿用各自 JSON
 id_reuse_window_size = 64         # 每个 worker 的 ID 复用窗口容量（LRU 中保留的不同 ID 数）
 tx_hot_list = [90 , 50 , 10]  #热点访问比例
@@ -113,6 +117,12 @@ logging.getLogger("paramiko").setLevel(logging.WARNING)
 paramiko = None
 isolated_runtime = False
 ID_REUSE_WORKLOADS = ('ycsb', 'smallbank')
+FRIEND_WORKLOADS = tuple(name + '-friend' for name in attempt_num_by_bench)
+WORKLOADS = tuple(attempt_num_by_bench) + FRIEND_WORKLOADS
+
+
+def base_workload(name):
+    return name.removesuffix('-friend')
 
 
 def load_ssh_dependency():
@@ -179,6 +189,7 @@ def load_compute_server_ssh_config():
     return hostnames, ssh_ports, ssh_users, ssh_passwords
 
 def resolve_attempt_num(bench_name: str) -> int:
+    bench_name = base_workload(bench_name)
     if bench_name in attempt_num_by_bench:
         return int(attempt_num_by_bench[bench_name])
     raise ValueError(f"unsupported bench_name for attempt_num: {bench_name}")
@@ -206,6 +217,8 @@ def run_settings():
                 local_ratios=local_ratios, write_txn_ratios=write_txn_ratios,
                 use_zipfian=use_zipfian, zipfian_theta=zipfian_theta, tx_hot_list=tx_hot_list,
                 id_reuse_probs=id_reuse_probs, id_reuse_window_size=id_reuse_window_size,
+                friend_zipfian_theta=friend_zipfian_theta, affinity_txn_ratios=affinity_txn_ratios,
+                friend_seed=friend_seed,
                 hybrid_skew_thresholds=hybrid_skew_thresholds, hot_key_top_ns=hot_key_top_ns,
                 attempts=attempt_num_by_bench, run_mode=run_mode,
                 run_seconds=run_seconds, prewarm_seconds=prewarm_seconds)
@@ -440,8 +453,13 @@ def case_configs(configs, case, mode, node):
     local['machine_id'] = node
     for key in ('hybrid_skew_threshold', 'hot_key_top_n'):
         compute[key] = case[key]
-    bench = case['workload']
+    bench = base_workload(case['workload'])
     workload = files[bench + '_config.json'][bench]
+    if case['workload'] in FRIEND_WORKLOADS:
+        local['affinity_txn_ratio'] = case['affinity_txn_ratio']
+        local['friend_seed'] = case['friend_seed']
+        if bench in ID_REUSE_WORKLOADS:
+            workload['id_reuse_prob'] = 0.0
     workload['attempted_num'] = case['attempts']
     workload['use_zipfian'] = int(case['access_pattern'] == 'theta')
     if workload['use_zipfian']:
@@ -835,11 +853,11 @@ def fetch_node_results(client, node_idx, result_base_dir, build_dir, header=None
     sftp = client.open_sftp()
     try:
         effective = {}
-        for name in ('compute_node_config.json', f"{header['bench_name']}_config.json"):
+        bench = base_workload(header['bench_name'])
+        for name in ('compute_node_config.json', f"{bench}_config.json"):
             with sftp.open(f"{remote_workspace}/config/{name}") as source:
                 effective[name] = redact(json.loads(source.read()))
         Path(node_dir, 'effective_config.json').write_text(json.dumps(effective, indent=2) + '\n')
-        bench = header['bench_name']
         if header.get('id_reuse_prob') is not None:
             workload = effective[f'{bench}_config.json'][bench]
             actual = workload.get('id_reuse_prob')
@@ -1242,8 +1260,20 @@ def fetch_collection_results(combo_dir, build_dir, mode):
         client.close()
 
 
+def compute_args(case, mode, node):
+    execution_mode = ('mix' if mode == 'hybrid' else
+                      '2pc' if mode in ('2pc-cornus', '2pc-cornus-opt') else mode)
+    args = [base_workload(case['workload']), execution_mode, case['threads'], case['write_txn_ratio']]
+    if case['workload'] not in FRIEND_WORKLOADS:
+        args.append(case['local_ratio'])
+    args.append(node)
+    return ' '.join(map(str, args))
+
+
 def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_trace=None):
     bench_name = case['workload']
+    dataset = base_workload(bench_name)
+    friend_settings = {k: case[k] for k in ('affinity_txn_ratio', 'friend_seed') if case.get(k) is not None}
     reuse_prob = case.get('id_reuse_prob')
     reuse_window = case.get('id_reuse_window_size')
     if bench_name in ID_REUSE_WORKLOADS:
@@ -1253,7 +1283,8 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
         reuse_window = case.get('id_reuse_window_size', config.get('id_reuse_window_size', 64))
     current_attempt_num = case['attempts']
     thread_num = case['threads']
-    local_ratio = cr = case['local_ratio']
+    locality = {} if bench_name in FRIEND_WORKLOADS else {
+        'local_ratio': case['local_ratio'], 'local_txn_ratio': case['local_ratio']}
     use_zipfian = case['access_pattern'] == 'theta'
     pattern_value = case['pattern_value']
     write_txn_ratio = case['write_txn_ratio']
@@ -1280,7 +1311,7 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     # 启动 remote_server 和 storage_server
     final_replay = settings.get('storage_final_replay', 'drain')
     prewarm_replay = settings.get('storage_prewarm_replay', 'drain')
-    ok = start_remote_services_checked(rs_client, remote_build_dir, bench_name,
+    ok = start_remote_services_checked(rs_client, remote_build_dir, dataset,
                                        wal_batch_trace=wal_batch_trace, final_replay=final_replay, prewarm_replay=prewarm_replay,
                                        reuse_wal_files=settings.get('reuse_wal_files', False))
     logging.info("Start Remote Over")
@@ -1302,9 +1333,7 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
             try:
                 ensure_compute_killed(client)
                 remove_remote_compute_outputs(client, build_dir)
-                execution_mode = ('mix' if mode == 'hybrid' else
-                                  '2pc' if mode in ('2pc-cornus', '2pc-cornus-opt') else mode)
-                args = f"{bench_name} {execution_mode} {thread_num} {write_txn_ratio} {local_ratio} {i}"
+                args = compute_args(case, mode, i)
                 log_path = f"{build_dir}/compute_server/compute_server_{i}.out"
                 logging.info(f"Starting ComputeServer , hostname = {host} , args = {args}")
                 node_dir = Path(out_dir, f'node{i}')
@@ -1321,9 +1350,9 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
                     "round": 0,  # Retained only in the legacy summary schema.
                     "case_id": case["case_id"],
                     "bench_name": bench_name,
+                    **friend_settings,
                     "system_name": mode,
-                    "local_ratio": cr,
-                    "local_txn_ratio": local_ratio,
+                    **locality,
                     "use_zipfian": use_zipfian,
                     "zipf_theta": pattern_value if use_zipfian else "",
                     "id_reuse_prob": reuse_prob,
@@ -1400,9 +1429,9 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
         "round": 0,  # Retained only in the legacy summary schema.
         "case_id": case["case_id"],
         "bench_name": bench_name,
+        **friend_settings,
         "system_name": mode,
-        "local_ratio": cr,
-        "local_txn_ratio": local_ratio,
+        **locality,
         "use_zipfian": use_zipfian,
         "zipf_theta": pattern_value if use_zipfian else "",
         "id_reuse_prob": reuse_prob,
@@ -1454,18 +1483,18 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
             hf.write(f"{k}={val}\n")
 
         # Transaction Types
-        if bench_name == 'smallbank':
+        if dataset == 'smallbank':
             types = ['Amalgamate','Balance','DepositChecking','SendPayment','TransactSaving','WriteCheck']
             type_names = ['Amalgamate','Balance','DepositChecking','SendPayment','TransactSaving','WriteCheck']
-        elif bench_name == 'ycsb':
+        elif dataset == 'ycsb':
             types = ['ycsb_tx']
             type_names = ['ycsb_tx0']
-        elif bench_name == 'tatp':
+        elif dataset == 'tatp':
             type_names = ['GetSubscriberData', 'GetNewDestination', 'GetAccessData', 'UpdateSubscriberData',
                           'UpdateLocation', 'InsertCallForwarding', 'DeleteCallForwarding']
-        elif bench_name == 'sysbench':
+        elif dataset == 'sysbench':
             type_names = ['ReadOnly', 'ReadWrite']
-        elif bench_name == 'tpcc':
+        elif dataset == 'tpcc':
             types = ['NewOrder','Payment','OrderStatus','Delivery','StockLevel']
             type_names = ['NewOrder','Payment','OrderStatus','Delivery','StockLevel']
         else:
@@ -1541,20 +1570,25 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
 
 class BenchmarkPlan:
     MODES = ('eager', 'lazy', '2pc', '2pc-cornus', '2pc-cornus-opt', 'single', 'mix', 'hybrid')
-    FIELDS = ('case_id', 'workload', 'threads', 'nodes', 'attempts', 'local_ratio', 'access_pattern', 'pattern_value', 'id_reuse_prob', 'id_reuse_window_size', 'write_txn_ratio', 'hybrid_skew_threshold', 'hot_key_top_n', 'run_mode', 'run_seconds', 'prewarm_seconds', 'modes', 'directory')
+    FIELDS = ('case_id', 'workload', 'threads', 'nodes', 'attempts', 'local_ratio', 'access_pattern', 'pattern_value', 'id_reuse_prob', 'id_reuse_window_size', 'affinity_txn_ratio', 'friend_seed', 'write_txn_ratio', 'hybrid_skew_threshold', 'hot_key_top_n', 'run_mode', 'run_seconds', 'prewarm_seconds', 'modes', 'directory')
     INT_FIELDS = ('case_id', 'threads', 'nodes', 'attempts', 'hot_key_top_n')
-    FLOAT_FIELDS = ('local_ratio', 'pattern_value', 'write_txn_ratio', 'hybrid_skew_threshold', 'run_seconds', 'prewarm_seconds')
+    FLOAT_FIELDS = ('pattern_value', 'write_txn_ratio', 'hybrid_skew_threshold', 'run_seconds', 'prewarm_seconds')
     atomic_text = staticmethod(atomic_text)
     atomic_json = staticmethod(atomic_json)
 
     @staticmethod
     def case_name(case):
         value = lambda key: format(case[key], 'g')
-        name = f"case_{case['case_id']:03d}-{case['workload'].lower()}-t{case['threads']}-{case['access_pattern']}{value('pattern_value')}-lr{value('local_ratio')}-wr{value('write_txn_ratio')}-mix_thres{value('hybrid_skew_threshold')}-topn{case['hot_key_top_n']}"
+        name = f"case_{case['case_id']:03d}-{case['workload'].lower()}-t{case['threads']}-{case['access_pattern']}{value('pattern_value')}"
+        if case['local_ratio'] is not None:  # Includes saved Friend plans from before global sampling.
+            name += f"-lr{value('local_ratio')}"
+        name += f"-wr{value('write_txn_ratio')}-mix_thres{value('hybrid_skew_threshold')}-topn{case['hot_key_top_n']}"
         if case.get('id_reuse_prob') is not None:
             name += f"-reuse{value('id_reuse_prob')}"
             if 'id_reuse_window_size' in case:
                 name += f"-win{case['id_reuse_window_size']}"
+        if case.get('affinity_txn_ratio') is not None:
+            name += f"-aff{value('affinity_txn_ratio')}-seed{case['friend_seed']}"
         return name
 
     @staticmethod
@@ -1565,7 +1599,7 @@ class BenchmarkPlan:
         for (expected_id, case) in enumerate(cases, 1):
             if set(case) != fields or case['case_id'] != expected_id:
                 raise ValueError('Case plan requires consecutive case IDs starting at 1 and the supported schema')
-            if case['workload'] not in ('ycsb', 'smallbank', 'tpcc', 'tatp', 'sysbench'):
+            if case['workload'] not in WORKLOADS:
                 raise ValueError('Unsupported workload in case plan')
             if any((type(case[k]) is not int or case[k] < 1 for k in BenchmarkPlan.INT_FIELDS)):
                 raise ValueError('Case IDs, threads, nodes, attempts and top-N must be positive integers')
@@ -1577,10 +1611,18 @@ class BenchmarkPlan:
                 raise ValueError('Invalid benchmark run time')
             if any((not math.isfinite(case[k]) for k in BenchmarkPlan.FLOAT_FIELDS)):
                 raise ValueError('Non-finite parameter in case plan')
-            if any((not 0 <= case[k] <= 1 for k in ('local_ratio', 'write_txn_ratio', 'hybrid_skew_threshold'))):
+            if case['local_ratio'] is None:
+                if case['workload'] not in FRIEND_WORKLOADS:
+                    raise ValueError('Regular workloads require local_ratio')
+            elif not 0 <= case['local_ratio'] <= 1:
+                raise ValueError('local_ratio must be between 0 and 1')
+            if any((not 0 <= case[k] <= 1 for k in ('write_txn_ratio', 'hybrid_skew_threshold'))):
                 raise ValueError('Ratios must be between 0 and 1')
             if case['access_pattern'] not in ('theta', 'txhot') or case['pattern_value'] < 0:
                 raise ValueError('Invalid access pattern')
+            if case['workload'] in FRIEND_WORKLOADS:
+                if not 0 <= case['affinity_txn_ratio'] <= 1:
+                    raise ValueError('affinity_txn_ratio must be between 0 and 1')
             if 'id_reuse_prob' in fields:
                 prob = case['id_reuse_prob']
                 window = case.get('id_reuse_window_size')
@@ -1616,9 +1658,13 @@ class BenchmarkPlan:
         if requested is not None:
             if not requested or any(not 0 <= prob <= 1 for prob in requested):
                 raise ValueError('id_reuse_probs must contain probabilities between 0 and 1')
-            if any(requested) and not set(ID_REUSE_WORKLOADS).intersection(settings['bench_names']):
+            if any(requested) and not set(ID_REUSE_WORKLOADS + FRIEND_WORKLOADS).intersection(settings['bench_names']):
                 raise ValueError('id_reuse_prob only applies to YCSB and SmallBank')
         for bench in settings['bench_names']:
+            friend = bench in FRIEND_WORKLOADS
+            localities = [None] if friend else settings['local_ratios']
+            ratios = settings.get('affinity_txn_ratios', affinity_txn_ratios) if friend else [None]
+            patterns = settings.get('friend_zipfian_theta', friend_zipfian_theta) if friend and settings['use_zipfian'] else values
             probs = [None]
             window = None
             if bench in ID_REUSE_WORKLOADS:
@@ -1629,13 +1675,15 @@ class BenchmarkPlan:
                     else int(config.get('id_reuse_window_size', 64))
                 if window < 1:
                     raise ValueError(f'{bench} requires a positive id_reuse_window_size for ID reuse')
-            for value, local, writes, skew, topn, prob in itertools.product(
-                    values, settings['local_ratios'], settings['write_txn_ratios'],
-                    settings['hybrid_skew_thresholds'], settings['hot_key_top_ns'], probs):
+            for value, local, writes, skew, topn, prob, ratio in itertools.product(
+                    patterns, localities, settings['write_txn_ratios'],
+                    settings['hybrid_skew_thresholds'], settings['hot_key_top_ns'], probs, ratios):
                 case = dict(case_id=len(cases) + 1, workload=bench, threads=settings['thread_num'],
-                            nodes=node_count, attempts=settings['attempts'][bench], local_ratio=float(local),
+                            nodes=node_count, attempts=settings['attempts'][base_workload(bench)],
+                            local_ratio=None if friend else float(local),
                             access_pattern=pattern, pattern_value=float(value), id_reuse_prob=prob,
-                            id_reuse_window_size=window,
+                            id_reuse_window_size=window, affinity_txn_ratio=ratio,
+                            friend_seed=settings.get('friend_seed', friend_seed) if friend else None,
                             write_txn_ratio=float(writes), hybrid_skew_threshold=float(skew), hot_key_top_n=topn,
                             modes=list(settings['modes']), run_mode=settings['run_mode'],
                             run_seconds=float(settings['run_seconds']), prewarm_seconds=float(settings['prewarm_seconds']))
@@ -1653,7 +1701,7 @@ class BenchmarkPlan:
         writer.writerows(rows)
         BenchmarkPlan.atomic_text(Path(root) / 'case_plan.tsv', out.getvalue())
         lines = ['# Benchmark case plan', '', f"Cases: {len(cases)}; mode executions: {sum((len(c['modes']) for c in cases))}", '', '| ' + ' | '.join(BenchmarkPlan.FIELDS) + ' |', '| ' + ' | '.join(('---' for _ in BenchmarkPlan.FIELDS)) + ' |']
-        lines += ['| ' + ' | '.join((str(c[k]) for k in BenchmarkPlan.FIELDS)) + ' |' for c in rows]
+        lines += ['| ' + ' | '.join('' if c[k] is None else str(c[k]) for k in BenchmarkPlan.FIELDS) + ' |' for c in rows]
         BenchmarkPlan.atomic_text(Path(root) / 'case_plan.md', '\n'.join(lines) + '\n')
 
     @staticmethod
@@ -1666,6 +1714,9 @@ class BenchmarkPlan:
             if legacy_lock_mode:
                 fields.remove('lock_mode')
             expected = list(BenchmarkPlan.FIELDS)
+            if 'affinity_txn_ratio' not in fields:
+                expected.remove('affinity_txn_ratio')
+                expected.remove('friend_seed')
             if 'id_reuse_window_size' not in fields:
                 expected.remove('id_reuse_window_size')
             if 'id_reuse_prob' not in fields and 'id_reuse_window_size' not in fields:
@@ -1681,10 +1732,14 @@ class BenchmarkPlan:
                 case[key] = int(case[key])
             for key in BenchmarkPlan.FLOAT_FIELDS:
                 case[key] = float(case[key])
+            case['local_ratio'] = float(case['local_ratio']) if case['local_ratio'] else None
             if 'id_reuse_prob' in fields:
                 case['id_reuse_prob'] = float(case['id_reuse_prob']) if case['id_reuse_prob'] else None
             if 'id_reuse_window_size' in fields:
                 case['id_reuse_window_size'] = int(case['id_reuse_window_size']) if case['id_reuse_window_size'] else None
+            if 'affinity_txn_ratio' in fields:
+                case['affinity_txn_ratio'] = float(case['affinity_txn_ratio']) if case['affinity_txn_ratio'] else None
+                case['friend_seed'] = int(case['friend_seed']) if case['friend_seed'] else None
             case['modes'] = case['modes'].split(',')
         return BenchmarkPlan.validate(cases, fields=fields)
 
@@ -1761,12 +1816,23 @@ def parse_options(argv=None):
     parser = argparse.ArgumentParser(description='Plan or execute a fresh benchmark run.')
     parser.add_argument('--modes', nargs='+', choices=plan.MODES,
                         help='execution modes in order, e.g. --modes hybrid (defaults to modes)')
-    parser.add_argument('--workloads', nargs='+', choices=tuple(attempt_num_by_bench),
+    parser.add_argument('--workloads', nargs='+', choices=WORKLOADS,
                         help='workloads for a new plan (defaults to bench_names)')
+    parser.add_argument('--threads', type=int, dest='thread_num', help='workers per compute node')
+    parser.add_argument('--smallbank-accounts', type=int, help='account count for SmallBank and smallbank-friend')
+    parser.add_argument('--affinity-txn-ratios', '--affinity-txn-ratio', type=float, nargs='+',
+                        help='*-friend probabilities (default 0.8, Fig. 6: 0 0.2 0.4 0.6 0.8 1)')
+    parser.add_argument('--friend-seed', type=int, help='shared graph seed for *-friend (default 42)')
+    parser.add_argument('--friend-zipf-theta', type=float, nargs='+', dest='friend_zipfian_theta',
+                        help='Zipf theta for *-friend (default 0.8, Fig. 4: 0.1 0.6 0.8 0.9 1.1)')
     parser.add_argument('--id-reuse-probs', '--id-reuse-prob', type=float, nargs='+',
                         help='one or more record ID reuse probabilities for YCSB/SmallBank (0..1; positive values require Zipfian access)')
     parser.add_argument('--id-reuse-window-size', type=int,
                         help='worker ID reuse window capacity for YCSB/SmallBank (positive integer)')
+    parser.add_argument('--search-pages', type=int,
+                        help='maximum pages in Hybrid joint search (1..8192, defaults to candidate_pages)')
+    parser.add_argument('--evaluation-seconds', type=int,
+                        help='duration of Hybrid measurement after the optimized rules are published (1..3600)')
     parser.add_argument('--calibration-pages', choices=('weighted_random', 'hot'),
                         help='Hybrid calibration pages: weighted_random (default) or most frequently visited')
     parser.add_argument('--random-fraction', type=float,
@@ -1796,6 +1862,10 @@ def parse_options(argv=None):
         args.case_ids = list(dict.fromkeys(args.case_ids))
     if args.id_reuse_window_size is not None and args.id_reuse_window_size < 1:
         parser.error('--id-reuse-window-size must be a positive integer')
+    if args.search_pages is not None and not 1 <= args.search_pages <= 8192:
+        parser.error('--search-pages must be in [1, 8192]')
+    if args.evaluation_seconds is not None and not 1 <= args.evaluation_seconds <= 3600:
+        parser.error('--evaluation-seconds must be in [1, 3600]')
     if args.random_fraction is not None and not 0 < args.random_fraction <= 1:
         parser.error('--random-fraction must be in (0, 1]')
     if args.min_home_samples is not None and not 1 <= args.min_home_samples < 2**64:
@@ -1804,6 +1874,10 @@ def parse_options(argv=None):
 
 
 def apply_calibration_options(options, args):
+    if args.search_pages is not None:
+        options['search_pages'] = args.search_pages
+    if args.evaluation_seconds is not None:
+        options['evaluation_seconds'] = args.evaluation_seconds
     if args.calibration_pages is not None:
         options['calibration_hot_pages'] = args.calibration_pages == 'hot'
     if args.random_fraction is not None and not options.get('calibration_hot_pages'):
@@ -1886,6 +1960,11 @@ def main(argv=None):
         apply_calibration_options(pipeline, args)
     if args.reuse_wal_files:
         current['reuse_wal_files'] = True
+    if args.smallbank_accounts is not None:
+        current['config']['smallbank_config.json']['smallbank']['num_accounts'] = args.smallbank_accounts
+    for name in ('affinity_txn_ratios', 'friend_seed', 'friend_zipfian_theta', 'thread_num'):
+        if getattr(args, name) is not None:
+            current[name] = getattr(args, name)
     if args.id_reuse_probs is not None:
         current['id_reuse_probs'] = args.id_reuse_probs
     if args.id_reuse_window_size is not None:
@@ -1898,6 +1977,8 @@ def main(argv=None):
         current['trace_wal_batches'] = True
     if args.workloads:
         current['bench_names'] = list(dict.fromkeys(args.workloads))
+    if all(name in FRIEND_WORKLOADS for name in current['bench_names']):
+        current.pop('local_ratios', None)
     for name in ('run_mode', 'run_seconds'):
         value = getattr(args, name)
         if value is not None:

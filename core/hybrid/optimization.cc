@@ -4,6 +4,8 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include "hybrid/phase_stats.h"
 #include <stdexcept>
 
 namespace hybrid {
@@ -27,11 +29,13 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
     auto* reply = &output;
     std::unique_lock<bthread::Mutex> lock(control_, std::try_to_lock);
     if (!lock.owns_lock()) { reply->set_error("another collection or optimization is running"); return; }
+    const auto search_pages = request->search_pages() ? request->search_pages() : request->candidate_pages();
     if (!request->baseline_seconds() || !request->calibration_seconds() || !request->evaluation_seconds() ||
         request->baseline_seconds() > 3600 || request->calibration_seconds() > 3600 || request->evaluation_seconds() > 3600 ||
         !std::isfinite(request->random_fraction()) || request->random_fraction() <= 0 || request->random_fraction() > 1 ||
         (request->calibration_home() && !request->min_home_samples()) ||
-        !request->candidate_pages() || request->candidate_pages() > Optimizer::kMaxCandidates ||
+        !request->candidate_pages() || request->candidate_pages() > Optimizer::kMaxCalibrationPages ||
+        search_pages > Optimizer::kMaxCandidates ||
         !request->group_size() || request->group_size() > 8 || !request->beam_width() || request->beam_width() > 64 ||
         (request->protocol() != "2pc" && request->protocol() != "2pc-cornus" && request->protocol() != "2pc-cornus-opt")) {
         reply->set_error("invalid collection duration, sampling/search budget or commit protocol"); return;
@@ -52,6 +56,8 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
             << ",\"calibration_hot_pages\":" << (request->calibration_hot_pages() ? "true" : "false")
             << ",\"calibration_home\":" << (request->calibration_home() ? "true" : "false")
             << ",\"min_home_samples\":" << request->min_home_samples()
+            << ",\"search_pages\":" << search_pages
+            << ",\"node_count\":" << nodes_.size()
             << ",\"candidate_pages\":" << request->candidate_pages() << ",\"group_size\":" << request->group_size()
             << ",\"beam_width\":" << request->beam_width() << ",\"protocol\":\"" << request->protocol() << "\"}\n";
         parameters.close();
@@ -70,23 +76,31 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
             if (!out) throw std::runtime_error("cannot save published rules");
         };
         std::ofstream phases(directory / "phases.tsv");
-        phases << "phase\trule_version\tseconds\tattempts\tcommits\taborts\tcommit_rate\tmean_execute_ms\tmean_commit_ms\n";
+        phases << "phase\trule_version\tseconds\tattempts\tcommits\taborts\tcommit_rate\tmean_execute_ms\tmean_commit_ms"
+               << "\tsuccess_begin_us\tsuccess_execute_us\tsuccess_commit_us\tsuccess_total_us"
+                  "\tabort_total_us\tabort_per_success_us\tsuccess_p50_us\tsuccess_p95_us\tsuccess_p99_us\n"
+               << std::setprecision(12);
         auto collect = [&](const char* phase, uint32_t seconds, uint64_t rules) {
             CollectRequest input; input.set_seconds(seconds); input.set_rule_version(rules); CollectReply output;
             CollectWindow(nullptr, input, output, (directory / phase).string());
             if (!output.complete()) throw std::runtime_error(output.error());
             auto index = Snapshot();
-            uint64_t commits = 0, execute = 0, commit = 0;
+            PhaseStats stats;
+            uint64_t execute = 0, commit = 0;
             for (const auto& entry : index->Transactions()) {
                 const auto& t = entry.record;
                 if (t.rule_version() != rules) throw std::runtime_error("collection crossed transaction rule versions");
-                commits += t.committed(); execute += t.execute_ns(); commit += t.commit_ns();
+                stats.Add(t);
+                execute += t.execute_ns(); commit += t.commit_ns();
             }
+            const auto commits = stats.success.size();
             const auto attempts = index->Transactions().size();
             phases << phase << '\t' << rules << '\t' << seconds << '\t' << attempts << '\t' << commits
                 << '\t' << attempts - commits << '\t' << double(commits) / seconds
                 << '\t' << (attempts ? double(execute) / attempts / 1e6 : 0)
-                << '\t' << (attempts ? double(commit) / attempts / 1e6 : 0) << '\n';
+                << '\t' << (attempts ? double(commit) / attempts / 1e6 : 0);
+            stats.Write(phases);
+            phases << '\n';
             phases.flush();
             if (!phases) throw std::runtime_error("cannot save phase summary");
             return index;
@@ -103,7 +117,7 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         auto calibration = collect("calibration", request->calibration_seconds(), version);
         std::ofstream costs(directory / "calibrated_costs.tsv");
         std::ofstream access(directory / "cost_model_access.tsv"), commits(directory / "cost_model_commit.tsv");
-        const auto table = optimizer.Calibrate(*calibration, sampled, calibration_version, request->protocol(),
+        auto table = optimizer.Calibrate(*calibration, sampled, calibration_version, request->protocol(),
                                               costs, access, commits, request->calibration_home(), request->min_home_samples());
         if (!table.commit_ns.count({1, true})) reply->set_home_cost_source("missing");
         else if (table.home_from_calibration) reply->set_home_cost_source("calibration");
@@ -112,7 +126,8 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         if (!access || !commits) throw std::runtime_error("cannot save cost model tables");
         costs.close();
         std::ofstream search(directory / "search.tsv");
-        const auto selected = optimizer.Search(candidates, table, request->candidate_pages(), request->group_size(), request->beam_width(), search);
+        const auto selected = optimizer.Search(candidates, table, search_pages, request->group_size(),
+            request->beam_width(), search);
         search.close();
         if (!costs || !search) throw std::runtime_error("cannot save calibration/search diagnostics");
         const auto estimate = CostEvaluator(*baseline).EvaluateFixedPages(selected, table);

@@ -1,11 +1,11 @@
 #pragma once
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+#include "core/util/finite_zipf.h"
 
 namespace tpcc {
 // Ranks are stable under a shuffle of slots. The owner comes from the actual
@@ -48,32 +48,5 @@ private:
     std::vector<Position> positions_;
 };
 
-// A prefix of the same CDF serves warehouses, districts, customers and items.
-// Each worker supplies its own uniform draw, so the shared table stays read-only.
-class ZipfRanks {
-public:
-    void Configure(std::size_t count, double theta) {
-        if (count == 0 || !std::isfinite(theta) || theta < 0 || theta > 1)
-            throw std::invalid_argument("TPCC Zipf requires keys and theta in [0, 1]");
-        cumulative_.resize(count);
-        double total = 0;
-        for (std::size_t i = 0; i < count; ++i) {
-            total += std::pow(static_cast<double>(i + 1), -theta);
-            cumulative_[i] = total;
-        }
-    }
-
-    bool enabled() const { return !cumulative_.empty(); }
-
-    std::size_t Offset(std::size_t count, double uniform) const {
-        if (count == 0 || count > cumulative_.size())
-            throw std::out_of_range("invalid TPCC Zipf domain size");
-        const auto begin = cumulative_.begin();
-        // The last rank also covers any rounding at the upper endpoint.
-        return std::upper_bound(begin, begin + count - 1, uniform * cumulative_[count - 1]) - begin;
-    }
-
-private:
-    std::vector<double> cumulative_;
-};
+using ZipfRanks = FiniteZipf;
 }  // namespace tpcc

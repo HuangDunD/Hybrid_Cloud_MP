@@ -94,7 +94,7 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
         costs(pending),
         status(directory + "/nodes.tsv");
     if (!tx || !access || !costs || !status) { reply->set_error("cannot create collection files"); return; }
-    tx << "hybrid_collect_epoch_id\thome\ttxn\tmode\tprotocol\tcommitted\tcomplete\texecute_ns\tcommit_ns\tabort_ns\ttotal_ns\twriters\trule_version\n";
+    tx << "hybrid_collect_epoch_id\thome\ttxn\tmode\tprotocol\tcommitted\tcomplete\texecute_ns\tcommit_ns\tabort_ns\ttotal_ns\twriters\trule_version\tbegin_ns\tend_to_end_ns\n";
     access << "hybrid_collect_epoch_id\thome\ttxn\ttable\tkey\tpage\texecutor\treads\twrites\tchanged\n";
     status << "hybrid_collect_epoch_id\tnode\tstart_ns\tstop_ns\tpending\tdone\n";
     auto command = [&](size_t node, bool start) {
@@ -155,7 +155,7 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
                    << '\t' << t.protocol() << '\t' << t.committed() << '\t' << t.complete()
                    << '\t' << t.execute_ns() << '\t' << t.commit_ns() << '\t' << t.abort_ns() << '\t' << t.total_ns() << '\t';
                 for (int i = 0; i < t.writers_size(); ++i) tx << (i ? "," : "") << t.writers(i);
-                tx << '\t' << t.rule_version() << '\n';
+                tx << '\t' << t.rule_version() << '\t' << t.begin_ns() << '\t' << t.end_to_end_ns() << '\n';
                 for (const auto& a : t.accesses()) access << id << '\t' << t.home() << '\t' << t.transaction_id()
                     << '\t' << a.table_id() << '\t' << a.key() << '\t' << a.page_id() << '\t' << a.executor()
                     << '\t' << a.reads() << '\t' << a.writes() << '\t' << a.changed() << '\n';

@@ -260,6 +260,28 @@ int main() {
         CHECK(notifier.PendingTransactions() == 0 && nodes[0].notifications == before_restart + 2);
         std::cout << "PASS: equal local transaction IDs from different incarnations never combine votes\n";
 
+        // Each compact participant names its own install LSN. The differing
+        // stream positions must not change the shared Cornus manifest.
+        auto compact = Requests(6, {1, 2});
+        for (auto& [node, r] : compact) {
+            r.set_protocol_version(prepared_2pc::kStampedNotifyVersion);
+            r.set_decision_rule(twopc_service::PrepareRequest::ALL_YES);
+            r.mutable_mvcc()->set_home(0);
+            r.mutable_mvcc()->set_local_id(6);
+            r.mutable_mvcc()->set_snapshot_ts(600);
+            undo::Ref ref{{undo::PageKind::Undo, std::string(16, 'e'), uint32_t(node), 1, 1}, 0, 1, 10};
+            r.mutable_writes(0)->clear_value();
+            r.mutable_writes(0)->set_undo(undo::EncodeRef(ref));
+            PreparedLogRecord record(r, 11 + node);
+            record.lsn_ = 12 + node;
+            auto bytes = Encode(record);
+            logs.write_batch_log_to_disk(bytes);
+            notifier.ObserveDurableBatch(bytes);
+            notifier.ObserveDurableBatch(bytes);
+        }
+        notifier.Drain();
+        CHECK(notifier.PendingTransactions() == 0 && nodes[0].notifications == before_restart + 3);
+        std::cout << "PASS: compact votes notify exactly once across distinct writer LSNs\n";
 
         storage_server.Stop(0);
         storage_server.Join();

@@ -1,4 +1,7 @@
 #include "hybrid/optimizer.h"
+#include "hybrid/phase_stats.h"
+#include "hybrid/collection.h"
+#include <cmath>
 #include <initializer_list>
 #include <sstream>
 #include <stdexcept>
@@ -55,6 +58,46 @@ struct Fixture {
 } // namespace
 
 int main() {
+    {
+        PhaseStats stats;
+        Transaction t;
+        t.set_complete(true);
+        t.set_end_to_end_ns(90000);
+        t.set_execute_ns(88000);
+        stats.Add(t);
+        std::ostringstream empty;
+        stats.Write(empty);
+        if (empty.str() != "\tN/A\tN/A\tN/A\tN/A\t90\tN/A\tN/A\tN/A\tN/A")
+            throw std::runtime_error("empty success population must report N/A");
+        t.set_committed(true);
+        t.set_begin_ns(1000); t.set_execute_ns(2000); t.set_commit_ns(3000);
+        t.set_end_to_end_ns(7000); stats.Add(t);
+        t.set_end_to_end_ns(11000); stats.Add(t);
+        std::ostringstream values;
+        stats.Write(values);
+        if (values.str() != "\t1\t2\t3\t9\t90\t45\t7\t11\t11")
+            throw std::runtime_error("incorrect Hybrid success denominator or percentile");
+        t.set_end_to_end_ns(0);
+        bool refused = false;
+        try { stats.Add(t); } catch (const std::runtime_error&) { refused = true; }
+        if (!refused) throw std::runtime_error("missing end-to-end timer accepted");
+    }
+    {
+        auto& probe = Local();
+        TransactionObservation observation;
+        if (!probe.Start(17, 20)) throw std::runtime_error("cannot start test collection");
+        observation.Begin(0, 42, 4, "2pc-cornus", 20);
+        probe.Close(17);
+        probe.Stop(17, {});
+        observation.Finish(true, 2000, 3000, 0, true, 1000, 7000);
+        ReadRequest request;
+        request.set_hybrid_collect_epoch_id(17);
+        ReadReply reply;
+        probe.Read(request, reply);
+        if (!reply.done() || reply.transactions_size() != 1 ||
+            reply.transactions(0).begin_ns() != 1000 || reply.transactions(0).end_to_end_ns() != 7000)
+            throw std::runtime_error("in-flight success lost at phase boundary");
+    }
     {
         // Rank by distinct transactions, including aborts. Page 1 has four
         // keys but only one transaction. Page 2 wins the tie with page 4.
@@ -124,12 +167,73 @@ int main() {
                 table->commit_ns.count({3, true}))
                 throw std::runtime_error("unexpected Hybrid remote commit prices");
 
-        // Page 2 stays at home. Moving page 1 saves 30 ns in access time,
-        // against 70 ns of extra commit time by default or 20 ns when adjusted.
+        // Page 2 stays at home. Moving page 1 saves 30 ns, but the
+        // two-writer cost is 170 - 100 = 70 ns under either price table.
+        const CostEvaluator evaluator(f.index);
+        if (adjusted.HomeShiftNs() != 50 || prices(true, 3).HomeShiftNs() != 0 ||
+            evaluator.EvaluateFixNewPage({0, 1}, 1, {}, adjusted).commit_added_ns != 70 ||
+            evaluator.EvaluateFixedPages(f.targets, adjusted).net_saved_ns != -40 ||
+            evaluator.EvaluateFixedPages({}, adjusted).net_saved_ns != 0)
+            throw std::runtime_error("wrong commit baseline for calibrated Hybrid");
         std::ostringstream log;
         if (!opt.Search(f.targets, original, 1, 1, 8, log).empty() ||
-            opt.Search(f.targets, adjusted, 1, 1, 8, log) != f.targets)
+            !opt.Search(f.targets, adjusted, 1, 1, 8, log).empty())
             throw std::runtime_error("unexpected Hybrid calibrated decision: " + log.str());
+    }
+    {
+        // H1=500 us, H2=600 us, two writers=800 us, three writers=900 us.
+        // Each row is a separate successful transaction in the same window.
+        Fixture f;
+        f.Page(1, 1, 500000);
+        f.Page(2, 2, 500000);
+        f.Write({3});          // Untouched Home writer pays 100 us.
+        f.Write({1, 3});       // Two writers pay 300 us.
+        f.Write({1, 1, 2, 3}); // Three writers pay 400 us, including the shift once.
+        f.Write({1, 2, 3});
+        f.rows.mutable_transactions(3)->set_committed(false);
+        f.costs.home_from_calibration = true;
+        f.costs.baseline_home_count = 3;
+        f.costs.baseline_home_ns = 500000;
+        f.costs.commit_ns[{1, true}] = 600000;
+        f.costs.commit_ns[{2, true}] = 800000;
+        f.costs.commit_ns[{3, true}] = 900000;
+        f.Check(2, f.targets, 200000);
+        const CostEvaluator evaluator(f.index);
+        const FixedRules first{{{0, 1}, 1}};
+        const auto before = evaluator.EvaluateFixedPages(first, f.costs);
+        const auto next = evaluator.EvaluateFixNewPage({0, 2}, 2, first, f.costs);
+        const auto both = evaluator.EvaluateFixedPages(f.targets, f.costs);
+        if (before.commit_added_ns != 700000 || next.commit_added_ns != 100000 ||
+            both.commit_added_ns != 800000 || both.aborted_transactions != 1 ||
+            evaluator.EvaluateFixedPages({}, f.costs).commit_added_ns != 0)
+            throw std::runtime_error("cross-phase commit cost counted per page or per attempt");
+    }
+    {
+        // Neither page alone pays for the window shift. A transaction on
+        // page 3 also waits for WAL, even though it touches no candidate.
+        Fixture f;
+        f.Page(1, 0, 80);
+        f.Page(2, 0, 70);
+        f.Write({1, 2});
+        f.Write({3});
+        f.costs.home_from_calibration = true;
+        f.costs.baseline_home_count = 2;
+        f.costs.baseline_home_ns = 50;
+        f.Check(1, f.targets, 50);
+        const CostEvaluator evaluator(f.index);
+        if (evaluator.EvaluateFixNewPage({0, 1}, 0, {}, f.costs).net_saved_ns != -20 ||
+            evaluator.EvaluateFixNewPage({0, 2}, 0, {{{0, 1}, 0}}, f.costs).commit_added_ns != 0)
+            throw std::runtime_error("window shift must be charged only once");
+    }
+    {
+        // A 30 ns fall at Home outweighs a 20 ns remote premium.
+        Fixture f;
+        f.Page(1, 1, 5);
+        f.Write({1});
+        f.costs.home_from_calibration = true;
+        f.costs.baseline_home_count = 1;
+        f.costs.baseline_home_ns = 130;
+        f.Check(1, f.targets, 15);
     }
     {
         // Neither single page is priceable. Both together have one remote
@@ -187,6 +291,20 @@ int main() {
         f.costs.commit_ns[{2, true}] = 0.1;
         f.costs.commit_ns[{1, false}] = 0.1 + (1.0 - 1.0 / 3);
         f.Check(2, {{{0, 1}, 1}}, (3.0 - 1.0 / 3) - 0.1);
+    }
+    {
+        // Dense writer IDs 63/64 test the one-word/fallback boundary.
+        // Their actual node IDs are sparse. The last two pages share
+        // one transaction, so both remote writers must be counted.
+        for (int nodes : {64, 65}) {
+            Fixture f;
+            for (int i = 1; i <= nodes; ++i) {
+                f.Page(i, 10000 + 10 * i, 500);
+                if (i <= nodes - 2) f.Write({i});
+            }
+            f.Write({nodes - 1, nodes});
+            f.Check(2, f.targets, 500 * nodes - 20 * (nodes - 2) - 210);
+        }
     }
     {
         Fixture f;

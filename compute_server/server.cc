@@ -19,6 +19,7 @@ std::atomic<int64_t> global_log_flush_storage_rpc_time_ns{0};
 std::atomic<int64_t> global_log_flush_update_persist_lsn_time_ns{0};
 std::atomic<int64_t> global_log_flush_total_batch_size{0};
 std::atomic<int64_t> global_log_bytes{0};
+std::atomic<int64_t> global_prepared_bytes{0};
 std::atomic<int64_t> global_log_flush_max_batch_size{0};
 std::atomic<int64_t> global_wait_log_flush_count{0};
 std::atomic<int64_t> global_wait_log_flush_push_page_time_ns{0};
@@ -54,6 +55,7 @@ void ComputeServer::ResetBenchmarkStats() {
     global_wait_log_flush_time_ns = 0;
     global_log_flush_count = 0;
     global_log_bytes = 0;
+    global_prepared_bytes = 0;
     global_log_flush_total_time_ns = 0;
     global_log_flush_to_lock_done_time_ns = 0;
     global_log_flush_to_max_lsn_time_ns = 0;

@@ -34,6 +34,9 @@ target_link_libraries(prepare_notification_test
 add_executable(page_cost_model_test test_cases/page_cost_model_test.cc)
 target_link_libraries(page_cost_model_test core global ${BRPC_LIB} ${DYNAMIC_LIB})
 
+add_executable(friend_graph_test test_cases/friend_graph_test.cc)
+add_executable(benchmark_tail_test test_cases/benchmark_tail_test.cc)
+
 add_executable(hybrid_optimizer_test test_cases/hybrid_optimizer_test.cc)
 target_link_libraries(hybrid_optimizer_test hybrid_collection)
 

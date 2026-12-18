@@ -18,6 +18,14 @@ struct FixCostTable {
     std::map<CommitKey, double> commit_ns;
     std::string distributed_protocol;
     bool home_from_calibration = false;
+    // Complete successful Home writers in the Fusion window, including
+    // transactions that will never touch a candidate page.
+    uint64_t baseline_home_count = 0;
+    double baseline_home_ns = 0;
+    double HomeShiftNs() const {
+        if (!home_from_calibration || !baseline_home_count) return 0;
+        return baseline_home_count * (commit_ns.at({1, true}) - baseline_home_ns);
+    }
 };
 
 struct FixEstimate {
@@ -49,7 +57,8 @@ public:
     FixEstimate EvaluateFixNewPage(WorkloadIndex::PageKey page, int target_node,
                                   const FixedRules& current_rules,
                                   const FixCostTable& costs) const;
-    // Evaluate a whole candidate against Fusion, charging each affected txn once.
+    // Counters cover touched transactions. The nonempty plan also pays the
+    // window-wide Home shift once, including writers outside that set.
     FixEstimate EvaluateFixedPages(const FixedRules&, const FixCostTable&) const;
 };
 } // namespace hybrid

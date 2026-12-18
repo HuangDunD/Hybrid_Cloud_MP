@@ -99,11 +99,13 @@ void TransactionObservation::Changed(int table, uint64_t key, int page, int exec
     if (page > 0) access->set_page_id(page);
 }
 void TransactionObservation::Finish(bool committed, uint64_t execute, uint64_t commit, uint64_t abort,
-                                    bool complete) {
+                                    bool complete, uint64_t begin, uint64_t end_to_end) {
     if (!Active()) return;
     row_.set_committed(committed); row_.set_complete(complete);
     row_.set_execute_ns(execute); row_.set_commit_ns(commit); row_.set_abort_ns(abort);
     row_.set_total_ns(NowNs() - began_);
+    row_.set_begin_ns(begin);
+    row_.set_end_to_end_ns(end_to_end);
     std::set<int> writers;
     if (committed) for (const auto& access : row_.accesses()) if (access.changed()) writers.insert(access.executor());
     for (int node : writers) row_.add_writers(node);

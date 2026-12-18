@@ -138,8 +138,14 @@ class DTX {
   hybrid::TransactionObservation hybrid_observation_;
   std::shared_ptr<const hybrid::Rules> hybrid_rules_;
   void FinishHybridObservation(bool committed, bool complete = true) {
+    if (!hybrid_observation_.Active()) return;
+    // Ordinary benchmark paths finish the Attempt first. SQL has its own
+    // lifetime and must sample the still-active attempt here.
+    const auto elapsed = !complete ? 0 : stats_attempt.active
+        ? benchmark_stats::NowNs() - stats_attempt.start_ns : stats_attempt.elapsed_ns;
     hybrid_observation_.Finish(committed, stats_attempt.stage_ns[benchmark_stats::Execute],
-        stats_attempt.stage_ns[benchmark_stats::Commit], stats_attempt.stage_ns[benchmark_stats::Abort], complete);
+        stats_attempt.stage_ns[benchmark_stats::Commit], stats_attempt.stage_ns[benchmark_stats::Abort],
+        complete, complete ? stats_attempt.stage_ns[benchmark_stats::Begin] : 0, elapsed);
   }
   int single_txn=0;
   int distribute_txn=0;
@@ -377,7 +383,8 @@ class DTX {
       }
   }
 
-  bool TxPrepare(prepared_2pc::Requests& requests, bool storage_notification, const std::vector<MvccWrite>& writes);
+  bool TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
+                 const std::vector<MvccWrite>& writes, LLSN& home_install);
 
   bool Tx2PCCommit();
 

@@ -16,10 +16,37 @@ public:
         prev_lsn_ = INVALID_LSN;
         log_tot_len_ = kEnvelopeSize;
     }
-    explicit PreparedLogRecord(const twopc_service::PrepareRequest& r) : PreparedLogRecord() {
+    // The RPC and retry registry keep the complete write set. Construct a
+    // separate WAL message so neither is mutated or copied into the vote.
+    explicit PreparedLogRecord(const twopc_service::PrepareRequest& r, LLSN last_install = 0)
+        : PreparedLogRecord() {
         if (!prepared_2pc::ValidRequest(r) || !Fits(r))
             throw std::invalid_argument("invalid or oversized prepared write set");
-        payload_ = r.SerializeAsString();
+        if (last_install) {
+            if (r.decision_rule() == twopc_service::PrepareRequest::LEGACY)
+                throw std::invalid_argument("legacy Prepare needs the write set");
+            for (const auto& w : r.writes()) {
+                if (!w.value().empty() || w.undo().empty())
+                    throw std::invalid_argument("compact Prepare requires installed writes");
+                const auto ref = undo::DecodeRef(w.undo());
+                if (ref.empty() || ref.page.writer != uint32_t(r.participant_node()) || ref.lsn >= last_install)
+                    throw std::invalid_argument("invalid Prepare undo prefix");
+            }
+            twopc_service::PrepareRequest vote;
+            vote.set_transaction_id(r.transaction_id());
+            vote.set_protocol_version(r.protocol_version());
+            *vote.mutable_identity() = r.identity();
+            vote.set_start_ts(r.start_ts());
+            vote.set_commit_ts(r.commit_ts());
+            *vote.mutable_participants() = r.participants();
+            vote.set_participant_node(r.participant_node());
+            *vote.mutable_mvcc() = r.mvcc();
+            vote.set_decision_rule(r.decision_rule());
+            vote.set_last_install_lsn(last_install);
+            payload_ = vote.SerializeAsString();
+        } else {
+            payload_ = r.SerializeAsString();
+        }
         log_tid_ = r.transaction_id();
         log_node_id_ = r.participant_node();
         log_tot_len_ += payload_.size();
@@ -56,9 +83,13 @@ public:
         if (payload_size != length - kEnvelopeSize ||
             GetLE(src + length - 8, 8) != Checksum(src, length - 8)) return false;
         twopc_service::PrepareRequest request;
-        if (!request.ParseFromArray(src + LOG_HEADER_SIZE + 4, payload_size) ||
-            !prepared_2pc::ValidRequest(request)) return false;
+        if (!request.ParseFromArray(src + LOG_HEADER_SIZE + 4, payload_size)) return false;
         LogRecord::deserialize(src);
+        if (request.last_install_lsn()) {
+            if (request.last_install_lsn() >= lsn_ || request.keys_only() || request.writes_size() ||
+                request.decision_rule() == twopc_service::PrepareRequest::LEGACY ||
+                !prepared_2pc::ValidPrepareMetadata(request)) return false;
+        } else if (!prepared_2pc::ValidRequest(request)) return false;
         if (log_type_ != LogType::PREPARED || log_tid_ != request.transaction_id() ||
             log_node_id_ != request.participant_node() || prev_lsn_ != INVALID_LSN) return false;
         payload_.assign(src + LOG_HEADER_SIZE + 4, payload_size);

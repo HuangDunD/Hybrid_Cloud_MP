@@ -81,6 +81,7 @@ extern std::atomic<int64_t> global_log_flush_storage_rpc_time_ns;
 extern std::atomic<int64_t> global_log_flush_update_persist_lsn_time_ns;
 extern std::atomic<int64_t> global_log_flush_total_batch_size;
 extern std::atomic<int64_t> global_log_bytes;
+extern std::atomic<int64_t> global_prepared_bytes;
 extern std::atomic<int64_t> global_log_flush_max_batch_size;
 extern std::atomic<int64_t> global_wait_log_flush_count;
 extern std::atomic<int64_t> global_wait_log_flush_push_page_time_ns;
@@ -348,6 +349,7 @@ public:
             two_pc_variant_ = ReadTwoPCVariant(local_compute_node, SYSTEM_MODE == 4);
             page_cost_model_.Configure(page_cost::Config::Read(json_config));
             wal_stream_enabled_ = json_config.get("wal_stream").get_bool(false);
+            compact_prepare_log_ = json_config.get("compact_prepare_log").get_bool(true);
             auto log_flush_interval_node = json_config.get("log_flush_interval_ms");
             auto log_flush_batch_node = json_config.get("log_flush_batch_trigger");
             auto generate_log_node = local_compute_node.get("generate_log");
@@ -1546,10 +1548,10 @@ public:
     void RunMvccGate(const mvcc::TxnId&, mvcc::NodeId, const char*);
 
     void PrepareInstalledMix(const twopc_service::PrepareRequest& request,
-                             twopc_service::PrepareResponse& response);
+                             twopc_service::PrepareResponse& response, LLSN home_install);
     bool Prepare_2pc(const prepared_2pc::Requests& requests,
                      std::map<node_id_t, LLSN>* prepare_lsn = nullptr,
-                     benchmark_stats::PrepareSample* sample = nullptr);
+                     benchmark_stats::PrepareSample* sample = nullptr, LLSN home_install = 0);
     bool PrepareLegacy_2pc(const std::unordered_set<node_id_t>& nodes, uint64_t txn_id);
     void CommitPrepared_2pc(const prepared_2pc::Requests& requests,
                             std::map<node_id_t, LLSN>* durable);
@@ -1904,11 +1906,12 @@ public:
         }
 
         // 1. 将 batch_logs 序列化成字符串
-        size_t total_size = 0;
+        size_t total_size = 0, prepared_bytes = 0;
         LLSN max_lsn = 0;  // 记录本批次中最大的 LSN
         
         for (auto* log : batch_logs) {
             total_size += log->log_tot_len_;
+            if (log->log_type_ == LogType::PREPARED) prepared_bytes += log->log_tot_len_;
 
             if (log->lsn_ > max_lsn) {
                 max_lsn = log->lsn_;
@@ -1933,6 +1936,7 @@ public:
         global_log_flush_to_serialize_done_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(serialize_done - max_lsn_done).count();
         
         global_log_bytes += serialized_logs.size();
+        if (prepared_bytes) global_prepared_bytes += prepared_bytes;
 
         batch_timing.batch_bytes = total_size;
         batch_timing.batch_records = batch_logs.size();
@@ -2090,6 +2094,8 @@ public:
     bool UsesCornusCommit() const {
         return two_pc_variant_ != "2pc";
     }
+
+    bool CompactPrepareLog() const { return compact_prepare_log_; }
 
     bool IsLogEnabled() const {
         return generate_log_;
@@ -2291,6 +2297,7 @@ private:
     void on_closed(brpc::StreamId) override;
 
     bool wal_stream_enabled_ = false;
+    bool compact_prepare_log_ = true;
     brpc::Channel wal_channel_;
     brpc::StreamId wal_stream_id_ = brpc::INVALID_STREAM_ID;
     std::atomic<LLSN> sent_wal_lsn_{0};

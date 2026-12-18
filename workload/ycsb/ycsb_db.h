@@ -1,5 +1,6 @@
 #pragma once
 
+#include "workload/friend_graph.h"
 #include <cassert>
 #include <algorithm>
 #include <cstdint>
@@ -165,6 +166,12 @@ public:
     // 2. 是否是跨分区访问数据
     void generate_ten_keys(std::vector<itemkey_t> &keys , uint64_t *seed , bool is_partitioned , DTX *dtx,
                            std::vector<std::vector<ZipFanGen>>& zip_fans, IdReuseWindow& id_window){
+        if (affinity::workload && !write_owner_count) {
+            auto draw = [&] { return FastRand(seed) / 4294967296.0; };
+            for (int i = 0; i < 10; ++i)
+                keys[i] = affinity::PickId(i ? int(keys[0]) : -1, record_count, hot_record_cnt, tx_hot_rate, draw);
+            return;
+        }
         int belonged_node_id = dtx->compute_server->getNodeID();
        
         page_id_t page_id;
@@ -190,6 +197,17 @@ public:
                 target_node_id = FastRand(seed) % ComputeNodeCount;
             }else {
                 target_node_id = belonged_node_id;
+            }
+            if (i > 0 && affinity::graph.enabled()) {
+                const int id = affinity::graph.Pick(keys[0], [&] { return FastRand(seed) / 4294967296.0; },
+                    [&](int key) {
+                        return affinity::owner[key] == target_node_id &&
+                               std::find(keys.begin(), keys.begin() + i, key) == keys.begin() + i;
+                    });
+                if (id >= 0) {
+                    keys[i] = id;
+                    continue;
+                }
             }
             int account_cnt_per_page = PAGE_SIZE / tuple_size;
             // slot_in_page：仅在 access_pattern==1 (zipfian) 时由 zipfian 输出决定页内偏移；
@@ -341,6 +359,7 @@ private:
 public:
     bool getRandomGenerate() const { return random_generate; }
     bool usesZipfian() const { return access_pattern == 1; }
+    bool fixedWriters() const { return write_owner_count != 0; }
     double getZipfTheta() const { return zipf_theta; }
 
     int read_op_per_txn;        // 单个事务要做几次读操作，这个值是根据 read_percent 计算的

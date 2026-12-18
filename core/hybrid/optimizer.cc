@@ -36,9 +36,12 @@ class FusionRuleCosts {
     std::vector<std::array<std::optional<double>, 2>> delta_; // [remote writers][home writes]
     double rounding_unit_ = 0;
 
-    std::optional<double> CommitDelta(const Writes& w, const Bitmap& fixed) const {
+    // Page slots and writer IDs have unrelated cardinalities. The latter
+    // are dense, so a small cluster needs just one word per writer set.
+    template<size_t N>
+    std::optional<double> Price(const Writes& w, const Bitmap& fixed) const {
         bool home = w.stays_at_home;
-        Bitmap seen;
+        std::bitset<N> seen;
         size_t remote = 0;
         for (auto slot : w.movable) {
             if (!fixed[slot]) home = true;
@@ -49,6 +52,11 @@ class FusionRuleCosts {
         }
         if (!remote) return 0.0;
         return delta_[remote][home];
+    }
+
+    std::optional<double> CommitDelta(const Writes& w, const Bitmap& fixed) const {
+        if (delta_.size() <= 65) return Price<64>(w, fixed);
+        return Price<Optimizer::kMaxCandidates>(w, fixed);
     }
 
 public:
@@ -324,6 +332,10 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
             commits[{writers.size(), writers.count(t.home()) != 0}].Add(1, t.commit_ns());
         }
         for (const auto& [path, sample] : commits) {
+            if (!fixed && path.first == 1 && path.second) {
+                result.baseline_home_count = sample.count;
+                result.baseline_home_ns = sample.Mean();
+            }
             commit_report << (fixed ? "calibration" : "baseline") << '\t' << protocol << '\t'
                           << path.first << '\t' << path.second << '\t' << sample.count << '\t'
                           << sample.ns / 1e3 << '\t' << sample.Mean() / 1e3 << '\n';
@@ -368,6 +380,10 @@ FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& c
     for (const auto& seed : seeds) usable.emplace(seed.second, candidates.at(seed.second));
     const FusionRuleCosts score(baseline_, usable, seeds, costs);
     using State = FusionRuleCosts::State;
+    // The Home shift is common to all nonempty plans. Charging it to the
+    // first flip would prune sets of individually insufficient pages.
+    const double shift = costs.HomeShiftNs();
+    std::optional<State> best_nonempty;
     State winner;
     std::vector<State> beam, expanded;
     for (const auto& [_, seed] : seeds) {
@@ -401,17 +417,36 @@ FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& c
             std::sort(expanded.begin(), expanded.end(), [&](const State& a, const State& b) {
                 return score.Better(a, b, tie_order);
             });
+            // A cheaper calibrated window can make a slightly negative
+            // relative score profitable, even when the empty prefix wins.
+            if (shift < 0 && winner.fixed.none()) {
+                for (const auto& state : expanded) {
+                    if (state.missing || state.fixed.none()) continue;
+                    if (!best_nonempty || score.Compare(state, *best_nonempty) > 0)
+                        best_nonempty = state;
+                    break;
+                }
+            }
             if (expanded.size() > beam_width) expanded.resize(beam_width);
             beam.swap(expanded);
         }
         if (!beam.empty() && score.Compare(beam.front(), winner) > 0) winner = beam.front();
     }
-    const auto best = score.Rules(winner, usable);
-    const auto best_saved = score.Ordered(winner);
-    const auto exact = evaluator.EvaluateFixedPages(best, costs).net_saved_ns;
-    if (!exact || std::abs(*exact - best_saved) > 1e-3 + 1e-8 * std::abs(best_saved))
+    if (winner.fixed.none() && best_nonempty) winner = *best_nonempty;
+    auto best = score.Rules(winner, usable);
+    const double relative = score.Ordered(winner);
+    const double corrected = relative - (best.empty() ? 0 : shift);
+    const auto exact = evaluator.EvaluateFixedPages(best, costs);
+    if (!exact.net_saved_ns || std::abs(*exact.net_saved_ns - corrected) >
+            1e-3 + 1e-8 * (std::abs(relative) + std::abs(shift)))
         throw std::runtime_error("search gain disagrees with baseline transaction replay");
-    out << "selected\t-1\t-1\t-1\tN/A\tN/A\t" << best_saved << "\tpages=" << best.size() << '\n';
+    out << std::setprecision(15)
+        << "proposal\t-1\t-1\t-1\t" << *exact.execution_saved_ns << '\t' << *exact.commit_added_ns
+        << '\t' << *exact.net_saved_ns << "\tpages=" << best.size()
+        << " home_shift_ns=" << (best.empty() ? 0 : shift) << '\n';
+    if (*exact.net_saved_ns <= 0) best.clear();
+    out << "selected\t-1\t-1\t-1\tN/A\tN/A\t" << (best.empty() ? 0 : *exact.net_saved_ns)
+        << "\tpages=" << best.size() << '\n';
     return best;
 }
 } // namespace hybrid

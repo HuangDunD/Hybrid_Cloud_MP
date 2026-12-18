@@ -466,7 +466,8 @@ bool DTX::Commit2PCMvcc() {
     } else {
         const bool storage_notification = compute_server->IsCornusPrepareCommitEnabled();
         const auto prepare_begin = benchmark_stats::NowNs();
-        if (!TxPrepare(requests, storage_notification, changed)) {
+        LLSN home_install = 0;
+        if (!TxPrepare(requests, storage_notification, changed, home_install)) {
             tx_status = TXStatus::TX_ABORTING;
             TxAbortWorkLoad();
             return false;
@@ -478,7 +479,7 @@ bool DTX::Commit2PCMvcc() {
         for (auto writer : writers) CHECK(requests.count(writer));
         mvcc_commit_started_ = true;
         std::map<node_id_t, LLSN> prepare_lsn;
-        CHECK(compute_server->Prepare_2pc(requests, &prepare_lsn, &stats_attempt.prepare))
+        CHECK(compute_server->Prepare_2pc(requests, &prepare_lsn, &stats_attempt.prepare, home_install))
             << "Prepare did not collect every durable YES";
         const auto prepare_elapsed = benchmark_stats::NowNs() - prepare_begin;
         stats_attempt.commit_part_ns[0] += prepare_elapsed;

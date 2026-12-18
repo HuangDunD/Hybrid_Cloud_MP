@@ -9,6 +9,9 @@
 #include "storage/prepared_log_record.h"
 #include "storage/logreplay.h"
 #include "storage/log_manager.h"
+#include "storage/row_update_log.h"
+#include "storage/sql_recovery.h"
+#include "undo/redo.h"
 #include <sys/wait.h>
 #include "compute_node/prepare_commit_config.h"
 
@@ -39,6 +42,99 @@ static std::string Encode(const LogRecord& record) {
     std::string bytes(record.log_tot_len_, '\0');
     record.serialize(&bytes[0]);
     return bytes;
+}
+
+static void CheckCompactVotes() {
+    using Vote = twopc_service::PrepareRequest;
+    auto recover = [](int votes, bool classic, bool backup, bool wrong_lsn = false) {
+        SqlRecovery recovery;
+        for (int node = 0; node < votes; ++node) {
+            auto r = Request(classic ? prepared_2pc::kStampedReplyVersion : prepared_2pc::kStampedNotifyVersion);
+            r.set_decision_rule(classic ? Vote::COORDINATOR_BACKUP : Vote::ALL_YES);
+            r.set_participant_node(node);
+            r.mutable_mvcc()->set_home(0);
+            r.mutable_mvcc()->set_local_id(42);
+            r.mutable_mvcc()->set_snapshot_ts(100);
+            undo::Ref ref{{undo::PageKind::Undo, std::string(16, 'e'), uint32_t(node), 1, 1}, 0, 1, 10};
+            r.mutable_writes(0)->clear_value();
+            bool rejected = false;
+            try { PreparedLogRecord invalid(r, 11); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            CHECK(rejected);
+            r.mutable_writes(0)->set_undo(undo::EncodeRef(ref));
+            PreparedLogRecord full(r), small(r, 11);
+            full.lsn_ = small.lsn_ = 12;
+            PreparedLogRecord decoded;
+            Vote wire;
+            auto data = Encode(full);
+            CHECK(decoded.Decode(data.data(), data.size(), &wire) && wire.writes_size() == 1);
+            data = Encode(small);
+            CHECK(data.size() < full.log_tot_len_ && r.writes_size() == 1);
+            auto more = r.writes(0);
+            more.mutable_item_id()->set_slot_id(1);
+            more.set_key(8);
+            *r.add_writes() = more;
+            CHECK(PreparedLogRecord(r, 11).log_tot_len_ == small.log_tot_len_);
+            CHECK(!decoded.Decode(data.data(), data.size() - 1));
+            data.back() ^= 1;
+            CHECK(!decoded.Decode(data.data(), data.size()));
+            small.lsn_ = 11;
+            data = Encode(small);
+            CHECK(!decoded.Decode(data.data(), data.size()));
+            small.lsn_ = 12;
+            data = Encode(small);
+            CHECK(decoded.Decode(data.data(), data.size(), &wire));
+            CHECK(!wire.writes_size() && wire.last_install_lsn() == 11 && !prepared_2pc::ValidRequest(wire));
+
+            undo::Redo redo;
+            redo.log_type_ = LogType::UNDO_PAGE;
+            redo.page = ref.page;
+            redo.segment = {0, 42};
+            redo.log_node_id_ = node;
+            redo.log_tid_ = 42;
+            redo.lsn_ = 10;
+            recovery.ObserveBenchmark(redo);
+            RowUpdateLogRecord update;
+            update.log_node_id_ = node;
+            update.log_tid_ = 42;
+            update.lsn_ = 11;
+            update.target.previous = ref;
+            update.target.version.creator = {0, 42};
+            if (!wrong_lsn) recovery.ObserveBenchmark(update);
+            recovery.ObserveBenchmark(decoded);
+        }
+        if (backup) recovery.ObserveBenchmark(TwoPhaseDecisionLogRecord(0, 42, 200));
+        recovery.FinishBenchmarkDecisions();
+        storage_service::OpendbRequest req;
+        req.set_node_id(0);
+        req.set_cluster_boot(std::string(16, 'b'));
+        req.set_startup_id(1);
+        recovery.BeginBoot(req, 2);
+        storage_service::SqlRecovery out;
+        CHECK(recovery.Join(req, &out));
+        if (votes == 2 && (!classic || backup)) {
+            CHECK(out.writers_size() == 1 && out.writers(0).home() == 0);
+            CHECK(out.writers(0).committed_size() == 1 && out.writers(0).committed(0).first() == 42 &&
+                  out.writers(0).committed(0).first_commit_ts() == 200);
+        } else CHECK(!out.writers_size());
+        CHECK(std::filesystem::remove("benchmark_mvcc.boot"));
+    };
+    char scratch[] = "/tmp/wkg-compact-vote-XXXXXX";
+    CHECK(mkdtemp(scratch));
+    auto old = std::filesystem::current_path();
+    std::filesystem::current_path(scratch);
+    recover(1, false, false);
+    recover(2, false, false);
+    recover(2, true, false);
+    recover(2, true, true);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) { recover(1, false, false, true); _exit(0); }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    std::filesystem::current_path(old);
+    std::filesystem::remove_all(scratch);
+    std::cout << "PASS: compact votes, install prefix, Cornus and 2PC recovery decisions\n";
 }
 
 static void CheckConfigAndProtocolSelection() {
@@ -617,6 +713,7 @@ static void CheckCrossSegmentRecovery() {
 
 int main() {
     EnableFatalChecks();
+    CheckCompactVotes();
     CheckConfigAndProtocolSelection();
     CheckMultiStreamReplay();
     CheckCrossSegmentRecovery();

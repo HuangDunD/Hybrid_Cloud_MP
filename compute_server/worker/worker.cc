@@ -31,6 +31,7 @@
 #include "ycsb/ycsb_db.h"
 #include "tpcc/tpcc_txn.h"
 #include "oltp/transactions.h"
+#include "workload/friend_graph.h"
 #include "thread_pool.h"
 #include "util/json_config.h"
 #include "util/zipfan.h"
@@ -117,13 +118,14 @@ static uint64_t WorkerRandomSeed(const thread_params* params, uint32_t stream,
 // Identical theta/key mapping across workers, independently owned RNG state.
 static void InitZipfGenerators(const thread_params* params, int table_count, double theta) {
   zipfan_gens.clear();
+  if (affinity::workload && !(ycsb_client && ycsb_client->fixedWriters())) return;
   zipfan_gens.resize(ComputeNodeCount);
   for (int node = 0; node < ComputeNodeCount; ++node) {
     auto& generators = zipfan_gens[node];
     generators.reserve(table_count);
     for (int table = 0; table < table_count; ++table) {
       const auto key_count = meta_man->GetNodeKeys(table, node).size();
-      generators.emplace_back(key_count, theta, WorkerRandomSeed(params, 1, node, table));
+      generators.emplace_back(key_count, theta, WorkerRandomSeed(params, 1, node, table), affinity::FiniteRanks());
     }
   }
 }
@@ -814,7 +816,7 @@ static void RunKeyWorkload(coro_id_t coro_id, oltp::Generator* generator){
         ++writer_counts[std::min(2u,outcome.writers)];
       }
     } else {
-      const bool is_partitioned = FastRand(&run_seed) % 100 > (LOCAL_TRASACTION_RATE * 100);
+      const bool is_partitioned = !affinity::workload && FastRand(&run_seed) % 100 > (LOCAL_TRASACTION_RATE * 100);
       tx_committed = ycsb_client->YCSB_Multi_RW(&run_seed, iter, dtx, zipfan_gens, id_window, is_partitioned);
     }
     thread_local_try_times[type]++;
@@ -895,7 +897,7 @@ void RunSmallBank(coro_id_t coro_id) {
       break;
     }
 
-    bool is_partitioned = FastRand(&run_seed) % 100 > (LOCAL_TRASACTION_RATE * 100); 
+    const bool is_partitioned = !affinity::workload && FastRand(&run_seed) % 100 > (LOCAL_TRASACTION_RATE * 100);
     // 随机生成一个事务类型
     SmallBankTxType tx_type = smallbank_workgen_arr[FastRand(&run_seed) % 100];
 
@@ -1025,10 +1027,13 @@ void RunTPCC(coro_id_t coro_id) {
     while (true) {
         if (!BeginBenchmarkAttempt(dtx)) break;
         // 是否是跨分区事务
-        const auto draw = FastRand(&run_seed) % 100;
         const bool warehouse_owners = tpcc_client->UseWarehouseOwners(compute_server);
-        const bool is_partitioned = warehouse_owners ? draw < LOCAL_TRASACTION_RATE * 100
-                                                : draw > LOCAL_TRASACTION_RATE * 100;
+        bool is_partitioned = false;
+        if (!affinity::workload) {
+            const auto draw = FastRand(&run_seed) % 100;
+            is_partitioned = warehouse_owners ? draw < LOCAL_TRASACTION_RATE * 100
+                                              : draw > LOCAL_TRASACTION_RATE * 100;
+        }
         TPCCTxType tx_type;
         /*
           对于 TPCC 来说，如果是本分区内的事务，那所有的事务都能做，因此随机选个就行
@@ -1134,7 +1139,7 @@ void initThread(thread_params* params,
       auto conf = json_config.get(bench_name);
       ATTEMPTED_NUM = conf.get("attempted_num").get_uint64();
       smallbank_zipf_theta = conf.get("zipf_theta").get_double(0.50);
-      assert(smallbank_zipf_theta == -1.0 || (smallbank_zipf_theta >= 0.0 && smallbank_zipf_theta < 1.0) || smallbank_zipf_theta >= 40.0);
+      assert(affinity::FiniteRanks() || smallbank_zipf_theta == -1.0 || (smallbank_zipf_theta >= 0.0 && smallbank_zipf_theta < 1.0) || smallbank_zipf_theta >= 40.0);
       assert(ATTEMPTED_NUM > 0);
       smallbank_client = smallbank_cli;
       smallbank_workgen_arr = smallbank_client->CreateWorkgenArray(WR_TXN_RATE);
@@ -1241,7 +1246,7 @@ void run_thread(thread_params* params,
   if (bench_name == "smallbank") { 
     smallbank_client = smallbank_cli;
     smallbank_zipf_theta = conf.get("zipf_theta").get_double(0.50);
-    assert(smallbank_zipf_theta == -1.0 || (smallbank_zipf_theta >= 0.0 && smallbank_zipf_theta < 1.0) || smallbank_zipf_theta >= 40.0);
+    assert(affinity::FiniteRanks() || smallbank_zipf_theta == -1.0 || (smallbank_zipf_theta >= 0.0 && smallbank_zipf_theta < 1.0) || smallbank_zipf_theta >= 40.0);
     smallbank_workgen_arr = smallbank_client->CreateWorkgenArray(WR_TXN_RATE);
     thread_local_try_times = new uint64_t[SmallBank_TX_TYPES]();
     thread_local_commit_times = new uint64_t[SmallBank_TX_TYPES]();

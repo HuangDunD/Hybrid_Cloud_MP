@@ -69,6 +69,16 @@ class HybridCalibrationTest(unittest.TestCase):
                                   min_home_samples=100), defaults)
             self.assertEqual(plan('--calibration-pages', 'weighted_random', '--random-fraction', '0.5',
                                   '--min-home-samples', '100'), (original, old_id))
+            expanded, expanded_id = plan('--search-pages', '8192')
+            self.assertEqual(expanded, dict(original, search_pages=8192))
+            self.assertEqual(expanded['candidate_pages'], 1000)
+            self.assertNotEqual(expanded_id, old_id)
+            timed, timed_id = plan('--search-pages', '8192', '--evaluation-seconds', '10',
+                                   '--calibration-pages', 'hot', '--calibration-home')
+            self.assertEqual(timed, dict(defaults, search_pages=8192, evaluation_seconds=10,
+                                         calibration_hot_pages=True, calibration_home=True))
+            self.assertNotEqual(timed_id, expanded_id)
+            self.assertEqual(plan('--evaluation-seconds', '5'), (original, old_id))
             full, full_id = plan('--random-fraction', '1')
             self.assertEqual(full, dict(original, random_fraction=1.0))
             self.assertNotEqual(full_id, old_id)
@@ -83,7 +93,9 @@ class HybridCalibrationTest(unittest.TestCase):
         self.assertEqual(bench.hybrid_options, defaults)
 
     def test_invalid_calibration_options(self):
-        for option, values in [('--calibration-pages', ['unknown']),
+        for option, values in [('--search-pages', ['-1', '0', '8193', '1.5']),
+                               ('--evaluation-seconds', ['0', '3601', '1.5']),
+                               ('--calibration-pages', ['unknown']),
                                ('--random-fraction', ['0', '-0.1', '1.01', 'nan', 'inf']),
                                ('--min-home-samples', ['0', '-1', '0.5', str(2**64)])]:
             for value in values:

@@ -351,13 +351,14 @@ void TwoPCServiceImpl::Prepare(::google::protobuf::RpcController* controller,
             return;
         }
     }
-    context->request.clear_keys_only(); // WAL and recovery always use physical row identities
+    context->request.clear_keys_only(); // The participant now holds physical row identities.
     // Validate the whole write set before installing any provisional versions.
     if (mvcc && !server->mvcc_releases_.ExpectWriter(request->mvcc(), true)) {
         server->prepared_txns_.Erase(context);
         return;
     }
     const auto install_start = trace_start ? benchmark_stats::NowNs() : 0;
+    LLSN last_install = 0;
     if (mvcc) {
         for (int i = 0; i < context->request.writes_size(); ++i) {
             auto* write = context->request.mutable_writes(i);
@@ -370,11 +371,11 @@ void TwoPCServiceImpl::Prepare(::google::protobuf::RpcController* controller,
             CHECK(!ref.empty()) << "2PC Prepare lost a reserved undo page";
             write->set_undo(undo::EncodeRef(ref));
             if (stamped) {
-                server->Install2pcMvccWrite(*write, mvcc_context, request->start_ts(),
+                last_install = server->Install2pcMvccWrite(*write, mvcc_context, request->start_ts(),
                     request->identity().coordinator_node(), request->participant_node(),
                     write->value(), write->deleted(), ref, old);
-                // ROW_UPDATE is in the prefix forced by YES. Recovery needs
-                // the vote and undo ref; retries compare context->payload.
+                // ROW_UPDATE carries the undo head in the prefix forced by
+                // YES. Retries still compare the original context->payload.
                 delete write->release_value();
             }
         }
@@ -383,7 +384,7 @@ void TwoPCServiceImpl::Prepare(::google::protobuf::RpcController* controller,
     }
     const auto install_end = trace_start ? benchmark_stats::NowNs() : 0;
     LogFlushTiming batch;
-    auto* log = new PreparedLogRecord(context->request);
+    auto* log = new PreparedLogRecord(context->request, server->CompactPrepareLog() ? last_install : 0);
     const LLSN prepare_lsn = server->AppendLogAndWait(log, benchmark_stats::PrepareLog,
         sample ? static_cast<int>(page_cost::LogPhase::Prepare) : -1, nullptr, trace_start ? &batch : nullptr);
     const auto wal_done = trace_start ? benchmark_stats::NowNs() : 0;
@@ -720,7 +721,8 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
 // Called directly with the coordinator's frozen lazy install ledger. These
 // physical rows can belong to any page partition. Their redo is already in our WAL.
 void ComputeServer::PrepareInstalledMix(const twopc_service::PrepareRequest& request,
-                                       twopc_service::PrepareResponse& response) {
+                                       twopc_service::PrepareResponse& response, LLSN home_install) {
+    CHECK(home_install > 0);
     CHECK(SYSTEM_MODE == 4 && request.has_mvcc() && request.participant_node() == getNodeID() &&
           request.identity().coordinator_node() == getNodeID() && prepared_2pc::ValidRequest(request));
     bool inserted;
@@ -730,7 +732,8 @@ void ComputeServer::PrepareInstalledMix(const twopc_service::PrepareRequest& req
         CHECK(mvcc_releases_.ExpectWriter(request.mvcc(), true));
         const auto context = mvcc_2pc::DecodeContext(request.mvcc());
         RunMvccGate(context.id, getNodeID(), "commit");
-        auto lsn = AppendLogAndWait(new PreparedLogRecord(request), benchmark_stats::PrepareLog,
+        auto lsn = AppendLogAndWait(new PreparedLogRecord(request, CompactPrepareLog() ? home_install : 0),
+                                    benchmark_stats::PrepareLog,
                                     static_cast<int>(page_cost::LogPhase::Prepare));
         for (const auto& write : request.writes()) {
             const auto ref = undo::DecodeRef(write.undo());

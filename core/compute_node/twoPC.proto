@@ -97,6 +97,9 @@ message PrepareRequest {
     enum DecisionRule { LEGACY = 0; COORDINATOR_BACKUP = 1; ALL_YES = 2; }
     DecisionRule decision_rule = 10;
     bool keys_only = 11; // wire only; the participant resolves its locked keys before WAL
+    // WAL only. Nonzero identifies a compact stamped YES with no writes.
+    // Points to the last ROW_UPDATE installed by this participant.
+    uint64 last_install_lsn = 12;
 };
 
 message PrepareResponse {

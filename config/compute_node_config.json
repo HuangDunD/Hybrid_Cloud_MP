@@ -1,5 +1,6 @@
 {
   "mvcc_epoch": "",
+  "compact_prepare_log": true,
   "undo_buffer_pool_size_pages": 1310720,
   "undo_lock_table_initial_capacity": 10000,
   "local_compute_node": {

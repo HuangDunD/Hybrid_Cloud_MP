@@ -33,19 +33,17 @@ using Requests = std::map<node_id_t, twopc_service::PrepareRequest>;
 inline bool IsLegacyPrepare(const twopc_service::PrepareRequest& r) {
     return !r.keys_only() && r.decision_rule() == twopc_service::PrepareRequest::LEGACY && r.protocol_version() == 0 && !r.has_identity() && r.start_ts() == 0 &&
         r.commit_ts() == 0 && r.participants_size() == 0 && r.participant_node() == 0 &&
-        r.writes_size() == 0 && !r.has_mvcc();
+        r.writes_size() == 0 && !r.has_mvcc() && !r.last_install_lsn();
 }
 
 inline bool ValidIdentity(const twopc_service::TxnIdentity& id) {
     return id.coordinator_node() >= 0 && id.coordinator_incarnation().size() == 16;
 }
 
-inline bool ValidRequest(const twopc_service::PrepareRequest& r, bool allow_key_request = false) {
-    if (r.keys_only() && (!allow_key_request || !r.has_mvcc())) return false;
+inline bool ValidPrepareMetadata(const twopc_service::PrepareRequest& r) {
     if ((!StorageNotifies(r.protocol_version()) && !ParticipantReplies(r.protocol_version())) || !r.has_identity() ||
         !ValidIdentity(r.identity()) || r.identity().local_tx_id() != r.transaction_id() ||
-        r.start_ts() == 0 || (!r.has_mvcc() && r.commit_ts() == 0) || r.participants_size() < 2 ||
-        r.writes_size() == 0) return false;
+        r.start_ts() == 0 || (!r.has_mvcc() && r.commit_ts() == 0) || r.participants_size() < 2) return false;
     if (r.has_mvcc() &&
         (!mvcc_2pc::ValidContext(r.mvcc()) || r.mvcc().local_id() != r.transaction_id() ||
          r.mvcc().home() != r.identity().coordinator_node())) return false;
@@ -64,7 +62,12 @@ inline bool ValidRequest(const twopc_service::PrepareRequest& r, bool allow_key_
         previous = node;
         includes_self |= node == r.participant_node();
     }
-    if (!includes_self) return false;
+    return includes_self;
+}
+
+inline bool ValidRequest(const twopc_service::PrepareRequest& r, bool allow_key_request = false) {
+    if (r.last_install_lsn() || !r.writes_size() || !ValidPrepareMetadata(r)) return false;
+    if (r.keys_only() && (!allow_key_request || !r.has_mvcc())) return false;
     std::set<std::tuple<int, uint64_t, int>> tuples;
     for (const auto& w : r.writes()) {
         const auto& id = w.item_id();

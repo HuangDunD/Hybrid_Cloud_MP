@@ -46,6 +46,6 @@ public:
     void Visit(int table, uint64_t key, int page, int executor, bool write);
     void Changed(int table, uint64_t key, int page, int executor);
     void Finish(bool committed, uint64_t execute_ns, uint64_t commit_ns, uint64_t abort_ns,
-                bool complete = true);
+                bool complete = true, uint64_t begin_ns = 0, uint64_t end_to_end_ns = 0);
 };
 } // namespace hybrid

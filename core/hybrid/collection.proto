@@ -26,6 +26,10 @@ message Transaction {
     uint64 total_ns = 12;
     bool complete = 13;
     uint64 rule_version = 14;
+    // Same clock and boundaries as benchmark_stats::Attempt. total_ns stays
+    // relative to observation admission, after snapshot creation.
+    uint64 begin_ns = 15;
+    uint64 end_to_end_ns = 16;
 }
 message PageCost {
     int32 table_id = 1;
@@ -80,6 +84,8 @@ message OptimizeRequest {
     bool calibration_hot_pages = 10;
     bool calibration_home = 11;
     uint64 min_home_samples = 12;
+    uint32 search_pages = 13; // 0 inherits candidate_pages, independently of calibration.
+    reserved 14, 15, 16;
 }
 message OptimizeReply {
     bool complete = 1;

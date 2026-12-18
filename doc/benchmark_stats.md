@@ -1,5 +1,19 @@
 # 实验结果与 stats.log
 
+## 精简 Prepare 日志（2026-12-16）
+
+- `compute_node_config.json` 顶层开关 `compact_prepare_log` 默认开启。已在投票前安装行版本的 v3/v4 多写者事务，每个参与者的 PREPARED 保留事务身份、时间戳、参与者、提交规则、MVCC 上下文和本节点最后一条行安装日志的 LSN。行更新和 Undo 由原有日志恢复。RPC 和运行时写集、等待投票持久化、Cornus 集齐所有 YES、普通 2PC 额外等待协调者决议的规则均不变。v1/v2 继续写完整格式。
+- 新程序能读两种格式。部署时先升级存储和恢复程序，再启用精简写入。关闭开关只影响后续写入，已有精简日志仍需新版读端。
+- 三台计算节点的 `result.txt` 分别记录开关、`prepared_log_bytes` 和 `log_bytes`。后两项按序列化记录长度累计，含记录头和校验，不含 WAL 分段预留空间、批次封装及网络开销。各节点字节数先求和再相除得到投票占比。使用 v3/v4 的 YCSB 可用投票总字节除以 `prepare_log_count`，若混入事务 ID 旧协议，应另核对真实 PREPARED 条数。WAL 总量除以成功数包括失败尝试的开销。
+
+## 成功事务端到端耗时（2026-12-16）
+
+- `hybrid/<阶段>/transactions.tsv` 的末尾增加 `begin_ns`、`end_to_end_ns`。后者复用基准程序的 Attempt 计时，从 TxBegin 开始，到事务执行结束时记录结果，包含清理、获取快照、执行、提交或回滚和阶段之间的时间。历史列 `total_ns` 仍从取得快照后开始，两者不能相加。
+- `hybrid/phases.tsv` 的 `success_begin_us`、`success_execute_us`、`success_commit_us`、`success_total_us` 都只对本阶段完整成功的事务按笔平均。总时间直接取端到端计时。P50、P95、P99 对三节点的成功样本合并排序，取第 ⌈p × N⌉ 个值。分母为零时填 `N/A`。旧的 `mean_execute_ms`、`mean_commit_ms` 仍以全部尝试为分母。
+- `abort_total_us` 是一次失败的平均端到端时间，`abort_per_success_us` 为累计失败时间除以成功笔数。按启动观察时所在的阶段和规则版本采集，关闭窗口后仍等已接纳的事务结束。原有 `commit_rate` 为接纳样本中成功数除以请求秒数，实际每节点采集起止时间见 `nodes.tsv`。
+- 独立对照优先比较同一时段的 `node*/result.txt`。时间模式的 `stats_tail_*` 取正式运行最后三分之一内开始的尝试，含到期后才结束的尝试，排除预热。将三节点 `stats_tail_success_ns` 求和，除以三节点 `stats_tail_success` 的总和，再除以 1,000 得到微秒。该区间不依赖采集器，需确认规则已发布。全程时延用 `stats_txn_committed_ns` 和 `stats_txn_committed` 计算。严格的提交 TPS 仍按时间窗内实际提交计数计算。
+- 使用相同版本构建所有参与采集的节点。新版汇总遇到缺少端到端计时的样本会报错，避免把旧记录误当作零耗时。
+
 ## Cornus 收票诊断
 
 每个模式的 `stats.log` 包含以下三张表，旧结果缺少的测量显示为 `N/A`。

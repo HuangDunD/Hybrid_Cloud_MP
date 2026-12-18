@@ -24,6 +24,8 @@ Lazy 页锁在发生冲突时按页排队。释放写锁只唤醒队首写者，
 结果包含 `stats.log`、`comparison.csv` 和各节点原始日志，配置与统计口径见
 [实验说明](doc/benchmark_stats.md)。
 
+五种负载都可以通过 `--workloads` 选择 `*-friend` 版本，详见[好友图负载和对照实验](doc/FRIEND_GRAPH.md)。
+
 ```bash
 # 只生成计划，确认参数后再执行
 python3 test_multi_node.py --plan-only --run-mode time --run-seconds 60 --result-dir result/my_plan
