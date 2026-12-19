@@ -70,8 +70,11 @@ bool TxNewOrder(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, 
                        std::find(remote_item_ids, remote_item_ids + num_remote_stocks, id + 1) == remote_item_ids + num_remote_stocks;
             });
         }
-        const int64_t item_id = related >= 0 ? related + 1 : tpcc_client->GetItemId(rng);
-        if (i == 0) first_item = item_id;
+        int64_t item_id = related >= 0 ? related + 1 : tpcc_client->GetItemId(rng);
+        if (i == 0) {
+            if (affinity::workload) item_id = affinity::ReuseAnchor(item_id);
+            first_item = item_id;
+        }
         // MP-Router draws a different supplier on 1% of lines, independent of node ownership.
         if (tpcc_client->num_warehouse == 1 ||
             (affinity::workload ? tpcc_client->RandomNumber(rng, 1, 100) != 1 : is_partitioned)) {

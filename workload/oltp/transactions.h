@@ -106,8 +106,10 @@ private:
     int Owner(int id) const { return owner[id]; }
 
     int Pick(bool local, int anchor, bool interval = false) {
-        if (affinity::workload)
-            return affinity::PickId(anchor, size, HOT_KEY_TOP_N, hot_percent, [&] { return Next() / 4294967296.0; });
+        if (affinity::workload) {
+            int id = affinity::PickId(anchor, size, HOT_KEY_TOP_N, hot_percent, [&] { return Next() / 4294967296.0; });
+            return anchor < 0 ? affinity::ReuseAnchor(id) : id;
+        }
         const int node = local ? home : int(Next()%ComputeNodeCount);
         const bool restrict_range = local && interval;
         const auto& keys = restrict_range ? ranges[node] : points[node];
@@ -145,7 +147,7 @@ private:
     void Tatp(DTX& dtx, bool write, bool local, Outcome& out) {
         // A TATP transaction has one subscriber. Pair consecutive requests on this worker.
         const int id = Pick(local, subscriber_anchor);
-        if (affinity::graph.enabled()) subscriber_anchor = subscriber_anchor < 0 ? id : -1;
+        if (affinity::workload) subscriber_anchor = subscriber_anchor < 0 ? id : -1;
         const auto draw = Next()%(write ? 20 : 80);
         out.type = write ? (draw < 2 ? 3 : draw < 16 ? 4 : draw < 18 ? 5 : 6)
                          : (draw < 35 ? 0 : draw < 45 ? 1 : 2);

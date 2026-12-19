@@ -6,6 +6,35 @@
 #include <set>
 
 int main() {
+    // Zero is the old generator. The first eligible ID seeds an empty history.
+    assert(affinity::ReuseAnchor(7) == 7 && !affinity::anchors.draws);
+    affinity::anchor_reuse_window_size = 2;
+    affinity::anchor_reuse_prob = 1;
+    assert(affinity::ReuseAnchor(0) == 0);
+    assert(affinity::ReuseAnchor(20) == 0);
+    assert(affinity::anchors.reused == 1 && affinity::anchors.seen == 1);
+    affinity::anchors.ResetCounts();
+    assert(affinity::ReuseAnchor(33) == 0 && affinity::anchors.reused == 1);
+    assert(affinity::anchors.draws == 1 && affinity::anchors.seen == 1);
+    IdReuseWindow recent(42);
+    assert(!recent.Remember(1, 2));
+    assert(!recent.Remember(2, 2));
+    assert(recent.Remember(1, 2));
+    assert(!recent.Remember(3, 2));
+    itemkey_t id = 0;
+    for (int i = 0; i < 1000; ++i) {
+        assert(recent.SelectAny(1, id));
+        assert(id == 1 || id == 3);
+    }
+    for (double p : {.1, .5, .9}) {
+        affinity::anchor_reuse_prob = p;
+        affinity::anchors = affinity::AnchorHistory{IdReuseWindow(42)};
+        for (int i = 0; i < 100000; ++i) affinity::ReuseAnchor(i);
+        assert(std::abs(affinity::anchors.reused / 100000.0 - p) < .005);
+        assert(affinity::anchors.reused == affinity::anchors.seen);
+    }
+    affinity::anchor_reuse_prob = 0;
+
     FiniteZipf ranks;
     for (double theta : {0.1, 0.6, 0.8, 0.9, 1.1}) {
         ranks.Configure(10000, theta);

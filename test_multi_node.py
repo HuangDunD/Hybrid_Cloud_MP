@@ -66,6 +66,8 @@ zipfian_theta = [0.6]
 friend_zipfian_theta = [0.8]  # Fig. 4 SmallBank sweep: [0.1, 0.6, 0.8, 0.9, 1.1]
 affinity_txn_ratios = [0.8]  # Fig. 6 sweep: [0, 0.2, 0.4, 0.6, 0.8, 1]
 friend_seed = 42
+friend_anchor_reuse_probs = [0.0]  # Per-worker reuse of the first object of a Friend request.
+friend_anchor_reuse_window_size = 64
 id_reuse_probs = [0.9]  # YCSB / SmallBank 记录 ID 复用概率；None = 沿用各自 JSON
 id_reuse_window_size = 64         # 每个 worker 的 ID 复用窗口容量（LRU 中保留的不同 ID 数）
 tx_hot_list = [90 , 50 , 10]  #热点访问比例
@@ -118,6 +120,7 @@ paramiko = None
 isolated_runtime = False
 ID_REUSE_WORKLOADS = ('ycsb', 'smallbank')
 FRIEND_WORKLOADS = tuple(name + '-friend' for name in attempt_num_by_bench)
+ANCHOR_FIELDS = ('friend_anchor_reuse_prob', 'friend_anchor_reuse_window_size')
 WORKLOADS = tuple(attempt_num_by_bench) + FRIEND_WORKLOADS
 
 
@@ -219,6 +222,8 @@ def run_settings():
                 id_reuse_probs=id_reuse_probs, id_reuse_window_size=id_reuse_window_size,
                 friend_zipfian_theta=friend_zipfian_theta, affinity_txn_ratios=affinity_txn_ratios,
                 friend_seed=friend_seed,
+                friend_anchor_reuse_probs=friend_anchor_reuse_probs,
+                friend_anchor_reuse_window_size=friend_anchor_reuse_window_size,
                 hybrid_skew_thresholds=hybrid_skew_thresholds, hot_key_top_ns=hot_key_top_ns,
                 attempts=attempt_num_by_bench, run_mode=run_mode,
                 run_seconds=run_seconds, prewarm_seconds=prewarm_seconds)
@@ -458,6 +463,8 @@ def case_configs(configs, case, mode, node):
     if case['workload'] in FRIEND_WORKLOADS:
         local['affinity_txn_ratio'] = case['affinity_txn_ratio']
         local['friend_seed'] = case['friend_seed']
+        if case.get('friend_anchor_reuse_prob') is not None:
+            local.update({key: case[key] for key in ANCHOR_FIELDS})
         if bench in ID_REUSE_WORKLOADS:
             workload['id_reuse_prob'] = 0.0
     workload['attempted_num'] = case['attempts']
@@ -858,6 +865,11 @@ def fetch_node_results(client, node_idx, result_base_dir, build_dir, header=None
             with sftp.open(f"{remote_workspace}/config/{name}") as source:
                 effective[name] = redact(json.loads(source.read()))
         Path(node_dir, 'effective_config.json').write_text(json.dumps(effective, indent=2) + '\n')
+        for key in ANCHOR_FIELDS:
+            if header.get(key) is not None:
+                actual = effective['compute_node_config.json']['local_compute_node'].get(key)
+                if actual != header[key]:
+                    raise RuntimeError(f"node{node_idx} {key}={actual!r}, expected {header[key]}")
         if header.get('id_reuse_prob') is not None:
             workload = effective[f'{bench}_config.json'][bench]
             actual = workload.get('id_reuse_prob')
@@ -1273,7 +1285,8 @@ def compute_args(case, mode, node):
 def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_trace=None):
     bench_name = case['workload']
     dataset = base_workload(bench_name)
-    friend_settings = {k: case[k] for k in ('affinity_txn_ratio', 'friend_seed') if case.get(k) is not None}
+    friend_settings = {k: case[k] for k in ('affinity_txn_ratio', 'friend_seed', *ANCHOR_FIELDS)
+                       if case.get(k) is not None}
     reuse_prob = case.get('id_reuse_prob')
     reuse_window = case.get('id_reuse_window_size')
     if bench_name in ID_REUSE_WORKLOADS:
@@ -1589,12 +1602,16 @@ class BenchmarkPlan:
                 name += f"-win{case['id_reuse_window_size']}"
         if case.get('affinity_txn_ratio') is not None:
             name += f"-aff{value('affinity_txn_ratio')}-seed{case['friend_seed']}"
+        if case.get('friend_anchor_reuse_prob') is not None:
+            name += f"-anchor{value('friend_anchor_reuse_prob')}-win{case['friend_anchor_reuse_window_size']}"
         return name
 
     @staticmethod
-    def validate(cases, *, fields=FIELDS):
+    def validate(cases, *, fields=None):
         if not cases:
             raise ValueError('Case plan is empty')
+        if fields is None:
+            fields = BenchmarkPlan.fields_for(cases[0])
         fields = set(fields)
         for (expected_id, case) in enumerate(cases, 1):
             if set(case) != fields or case['case_id'] != expected_id:
@@ -1623,6 +1640,13 @@ class BenchmarkPlan:
             if case['workload'] in FRIEND_WORKLOADS:
                 if not 0 <= case['affinity_txn_ratio'] <= 1:
                     raise ValueError('affinity_txn_ratio must be between 0 and 1')
+            if 'friend_anchor_reuse_prob' in fields:
+                prob, size = (case[k] for k in ANCHOR_FIELDS)
+                if case['workload'] in FRIEND_WORKLOADS:
+                    if prob is None or not 0 <= prob <= 1 or type(size) is not int or size < 1:
+                        raise ValueError('Invalid friend anchor reuse probability or window size')
+                elif prob is not None or size is not None:
+                    raise ValueError('Anchor reuse only applies to *-friend workloads')
             if 'id_reuse_prob' in fields:
                 prob = case['id_reuse_prob']
                 window = case.get('id_reuse_window_size')
@@ -1647,11 +1671,27 @@ class BenchmarkPlan:
         return cases
 
     @staticmethod
+    def fields_for(case):
+        # Preserve the original plan schema and fingerprint when reuse is disabled.
+        return BenchmarkPlan.FIELDS + (ANCHOR_FIELDS if 'friend_anchor_reuse_prob' in case else ())
+
+    @staticmethod
     def generate(settings, node_count):
         cases = []
         pattern = 'theta' if settings['use_zipfian'] else 'txhot'
         values = settings['zipfian_theta'] if settings['use_zipfian'] else settings['tx_hot_list']
         requested = settings.get('id_reuse_probs')
+        anchors = list(dict.fromkeys(float(p) for p in settings.get('friend_anchor_reuse_probs', [0.0])))
+        capacity = settings.get('friend_anchor_reuse_window_size', 64)
+        if not anchors or any(not 0 <= p <= 1 for p in anchors):
+            raise ValueError('friend_anchor_reuse_probs must contain probabilities between 0 and 1')
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError('friend_anchor_reuse_window_size must be a positive integer')
+        use_anchors = any(anchors)
+        if use_anchors and not set(FRIEND_WORKLOADS).intersection(settings['bench_names']):
+            raise ValueError('Anchor reuse only applies to *-friend workloads')
+        if use_anchors and 'ycsb-friend' in settings['bench_names'] and settings['config']['ycsb_config.json']['ycsb'].get('write_owner_count'):
+            raise ValueError('Anchor reuse requires YCSB write_owner_count=0')
         window_setting = settings.get('id_reuse_window_size')
         if window_setting is not None and (type(window_setting) is not int or window_setting < 1):
             raise ValueError('id_reuse_window_size must be a positive integer')
@@ -1675,9 +1715,10 @@ class BenchmarkPlan:
                     else int(config.get('id_reuse_window_size', 64))
                 if window < 1:
                     raise ValueError(f'{bench} requires a positive id_reuse_window_size for ID reuse')
-            for value, local, writes, skew, topn, prob, ratio in itertools.product(
+            for value, local, writes, skew, topn, prob, ratio, anchor in itertools.product(
                     patterns, localities, settings['write_txn_ratios'],
-                    settings['hybrid_skew_thresholds'], settings['hot_key_top_ns'], probs, ratios):
+                    settings['hybrid_skew_thresholds'], settings['hot_key_top_ns'], probs, ratios,
+                    anchors if friend else [None]):
                 case = dict(case_id=len(cases) + 1, workload=bench, threads=settings['thread_num'],
                             nodes=node_count, attempts=settings['attempts'][base_workload(bench)],
                             local_ratio=None if friend else float(local),
@@ -1687,6 +1728,9 @@ class BenchmarkPlan:
                             write_txn_ratio=float(writes), hybrid_skew_threshold=float(skew), hot_key_top_n=topn,
                             modes=list(settings['modes']), run_mode=settings['run_mode'],
                             run_seconds=float(settings['run_seconds']), prewarm_seconds=float(settings['prewarm_seconds']))
+                if use_anchors:
+                    case.update(friend_anchor_reuse_prob=anchor,
+                                friend_anchor_reuse_window_size=capacity if friend else None)
                 case['directory'] = BenchmarkPlan.case_name(case)
                 cases.append(case)
         return BenchmarkPlan.validate(cases)
@@ -1694,14 +1738,15 @@ class BenchmarkPlan:
     @staticmethod
     def write_plan(root, cases):
         BenchmarkPlan.validate(cases)
+        fields = BenchmarkPlan.fields_for(cases[0])
         out = io.StringIO()
-        writer = csv.DictWriter(out, fieldnames=BenchmarkPlan.FIELDS, delimiter='\t', lineterminator='\n')
+        writer = csv.DictWriter(out, fieldnames=fields, delimiter='\t', lineterminator='\n')
         writer.writeheader()
         rows = [dict(c, modes=','.join(c['modes'])) for c in cases]
         writer.writerows(rows)
         BenchmarkPlan.atomic_text(Path(root) / 'case_plan.tsv', out.getvalue())
-        lines = ['# Benchmark case plan', '', f"Cases: {len(cases)}; mode executions: {sum((len(c['modes']) for c in cases))}", '', '| ' + ' | '.join(BenchmarkPlan.FIELDS) + ' |', '| ' + ' | '.join(('---' for _ in BenchmarkPlan.FIELDS)) + ' |']
-        lines += ['| ' + ' | '.join('' if c[k] is None else str(c[k]) for k in BenchmarkPlan.FIELDS) + ' |' for c in rows]
+        lines = ['# Benchmark case plan', '', f"Cases: {len(cases)}; mode executions: {sum((len(c['modes']) for c in cases))}", '', '| ' + ' | '.join(fields) + ' |', '| ' + ' | '.join(('---' for _ in fields)) + ' |']
+        lines += ['| ' + ' | '.join('' if c[k] is None else str(c[k]) for k in fields) + ' |' for c in rows]
         BenchmarkPlan.atomic_text(Path(root) / 'case_plan.md', '\n'.join(lines) + '\n')
 
     @staticmethod
@@ -1713,7 +1758,7 @@ class BenchmarkPlan:
             legacy_lock_mode = 'lock_mode' in fields
             if legacy_lock_mode:
                 fields.remove('lock_mode')
-            expected = list(BenchmarkPlan.FIELDS)
+            expected = list(BenchmarkPlan.fields_for(fields))
             if 'affinity_txn_ratio' not in fields:
                 expected.remove('affinity_txn_ratio')
                 expected.remove('friend_seed')
@@ -1740,6 +1785,9 @@ class BenchmarkPlan:
             if 'affinity_txn_ratio' in fields:
                 case['affinity_txn_ratio'] = float(case['affinity_txn_ratio']) if case['affinity_txn_ratio'] else None
                 case['friend_seed'] = int(case['friend_seed']) if case['friend_seed'] else None
+            if 'friend_anchor_reuse_prob' in fields:
+                for key, cast in zip(ANCHOR_FIELDS, (float, int)):
+                    case[key] = cast(case[key]) if case[key] else None
             case['modes'] = case['modes'].split(',')
         return BenchmarkPlan.validate(cases, fields=fields)
 
@@ -1819,10 +1867,16 @@ def parse_options(argv=None):
     parser.add_argument('--workloads', nargs='+', choices=WORKLOADS,
                         help='workloads for a new plan (defaults to bench_names)')
     parser.add_argument('--threads', type=int, dest='thread_num', help='workers per compute node')
+    parser.add_argument('--write-txn-ratios', type=float, nargs='+',
+                        help='write ratios (YCSB counts writes among ten operations)')
     parser.add_argument('--smallbank-accounts', type=int, help='account count for SmallBank and smallbank-friend')
     parser.add_argument('--affinity-txn-ratios', '--affinity-txn-ratio', type=float, nargs='+',
                         help='*-friend probabilities (default 0.8, Fig. 6: 0 0.2 0.4 0.6 0.8 1)')
     parser.add_argument('--friend-seed', type=int, help='shared graph seed for *-friend (default 42)')
+    parser.add_argument('--friend-anchor-reuse-probs', type=float, nargs='+',
+                        help='probabilities of choosing a recent first ID in *-friend (default 0)')
+    parser.add_argument('--friend-anchor-reuse-window-size', type=int,
+                        help='distinct first IDs retained per *-friend worker (default 64)')
     parser.add_argument('--friend-zipf-theta', type=float, nargs='+', dest='friend_zipfian_theta',
                         help='Zipf theta for *-friend (default 0.8, Fig. 4: 0.1 0.6 0.8 0.9 1.1)')
     parser.add_argument('--id-reuse-probs', '--id-reuse-prob', type=float, nargs='+',
@@ -1962,7 +2016,8 @@ def main(argv=None):
         current['reuse_wal_files'] = True
     if args.smallbank_accounts is not None:
         current['config']['smallbank_config.json']['smallbank']['num_accounts'] = args.smallbank_accounts
-    for name in ('affinity_txn_ratios', 'friend_seed', 'friend_zipfian_theta', 'thread_num'):
+    for name in ('affinity_txn_ratios', 'friend_seed', 'friend_zipfian_theta', 'thread_num',
+                 'friend_anchor_reuse_probs', 'friend_anchor_reuse_window_size', 'write_txn_ratios'):
         if getattr(args, name) is not None:
             current[name] = getattr(args, name)
     if args.id_reuse_probs is not None:

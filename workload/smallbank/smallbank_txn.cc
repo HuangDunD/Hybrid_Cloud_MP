@@ -8,6 +8,7 @@
 static uint64_t PickAccount(const SmallBank* bank, uint64_t* seed, int first = -1) {
   auto draw = [&] { return FastRand(seed) / 4294967296.0; };
   int id = affinity::PickId(first, bank->num_accounts_global, bank->num_hot_global, bank->tx_hot_rate, draw);
+  if (first < 0) return affinity::ReuseAnchor(id);
   while (id == first)
     id = affinity::PickId(-1, bank->num_accounts_global, bank->num_hot_global, bank->tx_hot_rate, draw);
   return id;

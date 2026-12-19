@@ -26,11 +26,20 @@ class IdReuseWindow {
         return true;
     }
 
-    void Remember(itemkey_t id, size_t capacity) {
+    // Friend anchors are sampled without a partition filter.
+    bool SelectAny(double probability, itemkey_t& id) {
+        if (ids_.empty() || FastRand(&seed_) / 4294967296.0 >= probability) return false;
+        id = ids_[FastRand(&seed_) % ids_.size()];
+        return true;
+    }
+
+    bool Remember(itemkey_t id, size_t capacity) {
         auto old = std::find(ids_.begin(), ids_.end(), id);
-        if (old != ids_.end()) ids_.erase(old);
+        const bool seen = old != ids_.end();
+        if (seen) ids_.erase(old);
         else if (ids_.size() == capacity) ids_.erase(ids_.begin());
         ids_.push_back(id);
+        return seen;
     }
 
  private:

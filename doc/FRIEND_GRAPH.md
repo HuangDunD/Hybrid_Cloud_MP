@@ -1,6 +1,6 @@
 # 好友图负载
 
-这组实验检验 Hybrid 能否利用稳定的联合访问关系。以 `ycsb-friend` 为例，无论事务由哪个节点发起，首个 key 都从全表逻辑 ID 按 Zipf 抽取。若抽到 100，且 100 的好友有 121、307、608 等，后续每个位置独立地以 80% 的概率从这组好友按权重抽取，其余从全表按 Zipf 取值。下一笔以 100 开头的事务仍会用同一组好友。单个好友可以重复出现。
+这组实验检验 Hybrid 能否利用稳定的联合访问关系。以 `ycsb-friend` 为例，默认从全表逻辑 ID 按 Zipf 抽取首个 key。若抽到 100，且 100 的好友有 121、307、608 等，后续每个位置独立地以 80% 的概率从这组好友按权重抽取，其余从全表按 Zipf 取值。下一笔以 100 开头的事务仍会用同一组好友。单个好友可以重复出现。
 
 五种 `*-friend` 均跳过本地事务比例，好友概率为 0 的对照组也遵守这个规则。实际有多少操作在本节点执行，取决于抽到的 ID、数据布局和执行协议。普通负载继续使用 `local_ratios`。例如设为 `[0.1, 0.5, 0.9]`，其他参数只给一个值，普通 YCSB 生成 3 组，YCSB-Friend 生成 1 组。
 
@@ -20,6 +20,9 @@ python3 test_multi_node.py --dry-run \
 | `--affinity-txn-ratios` | 0.8 | 每次有资格选好友时的抽取概率，也接受单数选项 `--affinity-txn-ratio` |
 | `--friend-zipf-theta` | 0.8 | 首个对象和普通抽样的偏斜，支持多个值 |
 | `--friend-seed` | 42 | 建图种子，所有节点和三阶段使用同一张图 |
+| `--friend-anchor-reuse-probs` | 0 | 每次生成首个对象时，从本线程历史窗口选取的概率，支持多档 |
+| `--friend-anchor-reuse-window-size` | 64 | 每个工作线程保留的最近不同首对象数 |
+| `--write-txn-ratios` | 0.6 | 写比例，YCSB 按每笔十个操作中的写操作占比计算 |
 | `--threads` | 8 | 每个计算节点的工作线程数，对所有所选负载生效 |
 | `--smallbank-accounts` | 300000 | 覆盖 SmallBank 的账户数，存储与计算使用同一配置 |
 
@@ -30,6 +33,21 @@ python3 test_multi_node.py --dry-run --workloads smallbank-friend \
   --modes lazy 2pc-cornus hybrid --run-seconds 60 \
   --friend-zipf-theta 0.1 0.6 0.8 0.9 1.1 --affinity-txn-ratio 0.8 \
   --smallbank-accounts 10000000 --threads 16
+```
+
+## 首个 key 跨事务复用
+
+好友概率控制同一个首 key 会带出哪些关联对象。首 key 复用概率独立控制最近访问过的首对象能否再次成为访问起点。各线程维护自己的窗口，只有首对象进入窗口，抽到的好友不进入。重复的首对象移到最近位置，容量不足时移除最早的对象。生成时就更新历史，后续提交或中止不改变历史。
+
+例如，某线程最近三笔 YCSB 的首 key 依次是 100、200、300。设复用概率为 0.9，窗口容量为 64，下一笔有 90% 的机会从这三个 key 中等概率选取，其余情况保留原有全局抽样结果。窗口为空时直接使用原抽样结果。若选中 200，后续九个位置每次仍按好友概率决定是否从 200 的好友中选取。全局抽样也可能自然命中窗口。即使复用了某个首 key，其他节点仍可能在两次访问之间拿走页面权限。
+
+以下命令预览 3 档首 key 复用概率和 3 种协议。普通模式的 ID 窗口保持独立。包含非零复用概率的计划会把 `friend_anchor_reuse_prob` 和 `friend_anchor_reuse_window_size` 写入计划、计算节点配置及结果，并在 Friend 目录名中附加 `-anchor0.9-win64` 等标记。只设置 0 时保留原计划格式。YCSB 的固定写者实验要求关闭首 key 复用。
+
+```bash
+python3 test_multi_node.py --dry-run --workloads ycsb-friend \
+  --modes lazy hybrid 2pc-cornus --run-mode time --run-seconds 70 \
+  --friend-zipf-theta 0.95 --write-txn-ratios 0.9 --affinity-txn-ratios 0.9 \
+  --friend-anchor-reuse-probs 0.9 0.5 0.1 --friend-anchor-reuse-window-size 64
 ```
 
 ## 取样规则
@@ -51,6 +69,8 @@ TPC-C 在所有仓库中抽取业务仓库，采用 [MP-Router 的供货和支�
 ## 对照口径
 
 - 用同名 `*-friend` 的比例 0 做无好友对照。所有比例统一使用有限 Zipf 累积分布，沿用本项目的精确前缀表实现。YCSB 和 SmallBank 的旧 ID 复用窗口关闭。原负载仍可单独选择。
-- 报告中按相同的负载、好友概率、种子、偏斜、线程数和写入比例比较 Lazy、Cornus 和 Hybrid。关注成功 TPS、成功事务时间和多写者占比。YCSB 和 Sysbench 允许同一事务多次访问同一个对象，改变好友比例可能同时改变不同 key 的数量和实际写集合大小。
+- 报告中按相同的负载、好友概率、首对象复用概率和窗口、种子、偏斜、线程数和写入比例比较 Lazy、Cornus 和 Hybrid。关注成功 TPS、成功事务时间和多写者占比。YCSB 和 Sysbench 允许同一事务多次访问同一个对象，改变好友比例可能同时改变不同 key 的数量和实际写集合大小。
+- 首对象复用概率大于 0 时，各节点 `result.txt` 记录首对象生成次数 `friend_anchor_draws`、主动从窗口抽取的次数 `friend_anchor_reused` 和命中窗口的次数 `friend_anchor_seen`。分别合计各节点的次数，再除以首对象生成总数。后者包含全局抽样自然命中。预热结束时只清零计数，保留各线程窗口。Hybrid 这里覆盖预热后整个运行过程。
+- Lazy 执行期直接本地取页比例按三节点 `stats_lazy_page_execute_local_ready_count` 之和除以执行阶段六类取页调用总数计算。每次持页的平均访问次数用 `stats_page_hold_completed_accesses` 之和除以 `stats_page_hold_completed_count` 之和，含首次、预热和同笔重复。Hybrid 全程的统计含三阶段切换，不能用作第三阶段独立统计。Cornus 按 key 路由，比较时另看远程行访问。
 - TATP 只测相邻事务关联。要检验同一事务内的联合选页，建议先看 YCSB、SmallBank 的双账号事务和 TPC-C 的 NewOrder。
 - `case_plan.tsv`、结果目录、`metadata.json` 和汇总表记录好友比例及种子。共享表格中的 `local_ratio` 列在新 Friend 行留空，结果目录不带 `-lr`。旧目录带 `-lr` 的 Friend 实验使用不同的抽样方式，应单独比较。每个计算节点的 `effective_config.json` 保存实际下发的配置。

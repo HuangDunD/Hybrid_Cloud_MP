@@ -802,6 +802,11 @@ void Handler::GenThreads(std::string bench_name) {
 
   if (friend_workload) {
     const double affinity_ratio = number_or("affinity_txn_ratio", 0);
+    affinity::anchor_reuse_prob = number_or("friend_anchor_reuse_prob", 0);
+    const auto window = client_conf.get("friend_anchor_reuse_window_size").get_int64(64);
+    CHECK(affinity::anchor_reuse_prob >= 0 && affinity::anchor_reuse_prob <= 1 && window > 0);
+    CHECK(!affinity::anchor_reuse_prob || !ycsb_client || !ycsb_client->fixedWriters());
+    affinity::anchor_reuse_window_size = window;
     const uint32_t seed = client_conf.get("friend_seed").get_int64(42);
     const auto cfg = JsonConfig::load_file("../../config/" + bench_name + "_config.json").get(bench_name);
     int size;

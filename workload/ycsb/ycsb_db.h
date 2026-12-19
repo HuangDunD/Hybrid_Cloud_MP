@@ -168,8 +168,9 @@ public:
                            std::vector<std::vector<ZipFanGen>>& zip_fans, IdReuseWindow& id_window){
         if (affinity::workload && !write_owner_count) {
             auto draw = [&] { return FastRand(seed) / 4294967296.0; };
-            for (int i = 0; i < 10; ++i)
-                keys[i] = affinity::PickId(i ? int(keys[0]) : -1, record_count, hot_record_cnt, tx_hot_rate, draw);
+            keys[0] = affinity::ReuseAnchor(affinity::PickId(-1, record_count, hot_record_cnt, tx_hot_rate, draw));
+            for (int i = 1; i < 10; ++i)
+                keys[i] = affinity::PickId(int(keys[0]), record_count, hot_record_cnt, tx_hot_rate, draw);
             return;
         }
         int belonged_node_id = dtx->compute_server->getNodeID();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/util/finite_zipf.h"
+#include "workload/id_reuse.h"
 #include <algorithm>
 #include <cstdint>
 #include <random>
@@ -71,6 +72,25 @@ public:
 // Initialized once before starting workers, shared read-only throughout all three phases.
 // A zero-affinity control still draws from the global logical ID space.
 inline bool workload = false;
+inline double anchor_reuse_prob = 0;
+inline size_t anchor_reuse_window_size = 64;
+
+// Keep only first IDs. A fresh Zipf draw can also fall inside the window.
+struct AnchorHistory {
+    IdReuseWindow window{0};
+    uint64_t draws = 0, reused = 0, seen = 0;
+    void ResetCounts() { draws = reused = seen = 0; }
+};
+inline thread_local AnchorHistory anchors;
+
+inline int ReuseAnchor(int fresh) {
+    if (anchor_reuse_prob == 0) return fresh;
+    itemkey_t id = fresh;
+    ++anchors.draws;
+    anchors.reused += anchors.window.SelectAny(anchor_reuse_prob, id);
+    anchors.seen += anchors.window.Remember(id, anchor_reuse_window_size);
+    return static_cast<int>(id);
+}
 inline FriendGraph graph;
 inline FiniteZipf ranks;
 inline const FiniteZipf* FiniteRanks() { return ranks.enabled() ? &ranks : nullptr; }

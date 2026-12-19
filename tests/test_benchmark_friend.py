@@ -84,3 +84,73 @@ class FriendPlanTest(unittest.TestCase):
             self.assertIsNone(b['affinity_txn_ratio'])
             self.assertEqual((c['pattern_value'], d['pattern_value']), (.95, .6))
             self.assertEqual((c['affinity_txn_ratio'], d['friend_seed']), (.8, 42))
+
+    def test_anchor_sweep_and_compute_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'plan'
+            bench.main(['--plan-only', '--result-dir', str(root), '--workloads', 'ycsb-friend',
+                        '--modes', 'lazy', 'hybrid', '2pc-cornus', '--friend-zipf-theta', '.95',
+                        '--affinity-txn-ratios', '.9', '--write-txn-ratios', '.9',
+                        '--friend-anchor-reuse-probs', '.9', '.5', '.1', '.5'])
+            saved = json.loads((root / 'config.json').read_text())
+            cases = bench.plan.read_plan(root)
+            self.assertEqual(bench.fingerprint(cases), saved['plan_fingerprint'])
+            self.assertEqual([c['friend_anchor_reuse_prob'] for c in cases], [.9, .5, .1])
+            for case in cases:
+                p = case['friend_anchor_reuse_prob']
+                self.assertEqual(case['pattern_value'], .95)
+                self.assertEqual(case['write_txn_ratio'], .9)
+                self.assertIsNone(case['local_ratio'])
+                self.assertIsNone(case['id_reuse_prob'])
+                self.assertTrue(case['directory'].endswith(f'-aff0.9-seed42-anchor{p}-win64'))
+                for mode in case['modes']:
+                    files = bench.case_configs(saved['config'], case, mode, 0)
+                    local = files['compute_node_config.json']['local_compute_node']
+                    self.assertEqual(local['friend_anchor_reuse_prob'], p)
+                    self.assertEqual(local['friend_anchor_reuse_window_size'], 64)
+                    self.assertEqual(local['affinity_txn_ratio'], .9)
+                    self.assertEqual(files['ycsb_config.json']['ycsb']['id_reuse_prob'], 0)
+
+    def test_anchor_sweep_only_expands_friend_workloads(self):
+        settings = dict(bench.run_settings(), bench_names=['ycsb', *bench.FRIEND_WORKLOADS],
+                        id_reuse_probs=[.3], friend_anchor_reuse_probs=[0, .5, 1],
+                        friend_anchor_reuse_window_size=8)
+        regular, *friends = bench.plan.generate(settings, 3)
+        self.assertEqual(regular['id_reuse_prob'], .3)
+        self.assertIsNone(regular['friend_anchor_reuse_prob'])
+        self.assertIsNone(regular['friend_anchor_reuse_window_size'])
+        self.assertNotIn('-anchor', regular['directory'])
+        self.assertEqual(len(friends), 3 * len(bench.FRIEND_WORKLOADS))
+        for case in friends:
+            files = bench.case_configs(settings['config'], case, 'lazy', 0)
+            local = files['compute_node_config.json']['local_compute_node']
+            self.assertEqual(local['friend_anchor_reuse_prob'], case['friend_anchor_reuse_prob'])
+            self.assertEqual(local['friend_anchor_reuse_window_size'], 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            bench.plan.write_plan(tmp, [regular, *friends])
+            self.assertEqual(bench.plan.read_plan(tmp), [regular, *friends])
+
+    def test_zero_anchor_reuse_keeps_legacy_friend_plan(self):
+        settings = dict(bench.run_settings(), bench_names=['ycsb-friend'])
+        cases = bench.plan.generate(settings, 3)
+        self.assertNotIn('friend_anchor_reuse_prob', cases[0])
+        self.assertNotIn('-anchor', cases[0]['directory'])
+        settings.pop('friend_anchor_reuse_probs')
+        settings.pop('friend_anchor_reuse_window_size')
+        self.assertEqual(bench.plan.generate(settings, 3), cases)
+        with tempfile.TemporaryDirectory() as tmp:
+            bench.plan.write_plan(tmp, cases)
+            self.assertEqual(bench.fingerprint(bench.plan.read_plan(tmp)), bench.fingerprint(cases))
+
+    def test_invalid_anchor_reuse_plans(self):
+        settings = dict(bench.run_settings(), bench_names=['ycsb-friend'], friend_anchor_reuse_probs=[.9])
+        for probs in ([], [-.01], [1.1], [float('nan')]):
+            with self.subTest(probs=probs), self.assertRaises(ValueError):
+                bench.plan.generate(dict(settings, friend_anchor_reuse_probs=probs), 3)
+        with self.assertRaises(ValueError):
+            bench.plan.generate(dict(settings, friend_anchor_reuse_window_size=0), 3)
+        with self.assertRaises(ValueError):
+            bench.plan.generate(dict(settings, bench_names=['ycsb']), 3)
+        settings['config']['ycsb_config.json']['ycsb']['write_owner_count'] = 2
+        with self.assertRaisesRegex(ValueError, 'write_owner_count'):
+            bench.plan.generate(settings, 3)

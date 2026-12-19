@@ -126,6 +126,11 @@ int main(int argc, char* argv[]) {
         result_file << "stats_log_wait_total_ns=" << global_wait_log_flush_time_ns.load() << '\n'
                     << "stats_log_wait_total_count=" << global_wait_log_flush_count.load() << '\n';
         benchmark_stats::runtime.Dump(result_file);
+        if (affinity::anchor_reuse_prob > 0) {
+            result_file << "friend_anchor_draws=" << friend_anchor_draws.load() << '\n'
+                        << "friend_anchor_reused=" << friend_anchor_reused.load() << '\n'
+                        << "friend_anchor_seen=" << friend_anchor_seen.load() << '\n';
+        }
         result_file << "fetch_storage_page_time=" << (double)global_fetch_storage_page_time_ns / 1000000000.0 << '\n';
         result_file << "stats_thread_count=" << thread_num_per_node << '\n';
         if (g_compute_server != nullptr) {

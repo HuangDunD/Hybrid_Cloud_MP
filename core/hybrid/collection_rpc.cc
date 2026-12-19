@@ -1,4 +1,6 @@
 #include "hybrid/collection_rpc.h"
+#include "dtx/benchmark_stats.h"
+#include <cstdio>
 #include "common.h"
 #include "config.h"
 #include <brpc/controller.h>
@@ -10,11 +12,27 @@
 #include <sstream>
 
 namespace hybrid {
+// Boundary snapshots include the physical page work of delegated row calls.
+// No per-access instrumentation or changes to collection payloads are needed.
+static void LogWindowCounters(uint64_t epoch, const char* edge) {
+    using namespace benchmark_stats;
+    std::ostringstream line;
+    line << "page_window epoch=" << epoch << " edge=" << edge
+         << " attempts=" << runtime.attempts.load()
+         << " row_rpc=" << remote_fetch[0].count.load() + remote_fetch[1].count.load();
+    for (int i = 0; i < PagePathCount; ++i)
+        line << ' ' << page_paths[i] << '=' << page_access[Execute][i].count.load();
+    std::fprintf(stdout, "%s\n", line.str().c_str());
+}
+
 void CollectionNodeImpl::StartCollect(google::protobuf::RpcController*, const Window* request,
                                      Ack* reply, google::protobuf::Closure* done) {
     brpc::ClosureGuard guard(done);
     std::lock_guard<std::mutex> lock(control_);
-    reply->set_ok(Local().Start(request->hybrid_collect_epoch_id(), request->rule_version()));
+    const auto id = request->hybrid_collect_epoch_id();
+    const bool starting = !Local().Active();
+    reply->set_ok(Local().Start(id, request->rule_version()));
+    if (starting && reply->ok()) LogWindowCounters(id, "start");
     if (!reply->ok()) reply->set_error("previous collection still active or has unfinished transactions");
 }
 void CollectionNodeImpl::StopCollect(google::protobuf::RpcController*, const Window* request,
@@ -22,7 +40,9 @@ void CollectionNodeImpl::StopCollect(google::protobuf::RpcController*, const Win
     brpc::ClosureGuard guard(done);
     std::lock_guard<std::mutex> lock(control_);
     const auto id = request->hybrid_collect_epoch_id();
+    const bool stopping = Local().Active() == id;
     if (!Local().Close(id)) { reply->set_error("unknown collection"); return; }
+    if (stopping) LogWindowCounters(id, "stop");
     reply->set_ok(Local().Stop(id, costs_(id)));
 }
 void CollectionNodeImpl::ReadCollected(google::protobuf::RpcController*, const ReadRequest* request,
