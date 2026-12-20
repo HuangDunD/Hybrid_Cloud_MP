@@ -563,8 +563,16 @@ static void CheckMultiStreamReplay() {
         LogManager logs(&disk, &replay, "pool/BENCH");
         logs.InitializeStreams(1);
         CHECK(logs.initialized_segments() == 2);
-        logs.write_batch_log_to_disk(update(0, 0, 10, 0, 111));
-        logs.write_batch_log_to_disk(update(0, 0, 20, 10, 222));
+        LogManager::WriteTiming first, second;
+        logs.write_batch_log_to_disk(update(0, 0, 10, 0, 111), &first);
+        logs.write_batch_log_to_disk(update(0, 0, 20, 10, 222), &second);
+        const auto slow = [](uint64_t ns) { return ns >= LogManager::kSlowBatchNs; };
+        CHECK(logs.max_sync_ns() == std::max(first.sync_ns, second.sync_ns));
+        CHECK(logs.slow_sync_batches() == slow(first.sync_ns) + slow(second.sync_ns));
+        CHECK(logs.slow_sync_ns() == (slow(first.sync_ns) ? first.sync_ns : 0)
+                                 + (slow(second.sync_ns) ? second.sync_ns : 0));
+        logs.ResetBenchmarkStats();
+        CHECK(!logs.slow_sync_batches() && !logs.slow_sync_ns() && !logs.max_sync_ns());
         CHECK(replay.WaitUntilReplayed(std::chrono::seconds(5)));
         old_end = replay.StreamTail(0).offset;
         check(0, 20, 222);
@@ -682,6 +690,8 @@ static void CheckCrossSegmentRecovery() {
     uint64_t first_end, end;
     {
         wal::Writer writer(path, 0);
+        writer.Preallocate(3 * wal::kSegmentSize, wal::kSegmentSize);
+        CHECK(writer.initialized_segments() == 3 && writer.end() == 0);
         writer.Append(first.data(), first.size());
         first_end = writer.end();
         const auto cost = writer.Append(second.data(), second.size());
@@ -705,6 +715,8 @@ static void CheckCrossSegmentRecovery() {
     CHECK(tail.offset == first_end && tail.payload_bytes == first.size());
     {
         wal::Writer writer(path, tail.offset);
+        writer.Preallocate(3 * wal::kSegmentSize, 2 * wal::kSegmentSize);
+        CHECK(writer.end() == first_end);
         writer.Append(second.data(), second.size());
     }
     CHECK(wal::Recover(path).offset == end);

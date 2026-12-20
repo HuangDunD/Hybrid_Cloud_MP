@@ -154,12 +154,14 @@ Writer::~Writer() {
     prepare_thread_.join();
     if (fd_ >= 0) close(fd_);
 }
-void Writer::Preallocate(uint64_t bytes) {
+void Writer::Preallocate(uint64_t bytes, uint64_t cache_bytes) {
     const uint64_t segments = bytes / kSegmentSize + (bytes % kSegmentSize != 0);
-    for (uint64_t segment = end_ / kSegmentSize; segment < segments; ++segment)
-        Prepare(segment);
+    const auto first = end_ / kSegmentSize;
+    const auto keep = cache_bytes / kSegmentSize + (cache_bytes % kSegmentSize != 0);
+    for (uint64_t segment = first; segment < segments; ++segment)
+        Prepare(segment, keep && segment - first >= std::max<uint64_t>(keep, 2));
 }
-void Writer::Prepare(uint64_t segment) {
+void Writer::Prepare(uint64_t segment, bool discard_zeros) {
     std::lock_guard<std::mutex> lock(prepare_mutex_);
     const auto path = SegmentPath(stream_, segment);
     if (std::filesystem::exists(path)) return;
@@ -171,6 +173,14 @@ void Writer::Prepare(uint64_t segment) {
     // before foreground overwrites, as PG/elog do for initialized WAL segments.
     Zero(fd, 0);
     CheckIO(fsync(fd) == 0, "Initialize WAL segment");
+#if defined(__linux__)
+    // Only the new, synced temporary file is eligible. Existing WAL and the
+    // writer's current and next segments are never evicted by this hint.
+    if (discard_zeros) {
+        const int rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        if (rc) LOG(WARNING) << "WAL cache hint failed, errno=" << rc;
+    }
+#endif
     close(fd);
     CheckIO(rename(temporary.c_str(), path.c_str()) == 0, "Install WAL segment");
     SyncDirectory(stream_);

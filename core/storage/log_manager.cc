@@ -21,15 +21,16 @@ void LogManager::ResetBenchmarkStats() {
     if (FILE* trace = wal_trace::Output()) std::fprintf(trace, "reset %llu\n", (unsigned long long)wal_trace::NowNs());
     write_total_time_ns_ = 0; fdatasync_total_time_ns_ = 0;
     logwrite_count_ = 0; fdatasync_count_ = 0;
+    slow_sync_batches_ = 0; slow_sync_ns_ = 0; max_sync_ns_ = 0;
     std::lock_guard<std::mutex> guard(streams_mutex_);
     for (auto& entry : streams_)
         if (entry.second->segments) entry.second->segments->ResetBenchmarkStats();
 }
 
-void LogManager::InitializeStreams(int node_count) {
+void LogManager::InitializeStreams(int node_count, uint64_t startup_cache_bytes) {
     for (int node = 0; node < node_count; ++node) {
         auto& stream = GetStream(node);
-        if (stream.segments) stream.segments->Preallocate(preallocate_bytes_);
+        if (stream.segments) stream.segments->Preallocate(preallocate_bytes_, startup_cache_bytes);
     }
 }
 
@@ -93,7 +94,7 @@ void LogManager::AppendAndSync(const char* data, size_t size, WriteTiming* timin
     if (stream.segments) {
         const auto cost = stream.segments->Append(data, size);
         write_total_time_ns_.fetch_add(cost.write_ns);
-        fdatasync_total_time_ns_.fetch_add(cost.sync_ns);
+        RecordBatchSync(cost.sync_ns);
         logwrite_count_.fetch_add(1);
         fdatasync_count_.fetch_add(cost.sync_calls);
         stream.end = stream.segments->end();
@@ -122,13 +123,24 @@ void LogManager::AppendAndSync(const char* data, size_t size, WriteTiming* timin
     write_total_time_ns_.fetch_add(write_ns);
     if (fdatasync(stream.fd) != 0) WalError("WAL fdatasync failed");
     const auto sync_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - sync_begin).count();
-    fdatasync_total_time_ns_.fetch_add(sync_ns);
+    RecordBatchSync(sync_ns);
     if (timing) *timing = {static_cast<uint64_t>(write_ns), static_cast<uint64_t>(sync_ns)};
     stream.end += written;
     logwrite_count_.fetch_add(1);
     fdatasync_count_.fetch_add(1);
     // Replay may only consume bytes whose durability has been confirmed.
     if (log_replay_) log_replay_->PublishDurable(node, stream.end, size);
+}
+
+void LogManager::RecordBatchSync(uint64_t ns) {
+    fdatasync_total_time_ns_.fetch_add(ns, std::memory_order_relaxed);
+    if (ns >= kSlowBatchNs) {
+        slow_sync_batches_.fetch_add(1, std::memory_order_relaxed);
+        slow_sync_ns_.fetch_add(ns, std::memory_order_relaxed);
+    }
+    auto previous = max_sync_ns_.load(std::memory_order_relaxed);
+    while (previous < ns && !max_sync_ns_.compare_exchange_weak(
+               previous, ns, std::memory_order_relaxed)) {}
 }
 
 int64_t LogManager::get_lseek_time_ns() const { return 0; }

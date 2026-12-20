@@ -132,6 +132,21 @@ YCSB 100,000 条记录共 33,334 个数据页，三个节点分别归属 11,200�
 
 存储端的 `local_storage_node.wal_preallocate_size` 是每条写节点 WAL 流的启动预分配容量。仓库配置为 `8GB`，三个写节点合计 24 GiB。压测在启动时初始化流，SQL 在打开对应数据库并定位其 WAL 后初始化。
 
+Linux 压测可通过 `wal_startup_cache_size` 调整每路 WAL 初始化时保留在内核页缓存中的范围。示例配置每路预分配 8 GiB，保留前 5 GiB 的缓存，三路合计向内核申请释放 9 GiB 空段缓存。该值按 16 MiB 日志段向上取整，至少保留当前段和下一段。设为 `"0MB"` 或省略键即可关闭此优化。
+
+新建段写零并完成 `fsync` 后，存储节点仅对范围外的新临时文件调用 `POSIX_FADV_DONTNEED`。内核可忽略此建议。磁盘预分配量、已存在的日志段、运行期扩容、SQL 启动及提交的同步规则均保持原样。若单路实际写入超过保留范围，后续日志段可能需要重新读取。长测应结合各路写入量和可用内存重新选取范围。复用已有预分配文件时不会对旧文件重复发送建议。
+
+在 `storage_timing_stats.txt` 中可直接查看 WAL 长尾。统计在预热结束时清零，覆盖正式运行的整个时间窗口，包含 Hybrid 阶段之间的时间。每一批的同步时间是该批所有 `fdatasync` 调用的耗时之和，跨段也只计一个批次。
+
+| 统计项 | 含义 |
+| --- | --- |
+| `storage_wal_slow_threshold_ns` | 慢批次判定阈值，当前为 500,000 纳秒 |
+| `storage_wal_slow_batches` | 同步时间达到阈值的批次数，除以 `storage_logwrite_count` 可得占比 |
+| `storage_wal_slow_sync_ns` | 慢批次累计同步纳秒数，换算为秒后除以 `storage_log_fdatasync_time_sec` 可得慢批次耗时占比 |
+| `storage_wal_max_sync_ns` | 单批累计同步时间的最大值，单位为纳秒 |
+
+多路 WAL 可并发落盘，累计同步时间允许超过运行时长。需要区分三个阶段时，应开启批次跟踪并按各阶段的采集时间窗口统计。
+
 脚本前部 `prewarm_seconds = 10`、`run_seconds = 60` 分别控制预热和正式测量；
 写入节点配置的 `benchmark_prewarm_seconds`、`benchmark_run_seconds`。`prewarm_seconds = 0` 关闭预热。
 两个值保存到 case plan、配置快照和报表中，resume 使用原计划。count 模式也可以先按秒预热，

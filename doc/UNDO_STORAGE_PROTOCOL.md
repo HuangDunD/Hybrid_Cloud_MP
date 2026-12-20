@@ -97,7 +97,7 @@ undo 的 `Store::Submit` 维护每个 PageKey 的前驱队列，完整写页后�
 
 ### 可选的 Undo 和普通数据页后台回写
 
-在 `config/storage_node_config.json` 的 `local_storage_node` 中配置。默认开启 Undo 后台回写，普通数据页回写默认关闭。旧配置缺少相应字段时也使用下表的缺省值。
+在 `config/storage_node_config.json` 的 `local_storage_node` 中配置。本分支的配置文件同时开启 Undo 和普通数据页后台回写。普通数据页使用 128 MiB 阈值，两个文件类别共用 5 秒的调度间隔。下表列出省略字段时的代码缺省值，便于复用旧配置。
 
 | 参数 | 缺省值 | 含义 |
 |---|---|---|

@@ -20,7 +20,7 @@ public:
     ~LogManager();
     // Prepare current + next segments, optionally more capacity per stream,
     // before storage accepts benchmark RPCs.
-    void InitializeStreams(int node_count);
+    void InitializeStreams(int node_count, uint64_t startup_cache_bytes = 0);
     void ResetBenchmarkStats();
     struct WriteTiming { uint64_t write_ns = 0, sync_ns = 0; };
     void write_batch_log_to_disk(const std::string& batch_log, WriteTiming* timing = nullptr);
@@ -31,6 +31,11 @@ public:
     int64_t get_fdatasync_time_ns() const;
     int64_t get_logwrite_count() const;
     int64_t get_fdatasync_count() const;
+    // Sum all fdatasync waits for a batch, including a possible segment split.
+    static constexpr uint64_t kSlowBatchNs = 500000;
+    uint64_t slow_sync_batches() const { return slow_sync_batches_.load(); }
+    uint64_t slow_sync_ns() const { return slow_sync_ns_.load(); }
+    uint64_t max_sync_ns() const { return max_sync_ns_.load(); }
     int64_t get_group_commit_logwrite_sum() const;
     uint64_t initialized_segments() const;
     uint64_t initialization_ns() const;
@@ -50,6 +55,8 @@ private:
     mutable std::mutex streams_mutex_;
     std::unordered_map<node_id_t, std::unique_ptr<Stream>> streams_;
     std::atomic<int64_t> write_total_time_ns_{0};
+    void RecordBatchSync(uint64_t ns);
+    std::atomic<uint64_t> slow_sync_batches_{0}, slow_sync_ns_{0}, max_sync_ns_{0};
     std::atomic<int64_t> fdatasync_total_time_ns_{0};
     std::atomic<int64_t> logwrite_count_{0};
     std::atomic<int64_t> fdatasync_count_{0};

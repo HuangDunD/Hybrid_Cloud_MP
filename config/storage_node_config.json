@@ -9,8 +9,9 @@
     "undo_flush_enabled": true,
     "undo_flush_threshold_mb": 16,
     "undo_flush_max_interval_ms": 5000,
-    "data_flush_enabled": false,
-    "data_flush_threshold_mb": 50,
-    "wal_preallocate_size": "8GB"
+    "data_flush_enabled": true,
+    "data_flush_threshold_mb": 128,
+    "wal_preallocate_size": "8GB",
+    "wal_startup_cache_size": "5GB"
   }
 }

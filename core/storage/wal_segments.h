@@ -36,7 +36,9 @@ public:
     Writer(std::string stream, uint64_t end);
     ~Writer();
     // Initialize capacity before accepting RPCs; does not advance the WAL end.
-    void Preallocate(uint64_t bytes);
+    // cache_bytes limits which newly initialized segments retain their clean
+    // zero pages in the OS cache. Zero preserves the existing cache policy.
+    void Preallocate(uint64_t bytes, uint64_t cache_bytes = 0);
     struct Timing {
         uint64_t write_ns = 0, sync_ns = 0, sync_calls = 0;
         uint64_t first_sync_ns = 0, last_sync_ns = 0;
@@ -50,7 +52,7 @@ public:
     uint64_t initialized_segments() const { return initialized_segments_.load(); }
     uint64_t initialization_ns() const { return initialization_ns_.load(); }
 private:
-    void Prepare(uint64_t segment);
+    void Prepare(uint64_t segment, bool discard_zeros = false);
     void PrepareLoop();
     void RequestNext(uint64_t segment);
     std::string stream_;

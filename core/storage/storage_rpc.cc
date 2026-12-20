@@ -138,6 +138,10 @@ namespace storage_service{
         out << "storage_log_fdatasync_count=" << fdatasync_count << std::endl;
         out << "storage_log_avg_logwrite_per_fdatasync=" << avg_logwrite_per_fdatasync << std::endl;
         out << "storage_log_avg_fdatasync_time_ms=" << avg_fdatasync_time_ms << std::endl;
+        out << "storage_wal_slow_threshold_ns=" << LogManager::kSlowBatchNs << '\n'
+            << "storage_wal_slow_batches=" << log_manager_->slow_sync_batches() << '\n'
+            << "storage_wal_slow_sync_ns=" << log_manager_->slow_sync_ns() << '\n'
+            << "storage_wal_max_sync_ns=" << log_manager_->max_sync_ns() << '\n';
         out << "storage_wal_initialized_segments=" << log_manager_->initialized_segments() << std::endl;
         out << "storage_wal_initialization_ns=" << log_manager_->initialization_ns() << std::endl;
         out << "storage_log_pageid_update_time_sec=" << log_pageid_update_total_sec << std::endl;
