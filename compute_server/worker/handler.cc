@@ -675,6 +675,10 @@ void Handler::GenThreads(std::string bench_name) {
     if (!value.exists()) return fallback;
     return value.is_int64() ? static_cast<double>(value.get_int64()) : value.get_double();
   };
+  if (affinity::workload && client_conf.get("friend_local_ratio").exists()) {
+    affinity::local_ratio = number_or("friend_local_ratio", -1);
+    CHECK(affinity::local_ratio >= 0 && affinity::local_ratio <= 1);
+  }
   benchmark_stats::runtime.Configure(client_conf.get("benchmark_run_mode").get_str("count"),
       number_or("benchmark_run_seconds", 60), number_or("benchmark_prewarm_seconds", 10));
   auto compute_nodes = json_config.get("remote_compute_nodes");
@@ -819,14 +823,40 @@ void Handler::GenThreads(std::string bench_name) {
       const auto theta = cfg.get("zipf_theta");
       affinity::ranks.Configure(size, theta.is_int64() ? theta.get_int64() : theta.get_double());
     }
-    if (affinity_ratio > 0) affinity::graph.Build(size, affinity_ratio, seed);
+    if (affinity::local_ratio >= 0) {
+      CHECK(!ycsb_client || !ycsb_client->fixedWriters());
+      affinity::home = machine_id;
+      auto bind = [&](affinity::AnchorPartitions& partitions, int table, int count, int first = 0) {
+        partitions.owner.resize(count);
+        for (int n = 0; n < machine_num; ++n) {
+          const auto& keys = global_meta_man->GetNodeKeys(table, n);
+          CHECK(!keys.empty()) << "Friend sampling requires keys on node " << n << " table " << table;
+          if (smallbank_client && table == 1) CHECK_GE(keys.size(), 2u);
+          partitions.keys.push_back(&keys);
+          for (auto key : keys) partitions.owner.at(key - first) = n;
+        }
+      };
+      if (tpcc_client) {
+        bind(affinity::primary, int(TPCCTableType::kWarehouseTable), tpcc_client->num_warehouse, 1);
+        bind(affinity::items, int(TPCCTableType::kItemTable), size, 1);
+      } else {
+        bind(affinity::primary, 0, size);
+        if (smallbank_client) bind(affinity::checking, 1, size);
+      }
+    }
+    // SmallBank transfers address checking accounts. TPC-C links items, not warehouses.
+    const auto& domain = smallbank_client ? affinity::checking
+                       : tpcc_client ? affinity::items : affinity::primary;
+    if (affinity_ratio > 0) affinity::graph.Build(size, affinity_ratio, seed, domain.owner);
     if (ycsb_client && ycsb_client->fixedWriters() && affinity_ratio > 0) {
       affinity::owner.resize(size);
       for (int n = 0; n < machine_num; ++n)
         for (auto id : global_meta_man->GetNodeKeys(0, n)) affinity::owner[id] = n;
     }
     std::cout << "Friend graph size=" << size << " ratio=" << affinity_ratio << " seed=" << seed
-              << " sampling=" << (ycsb_client && ycsb_client->fixedWriters() ? "fixed-writers" : "global") << std::endl;
+              << " sampling=" << (ycsb_client && ycsb_client->fixedWriters() ? "fixed-writers"
+                                  : affinity::local_ratio >= 0 ? "partition-friends" : "global")
+              << " local_ratio=" << affinity::local_ratio << std::endl;
   }
 
   auto reset_storage_stats = [&] {

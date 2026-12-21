@@ -4,14 +4,16 @@
 #include "workload/friend_graph.h"
 #include "smallbank/smallbank_txn.h"
 
-// Friends, anchors and fallback accounts all use the same logical account space.
-static uint64_t PickAccount(const SmallBank* bank, uint64_t* seed, int first = -1) {
+// Both transfers and amalgamations link checking accounts. The extra
+// savings row of an amalgamation can have a different page owner.
+static uint64_t PickAccount(const SmallBank* bank, uint64_t* seed,
+                            const affinity::AnchorPartitions& partitions, int first = -1) {
   auto draw = [&] { return FastRand(seed) / 4294967296.0; };
-  int id = affinity::PickId(first, bank->num_accounts_global, bank->num_hot_global, bank->tx_hot_rate, draw);
-  if (first < 0) return affinity::ReuseAnchor(id);
-  while (id == first)
-    id = affinity::PickId(-1, bank->num_accounts_global, bank->num_hot_global, bank->tx_hot_rate, draw);
-  return id;
+  if (first < 0)
+    return affinity::PickAnchor(bank->num_accounts_global, bank->num_hot_global,
+                                bank->tx_hot_rate, draw, partitions);
+  return affinity::PickId(first, bank->num_accounts_global, bank->num_hot_global,
+                          bank->tx_hot_rate, draw, partitions, true);
 }
 
 /******************** The original logic (Transaction) start ********************/
@@ -23,8 +25,8 @@ bool SmallBankDTX::TxAmalgamate(SmallBank* smallbank_client, uint64_t* seed, tx_
   // 生成账号
   uint64_t acct_id_0, acct_id_1;
   if (affinity::workload) {
-    acct_id_0 = PickAccount(smallbank_client, seed);
-    acct_id_1 = PickAccount(smallbank_client, seed, acct_id_0);
+    acct_id_0 = PickAccount(smallbank_client, seed, affinity::checking);
+    acct_id_1 = PickAccount(smallbank_client, seed, affinity::checking, acct_id_0);
   } else if (zipfans == nullptr){
     // 非 zipfans 模式，在此模式下，冷热分区，每个热页面的访问概率是一样的，每个冷页面的访问概率也是一样的，可以在 smallbank_config.json 里面设置 TX_HOT 来控制冷热页面访问的比例
     // 第一个账号 acct_id_0，是 saving 表的
@@ -115,7 +117,7 @@ bool SmallBankDTX::TxBalance(SmallBank* smallbank_client, uint64_t* seed, tx_id_
   /* Transaction parameters */
   uint64_t acct_id;
   if (affinity::workload) {
-    acct_id = PickAccount(smallbank_client, seed);
+    acct_id = PickAccount(smallbank_client, seed, affinity::primary);
   } else if (zip_fans == nullptr){
     // 只在 saving 表
     smallbank_client->get_account(seed, &acct_id, dtx, is_partitioned,dtx->compute_server->get_node()->getNodeID() , 0);
@@ -170,7 +172,7 @@ bool SmallBankDTX::TxDepositChecking(SmallBank* smallbank_client, uint64_t* seed
   /* Transaction parameters */
   uint64_t acct_id;
   if (affinity::workload) {
-    acct_id = PickAccount(smallbank_client, seed);
+    acct_id = PickAccount(smallbank_client, seed, affinity::checking);
   } else if (zip_fans == nullptr){
     // checking 表账号
     smallbank_client->get_account(seed, &acct_id, dtx, is_partitioned,dtx->compute_server->get_node()->getNodeID() , 1);
@@ -223,8 +225,8 @@ bool SmallBankDTX::TxSendPayment(SmallBank* smallbank_client, uint64_t* seed, tx
   /* Transaction parameters: send money from acct_id_0 to acct_id_1 */
   uint64_t acct_id_0, acct_id_1;
   if (affinity::workload) {
-    acct_id_0 = PickAccount(smallbank_client, seed);
-    acct_id_1 = PickAccount(smallbank_client, seed, acct_id_0);
+    acct_id_0 = PickAccount(smallbank_client, seed, affinity::checking);
+    acct_id_1 = PickAccount(smallbank_client, seed, affinity::checking, acct_id_0);
   } else if (zip_fans == nullptr){
     smallbank_client->get_account(seed , &acct_id_0 , dtx , is_partitioned , dtx->compute_server->getNodeID() , 1);
     do {
@@ -301,7 +303,7 @@ bool SmallBankDTX::TxTransactSaving(SmallBank* smallbank_client, uint64_t* seed,
 
   uint64_t acct_id;
   if (affinity::workload) {
-    acct_id = PickAccount(smallbank_client, seed);
+    acct_id = PickAccount(smallbank_client, seed, affinity::primary);
   } else if (zip_fans == nullptr){
     smallbank_client->get_account(seed, &acct_id,dtx, is_partitioned,dtx->compute_server->get_node()->getNodeID() , 0);
   }else{
@@ -356,7 +358,7 @@ bool SmallBankDTX::TxWriteCheck(SmallBank* smallbank_client, uint64_t* seed, tx_
   /* Transaction parameters */
   uint64_t acct_id;
   if (affinity::workload) {
-    acct_id = PickAccount(smallbank_client, seed);
+    acct_id = PickAccount(smallbank_client, seed, affinity::primary);
   } else if (zip_fans == nullptr){
     smallbank_client->get_account(seed, &acct_id, dtx, is_partitioned,dtx->compute_server->get_node()->getNodeID() , 0);
   }else{

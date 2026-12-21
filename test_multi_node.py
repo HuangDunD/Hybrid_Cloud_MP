@@ -59,7 +59,8 @@ bench_names = ['ycsb']
 thread_num = 8
 # YCSB 按每笔事务的操作数分配读写，SmallBank 按事务类型分配读写。
 write_txn_ratios = [0.6]
-local_ratios = [0.5]  # 仅普通负载，*-friend 按全局逻辑 ID 生成事务。
+local_ratios = [0.5]  # 普通负载
+friend_local_ratios = [0.5]  # 首个对象和每个未选好友的位置独立选择本地或其他分区。
 use_zipfian = True
 zipfian_theta = [0.6]
 # *-friend uses MP-Router's Fig. 6 settings, independently of the ID reuse window.
@@ -217,7 +218,8 @@ def run_settings():
                 storage_final_replay='snapshot',
                 storage_prewarm_replay='overlap' if use_isolated_workspace else 'drain',
                 modes=modes, bench_names=bench_names, thread_num=thread_num,
-                local_ratios=local_ratios, write_txn_ratios=write_txn_ratios,
+                local_ratios=local_ratios, friend_local_ratios=friend_local_ratios,
+                write_txn_ratios=write_txn_ratios,
                 use_zipfian=use_zipfian, zipfian_theta=zipfian_theta, tx_hot_list=tx_hot_list,
                 id_reuse_probs=id_reuse_probs, id_reuse_window_size=id_reuse_window_size,
                 friend_zipfian_theta=friend_zipfian_theta, affinity_txn_ratios=affinity_txn_ratios,
@@ -450,6 +452,7 @@ def case_configs(configs, case, mode, node):
     local['txn_system'] = {'eager': 0, 'lazy': 1, '2pc': 2, '2pc-cornus': 2,
                            '2pc-cornus-opt': 2, 'single': 3, 'mix': 4, 'hybrid': 4}[mode]
     local['hybrid_enabled'] = mode == 'hybrid'
+    local.pop('friend_local_ratio', None)
     set_commit_variant(compute, mode)
     for key in ('run_mode', 'run_seconds', 'prewarm_seconds'):
         local['benchmark_' + key] = case[key]
@@ -463,6 +466,8 @@ def case_configs(configs, case, mode, node):
     if case['workload'] in FRIEND_WORKLOADS:
         local['affinity_txn_ratio'] = case['affinity_txn_ratio']
         local['friend_seed'] = case['friend_seed']
+        if case['local_ratio'] is not None:
+            local['friend_local_ratio'] = case['local_ratio']
         if case.get('friend_anchor_reuse_prob') is not None:
             local.update({key: case[key] for key in ANCHOR_FIELDS})
         if bench in ID_REUSE_WORKLOADS:
@@ -1296,8 +1301,9 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
         reuse_window = case.get('id_reuse_window_size', config.get('id_reuse_window_size', 64))
     current_attempt_num = case['attempts']
     thread_num = case['threads']
-    locality = {} if bench_name in FRIEND_WORKLOADS else {
-        'local_ratio': case['local_ratio'], 'local_txn_ratio': case['local_ratio']}
+    locality = {} if case['local_ratio'] is None else {'local_ratio': case['local_ratio']}
+    if bench_name not in FRIEND_WORKLOADS:
+        locality['local_txn_ratio'] = case['local_ratio']
     use_zipfian = case['access_pattern'] == 'theta'
     pattern_value = case['pattern_value']
     write_txn_ratio = case['write_txn_ratio']
@@ -1593,7 +1599,7 @@ class BenchmarkPlan:
     def case_name(case):
         value = lambda key: format(case[key], 'g')
         name = f"case_{case['case_id']:03d}-{case['workload'].lower()}-t{case['threads']}-{case['access_pattern']}{value('pattern_value')}"
-        if case['local_ratio'] is not None:  # Includes saved Friend plans from before global sampling.
+        if case['local_ratio'] is not None:
             name += f"-lr{value('local_ratio')}"
         name += f"-wr{value('write_txn_ratio')}-mix_thres{value('hybrid_skew_threshold')}-topn{case['hot_key_top_n']}"
         if case.get('id_reuse_prob') is not None:
@@ -1690,8 +1696,14 @@ class BenchmarkPlan:
         use_anchors = any(anchors)
         if use_anchors and not set(FRIEND_WORKLOADS).intersection(settings['bench_names']):
             raise ValueError('Anchor reuse only applies to *-friend workloads')
-        if use_anchors and 'ycsb-friend' in settings['bench_names'] and settings['config']['ycsb_config.json']['ycsb'].get('write_owner_count'):
-            raise ValueError('Anchor reuse requires YCSB write_owner_count=0')
+        # Plans saved before the Friend locality sweep sampled globally.
+        local = settings.get('friend_local_ratios')
+        friend_localities = [None] if local is None else list(dict.fromkeys(local))
+        if not friend_localities or any(p is not None and not 0 <= p <= 1 for p in friend_localities):
+            raise ValueError('friend_local_ratios must contain probabilities between 0 and 1')
+        if ('ycsb-friend' in settings['bench_names'] and (use_anchors or local is not None)
+                and settings['config']['ycsb_config.json']['ycsb'].get('write_owner_count')):
+            raise ValueError('Friend locality and anchor reuse require YCSB write_owner_count=0')
         window_setting = settings.get('id_reuse_window_size')
         if window_setting is not None and (type(window_setting) is not int or window_setting < 1):
             raise ValueError('id_reuse_window_size must be a positive integer')
@@ -1702,7 +1714,7 @@ class BenchmarkPlan:
                 raise ValueError('id_reuse_prob only applies to YCSB and SmallBank')
         for bench in settings['bench_names']:
             friend = bench in FRIEND_WORKLOADS
-            localities = [None] if friend else settings['local_ratios']
+            localities = friend_localities if friend else settings['local_ratios']
             ratios = settings.get('affinity_txn_ratios', affinity_txn_ratios) if friend else [None]
             patterns = settings.get('friend_zipfian_theta', friend_zipfian_theta) if friend and settings['use_zipfian'] else values
             probs = [None]
@@ -1721,7 +1733,7 @@ class BenchmarkPlan:
                     anchors if friend else [None]):
                 case = dict(case_id=len(cases) + 1, workload=bench, threads=settings['thread_num'],
                             nodes=node_count, attempts=settings['attempts'][base_workload(bench)],
-                            local_ratio=None if friend else float(local),
+                            local_ratio=None if local is None else float(local),
                             access_pattern=pattern, pattern_value=float(value), id_reuse_prob=prob,
                             id_reuse_window_size=window, affinity_txn_ratio=ratio,
                             friend_seed=settings.get('friend_seed', friend_seed) if friend else None,
@@ -1872,6 +1884,12 @@ def parse_options(argv=None):
     parser.add_argument('--smallbank-accounts', type=int, help='account count for SmallBank and smallbank-friend')
     parser.add_argument('--affinity-txn-ratios', '--affinity-txn-ratio', type=float, nargs='+',
                         help='*-friend probabilities (default 0.8, Fig. 6: 0 0.2 0.4 0.6 0.8 1)')
+    locality = parser.add_mutually_exclusive_group()
+    locality.add_argument('--friend-local-ratios', '--friend-local-ratio', type=float, nargs='+',
+                          help='Home probabilities for independent anchor and non-friend draws '
+                               '(default 0.5, 0 draws exclusively from other nodes)')
+    locality.add_argument('--friend-global-anchors', action='store_true',
+                          help='use the historical global anchor distribution and city graph')
     parser.add_argument('--friend-seed', type=int, help='shared graph seed for *-friend (default 42)')
     parser.add_argument('--friend-anchor-reuse-probs', type=float, nargs='+',
                         help='probabilities of choosing a recent first ID in *-friend (default 0)')
@@ -2016,7 +2034,7 @@ def main(argv=None):
         current['reuse_wal_files'] = True
     if args.smallbank_accounts is not None:
         current['config']['smallbank_config.json']['smallbank']['num_accounts'] = args.smallbank_accounts
-    for name in ('affinity_txn_ratios', 'friend_seed', 'friend_zipfian_theta', 'thread_num',
+    for name in ('affinity_txn_ratios', 'friend_local_ratios', 'friend_seed', 'friend_zipfian_theta', 'thread_num',
                  'friend_anchor_reuse_probs', 'friend_anchor_reuse_window_size', 'write_txn_ratios'):
         if getattr(args, name) is not None:
             current[name] = getattr(args, name)
@@ -2034,6 +2052,8 @@ def main(argv=None):
         current['bench_names'] = list(dict.fromkeys(args.workloads))
     if all(name in FRIEND_WORKLOADS for name in current['bench_names']):
         current.pop('local_ratios', None)
+    if args.friend_global_anchors or not set(FRIEND_WORKLOADS).intersection(current['bench_names']):
+        current.pop('friend_local_ratios', None)
     for name in ('run_mode', 'run_seconds'):
         value = getattr(args, name)
         if value is not None:

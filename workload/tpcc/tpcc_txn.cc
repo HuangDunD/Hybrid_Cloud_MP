@@ -65,16 +65,25 @@ bool TxNewOrder(TPCC* tpcc_client, FastRandom* random_generator, tx_id_t tx_id, 
     for (int i = 0; i < num_items; i++) {
         int related = -1;
         if (i && affinity::graph.enabled()) {
-            related = affinity::graph.Pick(first_item - 1, [&] { return rng.NextUniform(); }, [&](int id) {
+            related = affinity::PickFriend(first_item - 1, [&] { return rng.NextUniform(); }, [&](int id) {
                 return std::find(local_item_ids, local_item_ids + num_local_stocks, id + 1) == local_item_ids + num_local_stocks &&
                        std::find(remote_item_ids, remote_item_ids + num_remote_stocks, id + 1) == remote_item_ids + num_remote_stocks;
-            });
+            }, affinity::items);
         }
-        int64_t item_id = related >= 0 ? related + 1 : tpcc_client->GetItemId(rng);
-        if (i == 0) {
-            if (affinity::workload) item_id = affinity::ReuseAnchor(item_id);
-            first_item = item_id;
+        int64_t item_id;
+        if (related >= 0) {
+            item_id = related + 1;
+        } else if (affinity::local_ratio >= 0) {
+            const auto& items = affinity::items;
+            int target = items.Choose(i == 0);
+            const auto& keys = *items.keys[target];
+            item_id = keys[tpcc_client->PickKeyNumber(rng, 0, int(keys.size()) - 1)];
+            if (!i) item_id = 1 + affinity::ReuseAnchor(item_id - 1, &items, target);
+        } else {
+            item_id = tpcc_client->GetItemId(rng);
+            if (!i && affinity::workload) item_id = affinity::ReuseAnchor(item_id);
         }
+        if (!i) first_item = item_id;
         // MP-Router draws a different supplier on 1% of lines, independent of node ownership.
         if (tpcc_client->num_warehouse == 1 ||
             (affinity::workload ? tpcc_client->RandomNumber(rng, 1, 100) != 1 : is_partitioned)) {

@@ -107,8 +107,9 @@ private:
 
     int Pick(bool local, int anchor, bool interval = false) {
         if (affinity::workload) {
-            int id = affinity::PickId(anchor, size, HOT_KEY_TOP_N, hot_percent, [&] { return Next() / 4294967296.0; });
-            return anchor < 0 ? affinity::ReuseAnchor(id) : id;
+            auto draw = [&] { return Next() / 4294967296.0; };
+            if (anchor < 0) return affinity::PickAnchor(size, HOT_KEY_TOP_N, hot_percent, draw);
+            return affinity::PickId(anchor, size, HOT_KEY_TOP_N, hot_percent, draw);
         }
         const int node = local ? home : int(Next()%ComputeNodeCount);
         const bool restrict_range = local && interval;

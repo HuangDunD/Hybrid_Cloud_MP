@@ -642,7 +642,11 @@ public:
     // pick a number between [start, end)
     ALWAYS_INLINE
     unsigned PickWarehouseId(FastRandom& r, unsigned start, unsigned end, const DTX* dtx = nullptr, bool is_partitioned = true, node_id_t gen_node_id = -1) {
-        if (affinity::workload && dtx) return PickKeyNumber(r, start, end);
+        if (affinity::workload && dtx) {
+            if (affinity::local_ratio < 0) return PickKeyNumber(r, start, end);
+            const auto& ids = *affinity::primary.keys[affinity::primary.Choose()];
+            return ids[WarehouseOffset(r, ids.size())];
+        }
         if (dtx && UseWarehouseOwners(dtx->compute_server)) {
             CHECK(start == 1 && end == num_warehouse);
             const auto* meta = dtx->compute_server->get_node()->getMetaManager();

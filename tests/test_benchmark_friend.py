@@ -24,8 +24,8 @@ class FriendPlanTest(unittest.TestCase):
             self.assertEqual([c['affinity_txn_ratio'] for c in cases[:6]], [0, .2, .4, .6, .8, 1])
             for case in cases:
                 self.assertEqual(case['pattern_value'], .8)
-                self.assertIsNone(case['local_ratio'])
-                self.assertNotIn('-lr', case['directory'])
+                self.assertEqual(case['local_ratio'], .5)
+                self.assertIn('-lr0.5', case['directory'])
                 self.assertIn(f"-aff{case['affinity_txn_ratio']:g}-seed7", case['directory'])
                 self.assertIsNone(case['id_reuse_prob'])
                 base = bench.base_workload(case['workload'])
@@ -37,17 +37,18 @@ class FriendPlanTest(unittest.TestCase):
                     local = files['compute_node_config.json']['local_compute_node']
                     self.assertEqual(local['affinity_txn_ratio'], case['affinity_txn_ratio'])
                     self.assertEqual(local['friend_seed'], 7)
+                    self.assertEqual(local['friend_local_ratio'], .5)
                     config = files[base + '_config.json'][base]
                     self.assertEqual(config['zipf_theta'], .8)
                     if base in bench.ID_REUSE_WORKLOADS:
                         self.assertEqual(config['id_reuse_prob'], 0)
 
-    def test_locality_sweep_only_applies_to_regular_workloads(self):
+    def test_locality_sweeps_are_independent(self):
         settings = dict(bench.run_settings(), bench_names=['ycsb', 'ycsb-friend'],
                         local_ratios=[0, .5, 1], write_txn_ratios=[.9], id_reuse_probs=[0],
-                        affinity_txn_ratios=[0, .8], thread_num=8, friend_zipfian_theta=[.95])
+                        friend_local_ratios=[0, .9], affinity_txn_ratios=[0, .8], thread_num=8, friend_zipfian_theta=[.95])
         cases = bench.plan.generate(settings, 3)
-        self.assertEqual([c['local_ratio'] for c in cases], [0, .5, 1, None, None])
+        self.assertEqual([c['local_ratio'] for c in cases], [0, .5, 1, 0, 0, .9, .9])
         self.assertEqual(bench.compute_args(cases[1], 'lazy', 2), 'ycsb lazy 8 0.9 0.5 2')
         self.assertEqual(bench.compute_args(cases[-1], 'lazy', 2), 'ycsb lazy 8 0.9 2')
         with tempfile.TemporaryDirectory() as tmp:
@@ -59,6 +60,27 @@ class FriendPlanTest(unittest.TestCase):
             self.assertIn('-lr0.1-', old['directory'])
             bench.plan.write_plan(tmp, [old])
             self.assertEqual(bench.plan.read_plan(tmp), [old])
+
+    def test_friend_locality_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'plan'
+            bench.main(['--plan-only', '--result-dir', str(root), '--workloads', 'ycsb-friend',
+                        '--friend-local-ratios', '.9', '.5', '.1', '.5'])
+            self.assertEqual([c['local_ratio'] for c in bench.plan.read_plan(root)], [.9, .5, .1])
+            legacy = Path(tmp) / 'global'
+            bench.main(['--plan-only', '--result-dir', str(legacy), '--workloads', 'ycsb-friend',
+                        '--friend-global-anchors'])
+            self.assertIsNone(bench.plan.read_plan(legacy)[0]['local_ratio'])
+        settings = dict(bench.run_settings(), bench_names=['ycsb-friend'])
+        settings.pop('friend_local_ratios')
+        old = bench.plan.generate(settings, 3)[0]
+        self.assertIsNone(old['local_ratio'])
+        self.assertNotIn('-lr', old['directory'])
+        files = bench.case_configs(settings['config'], old, 'lazy', 0)
+        self.assertNotIn('friend_local_ratio', files['compute_node_config.json']['local_compute_node'])
+        for ratios in ([], [-.1], [1.1], [float('nan')]):
+            with self.assertRaises(ValueError):
+                bench.plan.generate(dict(settings, friend_local_ratios=ratios), 3)
 
     def test_smallbank_experiment_scale_and_skew(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -100,7 +122,7 @@ class FriendPlanTest(unittest.TestCase):
                 p = case['friend_anchor_reuse_prob']
                 self.assertEqual(case['pattern_value'], .95)
                 self.assertEqual(case['write_txn_ratio'], .9)
-                self.assertIsNone(case['local_ratio'])
+                self.assertEqual(case['local_ratio'], .5)
                 self.assertIsNone(case['id_reuse_prob'])
                 self.assertTrue(case['directory'].endswith(f'-aff0.9-seed42-anchor{p}-win64'))
                 for mode in case['modes']:
@@ -152,5 +174,7 @@ class FriendPlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.plan.generate(dict(settings, bench_names=['ycsb']), 3)
         settings['config']['ycsb_config.json']['ycsb']['write_owner_count'] = 2
+        with self.assertRaisesRegex(ValueError, 'write_owner_count'):
+            bench.plan.generate(dict(settings, friend_local_ratios=[0], friend_anchor_reuse_probs=[0]), 3)
         with self.assertRaisesRegex(ValueError, 'write_owner_count'):
             bench.plan.generate(settings, 3)

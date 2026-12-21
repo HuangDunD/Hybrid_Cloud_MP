@@ -26,7 +26,7 @@ class IdReuseWindow {
         return true;
     }
 
-    // Friend anchors are sampled without a partition filter.
+    // Global Friend anchors use the entire window.
     bool SelectAny(double probability, itemkey_t& id) {
         if (ids_.empty() || FastRand(&seed_) / 4294967296.0 >= probability) return false;
         id = ids_[FastRand(&seed_) % ids_.size()];

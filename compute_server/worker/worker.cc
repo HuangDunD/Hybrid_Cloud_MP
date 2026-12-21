@@ -754,6 +754,8 @@ static bool BeginBenchmarkAttempt(DTX* dtx) {
   runtime.paused.fetch_add(1);
   while (runtime.phase.load() == benchmark_stats::Runtime::Prewarm) usleep(1000);
   dtx->ResetBenchmarkStats();
+  affinity::partition_draws = affinity::local_draws = 0;
+  affinity::follow = {};
   if (affinity::anchor_reuse_prob > 0) affinity::anchors.ResetCounts();
   stat_attempted_tx_total = 0; stat_committed_tx_total = 0;
   std::fill_n(thread_local_try_times, total_try_times.size(), 0);
@@ -767,6 +769,9 @@ static bool BeginBenchmarkAttempt(DTX* dtx) {
 
 // Counts refer to generated transaction attempts in the measurement window.
 static std::atomic<uint64_t> oltp_local{0}, oltp_business_misses{0}, oltp_checksum{0};
+static std::atomic<uint64_t> friend_fallback_draws{0}, friend_fallback_local{0};
+static std::atomic<uint64_t> friend_edge_draws{0}, friend_cross_partition{0};
+static std::atomic<uint64_t> friend_partition_draws{0}, friend_local_draws{0};
 static std::atomic<uint64_t> friend_anchor_draws{0}, friend_anchor_reused{0}, friend_anchor_seen{0};
 static std::atomic<uint64_t> oltp_no_writer{0}, oltp_one_writer{0}, oltp_multi_writer{0};
 
@@ -1295,6 +1300,7 @@ void run_thread(thread_params* params,
   // Guarantee that each thread has a global different initial seed
   seed = (bench_name == "ycsb" || bench_name == "smallbank" || oltp::Enabled(bench_name))
       ? WorkerRandomSeed(params, 0) : 0xdeadbeef + thread_gid;
+  if (affinity::workload) affinity::locality_seed = WorkerRandomSeed(params, 3);
   if (affinity::anchor_reuse_prob > 0)
       affinity::anchors = affinity::AnchorHistory{IdReuseWindow(WorkerRandomSeed(params, 2))};
   {
@@ -1359,6 +1365,14 @@ void run_thread(thread_params* params,
         RunKeyWorkload(0, generator.get());
       } else {
         LOG(FATAL) << "Unsupported benchmark: " << bench_name;
+      }
+      if (affinity::local_ratio >= 0) {
+        friend_partition_draws += affinity::partition_draws;
+        friend_local_draws += affinity::local_draws;
+        friend_fallback_draws += affinity::follow.fallbacks;
+        friend_fallback_local += affinity::follow.local;
+        friend_edge_draws += affinity::follow.friends;
+        friend_cross_partition += affinity::follow.cross_partition;
       }
       if (affinity::anchor_reuse_prob > 0) {
         friend_anchor_draws += affinity::anchors.draws;
