@@ -27,8 +27,11 @@ void LogManager::ResetBenchmarkStats() {
         if (entry.second->segments) entry.second->segments->ResetBenchmarkStats();
 }
 
-void LogManager::InitializeStreams(int node_count, uint64_t startup_cache_bytes) {
-    for (int node = 0; node < node_count; ++node) {
+void LogManager::InitializeStreams(int node_count, uint64_t startup_cache_bytes, bool reverse_order) {
+    for (int position = 0; position < node_count; ++position) {
+        // Change only the initial allocation order. Keep the producer and file IDs intact.
+        const int node = reverse_order ? node_count - 1 - position : position;
+        LOG(INFO) << "WAL initialization position=" << position << " stream=" << node;
         auto& stream = GetStream(node);
         if (stream.segments) stream.segments->Preallocate(preallocate_bytes_, startup_cache_bytes);
     }

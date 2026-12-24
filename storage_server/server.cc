@@ -549,7 +549,8 @@ int main(int argc, char* argv[]) {
       const auto cache = local_node.get("wal_startup_cache_size").get_size_bytes();
       CHECK_LT(cache, std::ldexp(1.0, 64));
       LOG(INFO) << "Benchmark WAL startup cache per stream (bytes, 0 disables hints): " << cache;
-      log_manager->InitializeStreams(compute_node_num, static_cast<uint64_t>(cache));
+      const bool reverse_order = local_node.get("benchmark_reverse_wal_order").get_bool(false);
+      log_manager->InitializeStreams(compute_node_num, static_cast<uint64_t>(cache), reverse_order);
       const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now() - start + claim_time).count();
       if (reuse_wal) CHECK(log_replay->DurableOffsets().empty());

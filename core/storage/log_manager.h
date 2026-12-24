@@ -20,7 +20,8 @@ public:
     ~LogManager();
     // Prepare current + next segments, optionally more capacity per stream,
     // before storage accepts benchmark RPCs.
-    void InitializeStreams(int node_count, uint64_t startup_cache_bytes = 0);
+    void InitializeStreams(int node_count, uint64_t startup_cache_bytes = 0,
+                           bool reverse_order = false);
     // Quiesce all append streams at a benchmark phase boundary. This preserves
     // each stream offset and closes its active descriptor without deleting WAL.
     void IsolateBenchmarkPhase();
