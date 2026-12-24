@@ -27,7 +27,8 @@ public:
     FixCostTable Calibrate(const WorkloadIndex&, const FixedRules&, uint64_t rule_version,
                            const std::string& protocol, std::ostream& legacy,
                            std::ostream& access_report, std::ostream& commit_report,
-                           bool calibration_home = false, uint64_t min_home_samples = 1) const;
+                           bool calibration_home = false, uint64_t min_home_samples = 1,
+                           const FixCostTable* previous = nullptr, uint32_t feedback_min_samples = 100) const;
     Plan SearchPlan(const FixedRules& candidates, const FixCostTable&, size_t limit, size_t group_size,
                     size_t beam_width, std::ostream& diagnostics, const FusionWindow* check = nullptr,
                     double min_page_gain_us = 0) const;

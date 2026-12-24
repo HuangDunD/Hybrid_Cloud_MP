@@ -50,7 +50,7 @@ message PageCost {
 message Window {
     uint64 hybrid_collect_epoch_id = 1;
     uint64 rule_version = 2;
-    string phase = 3; // baseline, calibration, optimized for phase diagnostics
+    string phase = 3; // baseline, calibration, optional feedback, optimized
 }
 message Ack { bool ok = 1; string error = 2; }
 message ReadRequest {
@@ -120,6 +120,8 @@ message OptimizeRequest {
     bool calibration_grouped_pages = 20; // Select co-written groups first and fill the remaining budget by heat.
     uint32 calibration_group_percent = 21; // 1..100 for grouped sampling. Zero preserves the 48% default.
     double min_page_gain_us = 22; // Per-attempt page net gain required before joint search.
+    uint32 feedback_seconds = 23; // 0 keeps the original three windows.
+    uint32 feedback_min_samples = 24; // Minimum observations per repriced bucket.
 }
 message OptimizeReply {
     bool complete = 1;

@@ -38,6 +38,7 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
     if (!request->baseline_seconds() || !request->calibration_seconds() || !request->evaluation_seconds() ||
         request->baseline_seconds() > 3600 || request->calibration_seconds() > 3600 || request->evaluation_seconds() > 3600 ||
         !std::isfinite(request->random_fraction()) || request->random_fraction() <= 0 || request->random_fraction() > 1 ||
+        request->feedback_seconds() > 3600 || (request->feedback_seconds() && !request->feedback_min_samples()) ||
         !std::isfinite(request->min_page_gain_us()) || request->min_page_gain_us() < 0 ||
         (request->calibration_home() && !request->min_home_samples()) ||
         group_percent > 100 || (request->calibration_group_percent() && !request->calibration_grouped_pages()) ||
@@ -59,6 +60,8 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         std::ofstream parameters(directory / "request.json");
         parameters << "{\"baseline_seconds\":" << request->baseline_seconds()
             << ",\"calibration_seconds\":" << request->calibration_seconds()
+            << ",\"feedback_seconds\":" << request->feedback_seconds()
+            << ",\"feedback_min_samples\":" << request->feedback_min_samples()
             << ",\"evaluation_seconds\":" << request->evaluation_seconds()
             << ",\"random_fraction\":" << request->random_fraction() << ",\"seed\":" << request->seed()
             << ",\"calibration_hot_pages\":" << (request->calibration_hot_pages() ? "true" : "false")
@@ -165,33 +168,59 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         access.close(); commits.close();
         if (!access || !commits) throw std::runtime_error("cannot save cost model tables");
         costs.close();
-        std::ofstream search(directory / "search.tsv");
-        const Optimizer::FusionWindow check{*calibration, sampled};
-        const auto search_start = Clock::now();
-        const auto plan = optimizer.SearchPlan(candidates, table, search_pages, request->group_size(),
-            request->beam_width(), search, request->validate_fusion() ? &check : nullptr,
-            request->min_page_gain_us());
-        const auto search_end = Clock::now();
-        search.close();
-        if (!costs || !search) throw std::runtime_error("cannot save calibration/search diagnostics");
+        if (!costs) throw std::runtime_error("cannot save calibration diagnostics");
+        const bool feedback = request->feedback_seconds() != 0;
+        std::optional<Optimizer::FusionWindow> check;
+        if (request->validate_fusion()) check.emplace(Optimizer::FusionWindow{*calibration, sampled});
+        else calibration.reset();
+        auto search = [&](const char* filename, double& seconds) {
+            std::ofstream out(directory / filename);
+            const auto start = Clock::now();
+            auto plan = optimizer.SearchPlan(candidates, table, search_pages, request->group_size(),
+                request->beam_width(), out, check ? &*check : nullptr, request->min_page_gain_us());
+            seconds = std::chrono::duration<double>(Clock::now() - start).count();
+            out.close();
+            if (!out) throw std::runtime_error("cannot save search diagnostics");
+            return plan;
+        };
+        auto evaluate = [&](const Optimizer::Plan& plan, const char* phase, uint32_t seconds) {
+            admissions_paused = true; // Resume every node even if only a subset acknowledged.
+            for (auto action : {PhaseBoundaryRequest::PAUSE_ADMISSIONS, PhaseBoundaryRequest::WAIT_IDLE,
+                                PhaseBoundaryRequest::ISOLATE_STORAGE}) {
+                const auto error = PhaseBoundary(action);
+                if (!error.empty()) throw std::runtime_error(error);
+            }
+            publish(rules_for(plan.rules, ++version), phase);
+            const auto error = PhaseBoundary(PhaseBoundaryRequest::RESUME_ADMISSIONS);
+            if (!error.empty()) throw std::runtime_error(error);
+            admissions_paused = false;
+            return collect(phase, seconds, version);
+        };
+        double first = 0, second = 0, feedback_elapsed = 0;
+        auto plan = search(feedback ? "initial_search.tsv" : "search.tsv", first);
+        if (feedback) {
+            const auto start = Clock::now();
+            auto pilot = evaluate(plan, "feedback", request->feedback_seconds());
+            std::ofstream prices(directory / "feedback_costs.tsv");
+            std::ofstream visits(directory / "feedback_access.tsv"), paths(directory / "feedback_commit.tsv");
+            table = optimizer.Calibrate(*pilot, plan.rules, version, request->protocol(), prices, visits, paths,
+                                        false, 1, &table, request->feedback_min_samples());
+            prices.close(); visits.close(); paths.close();
+            if (!prices || !visits || !paths) throw std::runtime_error("cannot save feedback costs");
+            if (table.home_from_feedback) reply->set_home_cost_source("feedback");
+            plan = search("search.tsv", second);
+            feedback_elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+        }
+        check.reset();
+        calibration.reset();
         std::ofstream timing(directory / "optimization_timing.tsv");
-        timing << "sampling_seconds\tsearch_seconds\n" << std::setprecision(12)
+        timing << "sampling_seconds\tsearch_seconds\tfirst_search_seconds\tsecond_search_seconds\tfeedback_elapsed_seconds\n"
+               << std::setprecision(12)
                << std::chrono::duration<double>(sampling_end - sampling_start).count() << '\t'
-               << std::chrono::duration<double>(search_end - search_start).count() << '\n';
+               << first + second << '\t' << first << '\t' << second << '\t' << feedback_elapsed << '\n';
         timing.close();
         if (!timing) throw std::runtime_error("cannot save optimization timing");
-        auto boundary_error = PhaseBoundary(PhaseBoundaryRequest::PAUSE_ADMISSIONS);
-        if (!boundary_error.empty()) throw std::runtime_error(boundary_error);
-        admissions_paused = true;
-        boundary_error = PhaseBoundary(PhaseBoundaryRequest::WAIT_IDLE);
-        if (!boundary_error.empty()) throw std::runtime_error(boundary_error);
-        boundary_error = PhaseBoundary(PhaseBoundaryRequest::ISOLATE_STORAGE);
-        if (!boundary_error.empty()) throw std::runtime_error(boundary_error);
-        publish(rules_for(plan.rules, ++version), "optimized");
-        boundary_error = PhaseBoundary(PhaseBoundaryRequest::RESUME_ADMISSIONS);
-        if (!boundary_error.empty()) throw std::runtime_error(boundary_error);
-        admissions_paused = false;
-        collect("optimized", request->evaluation_seconds(), version);
+        evaluate(plan, "optimized", request->evaluation_seconds());
         reply->set_sampled_pages(sampled.size()); reply->set_selected_pages(plan.rules.size());
         reply->set_rule_version(version); reply->set_estimated_saved_ns(plan.estimated_saved_ns);
         std::ofstream complete(directory / "complete"); complete << version << '\n'; complete.close();

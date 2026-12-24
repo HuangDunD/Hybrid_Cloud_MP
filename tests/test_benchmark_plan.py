@@ -268,6 +268,14 @@ class HybridCalibrationTest(unittest.TestCase):
             self.assertTrue(original['exclude_storage_fetch'])
             self.assertTrue(original['fix_all_page_keys'])
             self.assertNotIn('validate_fusion', original)
+            feedback, feedback_id = plan('--feedback-seconds', '10', '--feedback-min-samples', '100')
+            self.assertEqual(feedback, dict(original, feedback_seconds=10, feedback_min_samples=100))
+            self.assertNotEqual(feedback_id, old_id)
+            for args in (['--feedback-seconds', '0'], ['--feedback-seconds', '3601'],
+                         ['--feedback-min-samples', '100'],
+                         ['--feedback-seconds', '10', '--feedback-min-samples', '0']):
+                with self.assertRaises(SystemExit):
+                    bench.parse_options(args)
             checked, checked_id = plan('--validate-fusion')
             self.assertEqual(checked, dict(original, validate_fusion=True))
             self.assertNotEqual(checked_id, old_id)

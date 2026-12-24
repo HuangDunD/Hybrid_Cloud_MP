@@ -466,8 +466,8 @@ struct PhaseDiagnostics {
     }
 };
 
-inline constexpr const char* phase_diagnostic_names[] = {"baseline", "calibration", "optimized"};
-inline std::array<PhaseDiagnostics, 3> phase_diagnostics;
+inline constexpr const char* phase_diagnostic_names[] = {"baseline", "calibration", "optimized", "feedback"};
+inline std::array<PhaseDiagnostics, std::size(phase_diagnostic_names)> phase_diagnostics;
 inline std::atomic<int> active_phase_diagnostics{-1};
 
 inline void ObservePhaseNamedTiming(const LogWaitRow* row, uint64_t elapsed_ns) {

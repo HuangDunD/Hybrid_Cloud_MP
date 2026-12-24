@@ -53,6 +53,8 @@ public:
             hybrid_request_.set_protocol(local_compute.get("two_pc_variant").get_str("2pc-cornus"));
             hybrid_request_.set_baseline_seconds(options.get("baseline_seconds").get_uint64(5));
             hybrid_request_.set_calibration_seconds(options.get("calibration_seconds").get_uint64(5));
+            hybrid_request_.set_feedback_seconds(options.get("feedback_seconds").get_uint64(0));
+            hybrid_request_.set_feedback_min_samples(options.get("feedback_min_samples").get_uint64(100));
             hybrid_request_.set_evaluation_seconds(options.get("evaluation_seconds").get_uint64(5));
             hybrid_request_.set_exclude_storage_fetch(options.get("exclude_storage_fetch").get_bool(true));
             hybrid_request_.set_fix_all_page_keys(options.get("fix_all_page_keys").get_bool(true));

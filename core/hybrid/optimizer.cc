@@ -342,8 +342,12 @@ RuleSet Optimizer::Keys(const FixedRules& pages, uint64_t version, const std::st
 FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedRules& pages,
         uint64_t version, const std::string& protocol, std::ostream& legacy,
         std::ostream& access_report, std::ostream& commit_report,
-        bool calibration_home, uint64_t min_home_samples) const {
-    FixCostTable result;
+        bool calibration_home, uint64_t min_home_samples,
+        const FixCostTable* previous, uint32_t feedback_min_samples) const {
+    if (previous && (!feedback_min_samples || previous->distributed_protocol != protocol))
+        throw std::invalid_argument("invalid feedback threshold or protocol");
+    // Start from the first round. A rare or absent bucket keeps its prior price.
+    FixCostTable result = previous ? *previous : FixCostTable{};
     result.distributed_protocol = protocol;
     legacy << "kind\ttable\tpage\thome\ttarget\twrite\tcount\tmean_ns\n" << std::setprecision(15);
     access_report << "route\toperation\tcount\ttotal_us\tus_per_call"
@@ -372,13 +376,13 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
         const auto& sample = samples[remote][write];
         access_report << (remote ? "remote" : "local") << '\t' << (write ? "write" : "read")
                       << '\t' << sample.count << '\t' << sample.ns / 1e3 << '\t';
-        if (sample.count) {
-            result.access_ns[remote][write] = sample.Mean();
-            access_report << *result.access_ns[remote][write] / 1e3;
+        const bool update = sample.count && (!previous || sample.count >= feedback_min_samples);
+        if (update) result.access_ns[remote][write] = sample.Mean();
+        if (sample.count) access_report << sample.Mean() / 1e3;
+        else access_report << "N/A";
+        if (const auto price = result.access_ns[remote][write]) {
             legacy << (remote ? "remote_access" : "local_access") << "\t-1\t-1\t-1\t-1\t"
-                   << write << '\t' << sample.count << '\t' << sample.Mean() << '\n';
-        } else {
-            access_report << "N/A";
+                   << write << '\t' << (update ? sample.count : 0) << '\t' << *price << '\n';
         }
         const auto& fetched = storage[remote][write];
         const auto raw = sample.ns + (exclude_storage_fetch_ ? fetched.ns : 0);
@@ -386,6 +390,7 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
     }
     std::map<FixCostTable::CommitKey, Sample> chosen;
     for (bool fixed : {false, true}) {
+        if (previous && !fixed) continue; // Fusion totals are unchanged.
         const auto& index = fixed ? calibration : baseline_;
         std::map<FixCostTable::CommitKey, Sample> commits;
         for (const auto& entry : index.Transactions()) {
@@ -401,12 +406,21 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
                 result.baseline_home_count = sample.count;
                 result.baseline_home_ns = sample.Mean();
             }
-            commit_report << (fixed ? "calibration" : "baseline") << '\t' << protocol << '\t'
+            commit_report << (previous ? "feedback" : fixed ? "calibration" : "baseline") << '\t' << protocol << '\t'
                           << path.first << '\t' << path.second << '\t' << sample.count << '\t'
                           << sample.ns / 1e3 << '\t' << sample.Mean() / 1e3 << '\n';
             // Keep both raw windows in the report. Override only the Home-only
             // bucket when enough complete, successful samples were collected.
-            if (fixed == (path.first > size_t(path.second))) {
+            if (previous) {
+                // An empty pilot supplies no observations of a non-empty plan.
+                if (!pages.empty() && path.first && sample.count >= feedback_min_samples) {
+                    chosen[path] = sample;
+                    if (path == FixCostTable::CommitKey{1, true}) {
+                        result.home_from_calibration = false;
+                        result.home_from_feedback = true;
+                    }
+                }
+            } else if (fixed == (path.first > size_t(path.second))) {
                 chosen[path] = sample;
             } else if (fixed && calibration_home && path.first == 1 && path.second &&
                        sample.count >= min_home_samples) {
@@ -415,10 +429,10 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
             }
         }
     }
-    for (const auto& [path, sample] : chosen) {
-        result.commit_ns[path] = sample.Mean();
+    for (const auto& [path, sample] : chosen) result.commit_ns[path] = sample.Mean();
+    for (const auto& [path, mean] : result.commit_ns) {
         legacy << "commit\t-1\t-1\t" << path.second << '\t' << path.first << "\t-1\t"
-               << sample.count << '\t' << sample.Mean() << '\n';
+               << (chosen.count(path) ? chosen.at(path).count : 0) << '\t' << mean << '\n';
     }
     return result;
 }
@@ -430,6 +444,9 @@ Optimizer::Plan Optimizer::SearchPlan(const FixedRules& candidates, const FixCos
     FixedRules usable;
     const auto attempts = std::max<size_t>(1, baseline_.Transactions().size());
     const double min_page_gain_ns = min_page_gain_us * 1000.0 * attempts;
+    // The pilot's Home offset is common to the entire plan. Keep it in the
+    // final replay, but do not charge every candidate for all Home commits.
+    const double shared = costs.home_from_feedback ? costs.HomeShiftNs() : 0;
     out << "kind\ttable\tpage\ttarget\texecution_saved_ns\tcommit_added_ns\tnet_saved_ns\treason\n";
     std::vector<std::pair<double, Page>> seeds;
     for (const auto& [page, target] : candidates) {
@@ -441,7 +458,7 @@ Optimizer::Plan Optimizer::SearchPlan(const FixedRules& candidates, const FixCos
         for (const auto& missing : e.missing_costs) out << ' ' << missing;
         out << '\n';
         const bool below_threshold = min_page_gain_us > 0 &&
-            (!e.net_saved_ns || *e.net_saved_ns < min_page_gain_ns);
+            (!e.net_saved_ns || *e.net_saved_ns + shared < min_page_gain_ns);
         if (!e.error.empty() || !e.execution_saved_ns || below_threshold) continue;
         seeds.emplace_back(-*e.execution_saved_ns, page);
     }

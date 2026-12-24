@@ -56,11 +56,15 @@ def window_rates(directory, phase, node_count=None):
 def phase_rates(path):
     directory = path if (path / 'phases.tsv').is_file() else path / 'hybrid'
     request = directory / 'request.json'
-    count = json.loads(request.read_text(encoding='utf-8-sig')).get('node_count') if request.is_file() else None
+    settings = json.loads(request.read_text(encoding='utf-8-sig')) if request.is_file() else {}
+    count = settings.get('node_count')
     with (directory / 'phases.tsv').open(encoding='utf-8-sig', newline='') as stream:
         phases = list(csv.DictReader(stream, delimiter='\t'))
-    if [p['phase'] for p in phases] != ['baseline', 'calibration', 'optimized']:
-        raise ValueError(f'{directory} expected three completed Hybrid phases')
+    expected = ['baseline', 'calibration']
+    if settings.get('feedback_seconds'):
+        expected.append('feedback')
+    if [p['phase'] for p in phases] != expected + ['optimized']:
+        raise ValueError(f'{directory} missing or unexpected Hybrid phase')
     for phase in phases:
         nodes = list(window_rates(directory / phase['phase'], phase, count))
         target = float(phase['seconds'])

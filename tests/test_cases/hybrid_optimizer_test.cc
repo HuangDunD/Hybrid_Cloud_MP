@@ -507,6 +507,29 @@ int main() {
         };
         const auto original = prices();
         const auto adjusted = prices(true, 2);
+        auto prior = original;
+        prior.access_ns[1][1] = 15;
+        prior.access_ns[0][0] = 3;
+        prior.commit_ns[{2, true}] = 105;
+        std::ostringstream pilot_log;
+        if (opt.Search(f.targets, prior, 1, 1, 8, pilot_log) != f.targets)
+            throw std::runtime_error("unexpected pilot selection");
+        const auto sparse = prices(false, 1, &prior, 2);
+        if (!sparse.home_from_feedback || sparse.HomeShiftNs() != 50 ||
+            sparse.commit_ns.at({2, true}) != 105 || sparse.access_ns[1][1] != 15 ||
+            sparse.access_ns[0][0] != 3 || sparse.baseline_home_count != 1)
+            throw std::runtime_error("feedback must retain sparse buckets and the original baseline");
+        const auto refreshed = prices(false, 1, &prior, 1);
+        if (refreshed.commit_ns.at({2, true}) != 170 || refreshed.access_ns[1][1] != 10 ||
+            !opt.Search(f.targets, refreshed, 1, 1, 8, pilot_log).empty() ||
+            prior.commit_ns.at({2, true}) != 105)
+            throw std::runtime_error("feedback reprice should remove an expensive remote write");
+        std::ostringstream empty_log;
+        const auto empty = opt.Calibrate(calibration, {}, 2, "2pc-cornus", empty_log,
+                                         empty_log, empty_log, false, 1, &prior, 1);
+        if (empty.home_from_feedback || empty.commit_ns != prior.commit_ns ||
+            empty.access_ns[1][1] != prior.access_ns[1][1])
+            throw std::runtime_error("empty pilot changed fixed prices");
         if (original.commit_ns.at({1, true}) != 100 ||
             prices(true, 3).commit_ns != original.commit_ns ||
             adjusted.commit_ns.at({1, true}) != 150)
@@ -573,6 +596,18 @@ int main() {
         if (evaluator.EvaluateFixNewPage({0, 1}, 0, {}, f.costs).net_saved_ns != -20 ||
             evaluator.EvaluateFixNewPage({0, 2}, 0, {{{0, 1}, 0}}, f.costs).commit_added_ns != 0)
             throw std::runtime_error("window shift must be charged only once");
+        // At 30 ns per attempt, both pages pass the local 60 ns cutoff and
+        // together cover the 100 ns Home shift. At 36 ns only page 1 passes.
+        f.costs.home_from_calibration = false;
+        f.costs.home_from_feedback = true;
+        std::ostringstream log;
+        auto feedback_plan = [&](double threshold_us) {
+            return Optimizer(f.index).SearchPlan(f.targets, f.costs, 2, 1, 8, log, nullptr, threshold_us);
+        };
+        const auto accepted = feedback_plan(0.030);
+        if (accepted.rules != f.targets || accepted.estimated_saved_ns != 50 ||
+            !feedback_plan(0.036).rules.empty())
+            throw std::runtime_error("feedback threshold charged the shared Home shift per page");
     }
     {
         // A 30 ns fall at Home outweighs a 20 ns remote premium.

@@ -47,6 +47,22 @@ class WindowRatesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(phase_rates(self.root))
 
+    def test_feedback_requires_a_separate_complete_window(self):
+        (self.root / 'request.json').write_text('{"node_count": 2, "feedback_seconds": 2}')
+        with self.assertRaises(ValueError):
+            list(phase_rates(self.root))
+        feedback = self.root / 'feedback'
+        feedback.mkdir()
+        (feedback / 'nodes.tsv').write_text(self.nodes)
+        (feedback / 'transactions.tsv').write_text(self.txns)
+        path = self.root / 'phases.tsv'
+        rows = path.read_text().splitlines()
+        rows.insert(-1, rows[-1].replace('optimized', 'feedback'))
+        path.write_text('\n'.join(rows) + '\n')
+        rates = list(phase_rates(self.root))
+        self.assertEqual([r['phase'] for r in rates], ['baseline', 'calibration', 'feedback', 'optimized'])
+        self.assertEqual(rates[-1]['sum_node_window_tps'], 2)
+
     def test_reject_mixed_or_truncated_transaction_logs(self):
         for data in (self.txns.replace('44', '55', 1), self.txns.replace('23', '22', 1),
                      self.txns.replace('23\t0', '23\t2', 1), self.txns.replace('\t1\t44', '\t0\t44', 1),

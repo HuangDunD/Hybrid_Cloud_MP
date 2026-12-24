@@ -21,12 +21,13 @@ struct FixCostTable {
     std::map<CommitKey, double> commit_ns;
     std::string distributed_protocol;
     bool home_from_calibration = false;
+    bool home_from_feedback = false;
     // Complete successful Home writers in the Fusion window, including
     // transactions that will never touch a candidate page.
     uint64_t baseline_home_count = 0;
     double baseline_home_ns = 0;
     double HomeShiftNs() const {
-        if (!home_from_calibration || !baseline_home_count) return 0;
+        if ((!home_from_calibration && !home_from_feedback) || !baseline_home_count) return 0;
         return baseline_home_count * (commit_ns.at({1, true}) - baseline_home_ns);
     }
 };

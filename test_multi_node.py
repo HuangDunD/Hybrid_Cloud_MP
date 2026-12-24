@@ -1428,7 +1428,7 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     combo_dir = str(plan.result_path(result_dir, case, mode))
     if mode == 'hybrid':
         options = settings['config']['compute_node_config.json']['hybrid_pipeline']
-        minimum = sum(options[k] for k in ('baseline_seconds', 'calibration_seconds', 'evaluation_seconds')) + 5
+        minimum = sum(options[k] for k in ('baseline_seconds', 'calibration_seconds', 'evaluation_seconds')) + options.get('feedback_seconds', 0) + 5
         if case['run_mode'] != 'time' or case['run_seconds'] < minimum:
             raise ValueError(f'Hybrid requires time mode and run_seconds >= {minimum}; allow extra time for search')
     build_dir = remote_build_dir
@@ -2196,6 +2196,10 @@ def parse_options(argv=None):
                         help='duration of the Hybrid all-Fusion baseline (1..3600)')
     parser.add_argument('--calibration-seconds', type=int,
                         help='duration of Hybrid fixed-page calibration (1..3600)')
+    parser.add_argument('--feedback-seconds', type=int,
+                        help='pilot the first Hybrid plan for 1..3600 seconds, then recalibrate and search once more')
+    parser.add_argument('--feedback-min-samples', type=int,
+                        help='minimum pilot samples to replace each cost (default 100)')
     parser.add_argument('--evaluation-seconds', type=int,
                         help='duration of Hybrid measurement after the optimized rules are published (1..3600)')
     parser.add_argument('--exclude-storage-fetch', action=argparse.BooleanOptionalAction,
@@ -2266,10 +2270,13 @@ def parse_options(argv=None):
             parser.error('--calibration-group-percent requires grouped calibration and a value in [1, 100]')
     if args.search_pages is not None and not 1 <= args.search_pages <= 8192:
         parser.error('--search-pages must be in [1, 8192]')
-    for phase in ('baseline', 'calibration', 'evaluation'):
+    for phase in ('baseline', 'calibration', 'feedback', 'evaluation'):
         seconds = getattr(args, phase + '_seconds')
         if seconds is not None and not 1 <= seconds <= 3600:
             parser.error(f'--{phase}-seconds must be in [1, 3600]')
+    if args.feedback_min_samples is not None and (
+            not args.feedback_seconds or not 1 <= args.feedback_min_samples < 2**32):
+        parser.error('--feedback-min-samples requires --feedback-seconds and a positive 32-bit integer')
     if args.random_fraction is not None and not 0 < args.random_fraction <= 1:
         parser.error('--random-fraction must be in (0, 1]')
     if args.min_home_samples is not None and not 1 <= args.min_home_samples < 2**64:
@@ -2279,7 +2286,7 @@ def parse_options(argv=None):
 
 def apply_calibration_options(options, args):
     for key in ('candidate_pages', 'calibration_group_percent', 'search_pages',
-                'baseline_seconds', 'calibration_seconds', 'evaluation_seconds',
+                'baseline_seconds', 'calibration_seconds', 'feedback_seconds', 'feedback_min_samples', 'evaluation_seconds',
                 'exclude_storage_fetch', 'fix_all_page_keys', 'validate_fusion'):
         value = getattr(args, key)
         if value is not None:
