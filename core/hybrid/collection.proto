@@ -86,6 +86,7 @@ message PhaseBoundaryRequest {
         WAIT_IDLE = 1;
         RESUME_ADMISSIONS = 2;
         ISOLATE_STORAGE = 3;
+        FINISH_TRAINING = 4;
     }
     Action action = 1;
 }
@@ -122,6 +123,7 @@ message OptimizeRequest {
     double min_page_gain_us = 22; // Per-attempt page net gain required before joint search.
     uint32 feedback_seconds = 23; // 0 keeps the original three windows.
     uint32 feedback_min_samples = 24; // Minimum observations per repriced bucket.
+    bool train_only = 25; // Export the final rules without an evaluation window.
 }
 message OptimizeReply {
     bool complete = 1;
@@ -132,6 +134,8 @@ message OptimizeReply {
     uint64 rule_version = 6;
     double estimated_saved_ns = 7;
     string home_cost_source = 8;
+    uint32 selected_keys = 9;
+    double training_seconds = 10;
 }
 message CollectRequest {
     uint32 seconds = 1;

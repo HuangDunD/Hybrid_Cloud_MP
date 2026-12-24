@@ -34,6 +34,9 @@ struct Runtime {
     uint64_t prewarm_attempts = 0, prewarm_commits = 0;
     std::atomic<unsigned> ready{0};
     std::atomic<uint64_t> start_ns{0}, last_finish_ns{0};
+    // For rule generation only, run_seconds is a timeout. The coordinator
+    // closes admissions after exporting the rules, including between windows.
+    std::atomic<uint64_t> training_end_ns{0};
     std::atomic<uint64_t> attempts{0}, commits{0}, aborts{0};
     std::atomic<uint64_t> window_attempts{0}, window_commits{0}, window_aborts{0};
     // Hybrid pauses admissions while the storage layer checkpoints the end of
@@ -47,9 +50,15 @@ struct Runtime {
         if (!(prewarm >= 0 && prewarm <= 86400))
             throw std::invalid_argument("Invalid benchmark prewarm time");
         timed = mode == "time"; run_seconds = seconds; prewarm_seconds = prewarm;
+        training_end_ns = 0;
         phase = prewarm > 0 ? Prewarm : Measure;
     }
-    uint64_t Deadline() const { return start_ns.load() + static_cast<uint64_t>((phase.load() == Prewarm ? prewarm_seconds : run_seconds) * 1e9); }
+    uint64_t Deadline() const {
+        const bool warming = phase.load() == Prewarm;
+        const auto limit = start_ns.load() + static_cast<uint64_t>((warming ? prewarm_seconds : run_seconds) * 1e9);
+        const auto end = training_end_ns.load(std::memory_order_relaxed);
+        return end && !warming ? std::min(end, limit) : limit;
+    }
     void Start(uint64_t now = NowNs()) { start_ns.store(now); }
     bool WithinWindow(uint64_t now) const { return (!timed && phase.load() != Prewarm) || now < Deadline(); }
     bool TryStart(uint64_t local_attempts, uint64_t limit, uint64_t now = NowNs()) {
@@ -79,6 +88,8 @@ struct Runtime {
     void ResumeAdmissions() { admissions_paused.store(false, std::memory_order_release); }
     void Stop() { end_ns = std::max(last_finish_ns.load(), timed ? Deadline() : start_ns.load()); }
     double MeasuredSeconds() const {
+        if (timed && training_end_ns.load())
+            return static_cast<double>(std::max(Deadline(), start_ns.load()) - start_ns.load()) / 1e9;
         return timed ? run_seconds : static_cast<double>(end_ns - start_ns.load()) / 1e9;
     }
     void Dump(std::ostream& out) const {

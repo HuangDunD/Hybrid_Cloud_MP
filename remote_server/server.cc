@@ -38,7 +38,9 @@ public:
         }
         hybrid_collection_ = std::make_unique<hybrid::CollectionCoordinatorImpl>(compute_node_ips_, compute_node_ports_);
         const auto local_compute = compute_config.get("local_compute_node");
-        hybrid_enabled_ = local_compute.get("hybrid_enabled").get_bool(false);
+        const auto options = compute_config.get("hybrid_pipeline");
+        hybrid_enabled_ = local_compute.get("hybrid_enabled").get_bool(false) &&
+                          !options.get("load_rules").get_bool(false);
         if (local_compute.get("txn_system").get_int64(-1) == 2) {
             auto seconds = local_compute.get("page_cost_collect_seconds").get_int64(10);
             CHECK_GE(seconds, 0);
@@ -49,7 +51,7 @@ public:
         has_prewarm_ = (prewarm.is_int64() ? double(prewarm.get_int64()) : prewarm.get_double(10)) > 0;
         if (hybrid_enabled_) {
             std::remove("hybrid_reply.json");
-            const auto options = compute_config.get("hybrid_pipeline");
+            hybrid_request_.set_train_only(options.get("train_only").get_bool(false));
             hybrid_request_.set_protocol(local_compute.get("two_pc_variant").get_str("2pc-cornus"));
             hybrid_request_.set_baseline_seconds(options.get("baseline_seconds").get_uint64(5));
             hybrid_request_.set_calibration_seconds(options.get("calibration_seconds").get_uint64(5));
@@ -139,6 +141,13 @@ public:
             }
             hybrid::OptimizeReply reply;
             hybrid_collection_->Optimize(hybrid_request_, reply);
+            if (hybrid_request_.train_only()) {
+                const auto error = hybrid_collection_->PhaseBoundary(hybrid::PhaseBoundaryRequest::FINISH_TRAINING);
+                if (!error.empty()) {
+                    reply.set_complete(false);
+                    reply.set_error(reply.error() + " failed to stop training: " + error);
+                }
+            }
             google::protobuf::util::JsonPrintOptions options;
             options.preserve_proto_field_names = true;
             std::string result;

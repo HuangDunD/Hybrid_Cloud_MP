@@ -52,11 +52,17 @@ Collector::Admission Collector::WaitBegin(uint64_t deadline_ns) {
     const auto deadline = Clock::time_point(std::chrono::duration_cast<Clock::duration>(
         std::chrono::nanoseconds(deadline_ns)));
     std::unique_lock<std::mutex> lock(mutex_);
-    if (!opened_.wait_until(lock, deadline, [this] { return Active() != 0; })) return {};
+    if (!opened_.wait_until(lock, deadline, [this] { return training_finished_ || Active() != 0; })
+        || training_finished_) return {};
     const auto now = NowNs();
     if (now >= deadline_ns) return {};
     ++pending_;
     return {id_, rule_version_, now};
+}
+void Collector::FinishTraining() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    training_finished_ = true;
+    opened_.notify_all();
 }
 uint64_t TransactionObservation::ReserveUntil(uint64_t deadline_ns) {
     if (Active() || Reserved()) throw std::logic_error("transaction already admitted");

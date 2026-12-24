@@ -33,7 +33,7 @@
 
 三个方案的 PPS 预热都读取产品清单和所有对应的库存记录，不扣库存。库存记录只加入读集，不获取行写锁，不创建更新版本。预热结束后继续使用相同的页缓存，正式订单流从各线程的测量种子开始。首次正式写入可能需要升级预热留下的共享权限。
 
-按时间运行的 PPS Hybrid 只在三个采集窗口内发起新订单。工作线程先在采集器中登记，再生成订单和获取快照。关窗后已登记的订单继续完成，后续订单等下一次开窗。导出、搜索、发布规则和第三阶段结束后的等待期间，节点仍可处理 RPC 和刷新日志。外层计时需要容纳三个阶段和全部统计导出，否则驱动会报采集不完整。比较时只使用第三阶段各节点实际测量窗口内的成功 TPS。
+默认连续运行的 PPS Hybrid 只在采集窗口内发起新订单。工作线程先在采集器中登记，再生成订单和获取快照。关窗后已登记的订单继续完成，后续订单等下一次开窗。导出、搜索、发布规则和最后阶段结束后的等待期间，节点仍可处理 RPC 和刷新日志。外层计时需要容纳全部窗口和统计导出，否则驱动会报采集不完整。比较时只使用最后一个 `optimized` 窗口的成功 TPS。
 
 核验时，逐节点比较 `result.txt` 的 `benchmark_window_attempts` 和三个阶段的事务尝试数之和。使用独立初始化的 WAL 时，预热结束后 `storage/storage_timing_stats.txt` 的 `storage_wal_start_offset_nodeN` 应为零。第三阶段后不再发起订单，全部在途事务及日志排空后的 `storage_wal_end_offset_nodeN` 是对应流持久化到的字节位置，含帧头，不含预分配的空白空间。应分别与各流的缓存阈值比较。
 
@@ -51,9 +51,31 @@ python3 test_multi_node.py --plan-only --workloads pps --pps-products 300 1500 6
   --result-dir result/pps-hybrid
 ```
 
-执行时用 `python3 test_multi_node.py --resume-result-dir result/pps-base` 和对应的 Hybrid 目录。每次独立运行新建 WAL，关闭 `--reuse-wal-files`。Hybrid 三个阶段共用该轮 WAL。若从已有运行目录恢复，切勿混用旧数据、不同产品清单或不同布局。
+执行时去掉 `--plan-only`，并将 `--result-dir` 改成新目录。每次独立运行新建 WAL，关闭 `--reuse-wal-files`。连续运行的 Hybrid 各阶段共用该轮 WAL。
 
 源代码中 `tests/test_benchmark_pps.py` 检查计划和请求，CMake 目标 `pps_order_test` 检查产品分布、预热隔离和采样。
+
+## 分两次运行 Hybrid
+
+第一次只生成规则。下面沿用一次 T0 实验的配置。将 `result/old-t0` 换成包含原始 `config.json` 的结果目录。`--pps-from-plan` 只取 PPS 清单、规模、种子和读写配置。历史 T0 与 T100 都有 6000 个模板、种子 42、每笔 14 写 10 读，实际清单不同。普通 PPS 可以把第一条命令的 `--pps-from-plan result/old-t0` 换为 `--workloads pps --pps-products 6000`。
+
+```bash
+python3 test_multi_node.py --pps-from-plan result/old-t0 --threads 8 \
+  --hybrid-train-only --baseline-seconds 20 --calibration-seconds 20 \
+  --feedback-seconds 10 --feedback-min-samples 100 --run-seconds 240 \
+  --calibration-pages grouped --calibration-group-percent 95 \
+  --candidate-pages 5000 --search-pages 8192 --min-page-gain-us 0.1 \
+  --result-dir result/train
+
+python3 test_multi_node.py --pps-from-plan result/train --threads 8 \
+  --hybrid-rules result/train --modes hybrid lazy 2pc-cornus \
+  --run-seconds 20 --result-dir result/measure
+```
+
+- 第一次的 240 秒是超时上限。采样 20 秒、标定 20 秒、试跑 10 秒，加上导出和两次搜索，完成后立即退出。省略两个 `--feedback-*` 参数即可跳过试跑。此例 `calibration_hot_pages=true`、`calibration_home=false`，组大小和束宽均为 8。生成总耗时和搜索耗时分别见 `training.csv` 的 `training_seconds` 和 `search_seconds`，均不含启动和事务预热。
+- 每个用例生成 `result/train/<用例>/hybrid/hybrid_rules.json`。`pages` 每行按表号、页号、目标节点排列，`keys` 每行按表号、键、目标节点排列。第二次可传这个文件，或传整次生成结果目录按负载匹配。驱动核对文件摘要、协议、节点数和负载，将规则存入本次计划后分发。各节点在事务预热前核对页面和键。旧实验的裸 TSV 缺少这些校验信息。
+- 第二次为每个方案重启服务并独立初始化 WAL，禁止 `--reuse-wal-files`。按当前默认值先预热 10 秒，再计时 20 秒。Hybrid 直接执行保存的规则。例如节点 0 的事务访问页 1 和页 2，页 1 固定到节点 2，页 2 未固定，则页 1 交给节点 2 执行，页 2 按 Lazy 处理。合法的零页规则让整笔事务走 Lazy。
+- 正式成功 TPS 看 `result/measure/comparison.csv` 的 `sum_node_window_tps`。加载模式跳过采集和搜索。每个节点在 `result.txt` 中记录加载的版本和键数，驱动会拒绝版本或键数不符、完全没有事务尝试的结果。分开启动能隔离前序负载，操作系统仍可能回收 WAL 文件缓存。
 
 ## 可控外采实验
 

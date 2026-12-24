@@ -2,6 +2,7 @@
 #include "hybrid/search_groups.h"
 #include "hybrid/page_rules.h"
 #include "hybrid/rules.h"
+#include "hybrid/saved_rules.h"
 #include "hybrid/phase_stats.h"
 #include "hybrid/collection.h"
 #include "dtx/benchmark_stats.h"
@@ -154,9 +155,69 @@ void CheckMinimumPageGain() {
     if (retained.rules != f.targets)
         throw std::runtime_error("minimum page gain filtered a qualifying page");
 }
+void CheckSavedRules() {
+    const std::vector<uint64_t> keys{0, 3, 6};
+    const auto lookup = [&](int table, int page) {
+        return table == 0 && page == 1 ? &keys : nullptr;
+    };
+    auto load = [&](const std::string& rows, uint64_t version = 42) {
+        const auto input = JsonConfig::load(
+            R"({"format":"hybrid-rules-v1","version":42,"node_count":3,"protocol":"2pc-cornus",)" + rows + "}", "test");
+        return ReadSavedRules(input, "2pc-cornus", 3, version, lookup);
+    };
+    const std::string empty = R"("fix_all_page_keys":true,"selected_pages":0,"selected_keys":0,"pages":[],"keys":[])";
+    const std::string page = R"("selected_pages":1,"pages":[[0,1,2]],)";
+    RuleStore store;
+    store.Install(load(empty));
+    const auto t0 = store.Snapshot();
+    if (!t0->Empty() || t0->version != 42 || t0->Executor(0, 3, 1) != 1)
+        throw std::runtime_error("empty saved rules lost their version or home routing");
+    store.Install(load(page + R"("fix_all_page_keys":true,"selected_keys":3,"keys":[[0,0,2],[0,3,2],[0,6,2]])"));
+    auto routes = store.Snapshot();
+    if (routes->Size() != 3 || routes->Executor(0, 3, 1) != 2 ||
+        routes->Executor(0, 9, 1) != 1 || !t0->Empty())
+        throw std::runtime_error("saved page routes are incorrect");
+    const std::string partial = R"("selected_keys":1,"keys":[[0,0,2]])";
+    if (load(page + R"("fix_all_page_keys":false,)" + partial).keys_size() != 1)
+        throw std::runtime_error("lost observed-key rules");
+    auto reject = [&](const std::string& text, uint64_t version = 42) {
+        try { load(text, version); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted incorrect saved rules");
+    };
+    reject(empty, 43);
+    reject(page + R"("fix_all_page_keys":true,)" + partial);
+    reject(page + R"("fix_all_page_keys":false,"selected_keys":2,"keys":[[0,3,2],[0,3,2]])");
+    reject(page + R"("fix_all_page_keys":false,"selected_keys":1,"keys":[[0,3,3]])");
+    reject(page + R"("fix_all_page_keys":false,"selected_keys":1,"keys":[[0,3,0]])");
+    reject(page + R"("fix_all_page_keys":false,"selected_keys":1,"keys":[[0,7,2]])");
+
+    Collector collector;
+    const auto before = NowNs();
+    std::thread stop([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        collector.FinishTraining();
+    });
+    const auto admission = collector.WaitBegin(before + 2000000000);
+    stop.join();
+    if (admission.epoch || NowNs() > before + 1000000000)
+        throw std::runtime_error("training did not release a waiting PPS worker");
+    benchmark_stats::Runtime runtime;
+    runtime.Configure("time", 420, 0);
+    runtime.Start(100);
+    runtime.training_end_ns = 40000000100;
+    runtime.Stop();
+    if (runtime.MeasuredSeconds() != 40 || runtime.TryStart(0, 0, 40000000101))
+        throw std::runtime_error("training counted the idle timeout");
+    runtime.Configure("time", 20, 0);
+    runtime.Start(100);
+    if (runtime.MeasuredSeconds() != 20 || !runtime.TryStart(0, 0, 101))
+        throw std::runtime_error("replay lost the normal measurement window");
+}
 } // namespace
 
 int main() {
+    CheckSavedRules();
     CheckSearchGroups();
     CheckMinimumPageGain();
     {

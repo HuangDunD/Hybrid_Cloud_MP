@@ -844,7 +844,8 @@ static void RunKeyWorkload(coro_id_t coro_id, oltp::Generator* generator){
         *ycsb_client->Handoff(), compute_server->getNodeID(), thread_local_id);
   }
 
-  const bool wait_for_window = orders && compute_server->HybridEnabled() && benchmark_stats::runtime.timed;
+  const bool wait_for_window = orders && compute_server->HybridEnabled() &&
+      !compute_server->HybridSaved() && benchmark_stats::runtime.timed;
   while(true){
     if (!BeginBenchmarkAttempt(dtx, wait_for_window)) {
       break;

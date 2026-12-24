@@ -63,7 +63,9 @@ def phase_rates(path):
     expected = ['baseline', 'calibration']
     if settings.get('feedback_seconds'):
         expected.append('feedback')
-    if [p['phase'] for p in phases] != expected + ['optimized']:
+    if not settings.get('train_only'):
+        expected.append('optimized')
+    if [p['phase'] for p in phases] != expected:
         raise ValueError(f'{directory} missing or unexpected Hybrid phase')
     for phase in phases:
         nodes = list(window_rates(directory / phase['phase'], phase, count))

@@ -35,7 +35,8 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
     const auto search_pages = request->search_pages() ? request->search_pages() : request->candidate_pages();
     const auto group_percent = request->calibration_group_percent() ?
         request->calibration_group_percent() : kDefaultCalibrationGroupPercent;
-    if (!request->baseline_seconds() || !request->calibration_seconds() || !request->evaluation_seconds() ||
+    if (!request->baseline_seconds() || !request->calibration_seconds() ||
+        (!request->train_only() && !request->evaluation_seconds()) ||
         request->baseline_seconds() > 3600 || request->calibration_seconds() > 3600 || request->evaluation_seconds() > 3600 ||
         !std::isfinite(request->random_fraction()) || request->random_fraction() <= 0 || request->random_fraction() > 1 ||
         request->feedback_seconds() > 3600 || (request->feedback_seconds() && !request->feedback_min_samples()) ||
@@ -48,6 +49,8 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         (request->protocol() != "2pc" && request->protocol() != "2pc-cornus" && request->protocol() != "2pc-cornus-opt")) {
         reply->set_error("invalid collection duration, sampling/search budget or commit protocol"); return;
     }
+    using Clock = std::chrono::steady_clock;
+    const auto training_start = Clock::now();
     uint64_t version = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const auto directory = std::filesystem::absolute("hybrid_optimization_" + std::to_string(version));
@@ -59,6 +62,7 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         std::filesystem::create_directory(directory);
         std::ofstream parameters(directory / "request.json");
         parameters << "{\"baseline_seconds\":" << request->baseline_seconds()
+            << ",\"train_only\":" << (request->train_only() ? "true" : "false")
             << ",\"calibration_seconds\":" << request->calibration_seconds()
             << ",\"feedback_seconds\":" << request->feedback_seconds()
             << ",\"feedback_min_samples\":" << request->feedback_min_samples()
@@ -80,18 +84,22 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
             << ",\"protocol\":\"" << request->protocol() << "\"}\n";
         parameters.close();
         if (!parameters) throw std::runtime_error("cannot save optimization parameters");
+        auto save_rules = [&](const RuleSet& rules, const std::string& phase) {
+            std::ofstream out(directory / (phase + "_rules.tsv"));
+            out << "version\ttable\tkey\ttarget\n";
+            for (const auto& key : rules.keys())
+                out << rules.version() << '\t' << key.table_id() << '\t' << key.key() << '\t' << key.target() << '\n';
+            out.close();
+            if (!out) throw std::runtime_error("cannot save Hybrid rules");
+            if (phase == "optimized") reply->set_selected_keys(rules.keys_size());
+        };
         auto publish = [&](const RuleSet& rules, const std::string& phase) {
             if (workload_finished_) throw std::runtime_error("workload ended before optimization completed");
             // Include a lost-ACK publication in error cleanup.
             published = true;
             const auto error = Publish(rules);
             if (!error.empty()) throw std::runtime_error(error);
-            std::ofstream out(directory / (phase + "_rules.tsv"));
-            out << "version\ttable\tkey\ttarget\n";
-            for (const auto& key : rules.keys())
-                out << rules.version() << '\t' << key.table_id() << '\t' << key.key() << '\t' << key.target() << '\n';
-            out.close();
-            if (!out) throw std::runtime_error("cannot save published rules");
+            save_rules(rules, phase);
         };
         std::ofstream phases(directory / "phases.tsv");
         phases << "phase\trule_version\tseconds\tattempts\tcommits\taborts\tcommit_rate\tmean_execute_ms\tmean_commit_ms"
@@ -145,7 +153,6 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
                 : optimizer.Keys(pages, rule_version, request->protocol());
         };
         const auto candidates = optimizer.Candidates();
-        using Clock = std::chrono::steady_clock;
         const auto sampling_start = Clock::now();
         FixedRules sampled;
         if (request->calibration_grouped_pages())
@@ -220,7 +227,19 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
                << first + second << '\t' << first << '\t' << second << '\t' << feedback_elapsed << '\n';
         timing.close();
         if (!timing) throw std::runtime_error("cannot save optimization timing");
-        evaluate(plan, "optimized", request->evaluation_seconds());
+        if (request->train_only()) {
+            save_rules(rules_for(plan.rules, ++version), "optimized");
+            std::ofstream pages(directory / "optimized_pages.tsv");
+            pages << "table\tpage\ttarget\n";
+            for (const auto& [page, target] : plan.rules)
+                pages << page.first << '\t' << page.second << '\t' << target << '\n';
+            pages.close();
+            if (!pages) throw std::runtime_error("cannot save Hybrid pages");
+            if (workload_finished_) throw std::runtime_error("workload ended before training completed");
+            reply->set_training_seconds(std::chrono::duration<double>(Clock::now() - training_start).count());
+        } else {
+            evaluate(plan, "optimized", request->evaluation_seconds());
+        }
         reply->set_sampled_pages(sampled.size()); reply->set_selected_pages(plan.rules.size());
         reply->set_rule_version(version); reply->set_estimated_saved_ns(plan.estimated_saved_ns);
         std::ofstream complete(directory / "complete"); complete << version << '\n'; complete.close();

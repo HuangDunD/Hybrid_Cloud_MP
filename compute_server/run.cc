@@ -182,6 +182,11 @@ int main(int argc, char* argv[]) {
                 result_file << "mvcc_finished_participants=" << g_compute_server->MvccFinishedCount() << '\n';
             }
             g_compute_server->page_cost_model_.Dump(result_file);
+            if (g_compute_server->HybridSaved()) {
+                const auto rules = g_compute_server->hybrid_rules_.Snapshot();
+                result_file << "hybrid_loaded_version=" << rules->version << '\n'
+                            << "hybrid_loaded_keys=" << rules->Size() << '\n';
+            }
             result_file << "page_cost_scope=hybrid_collection\n";
             if (SYSTEM_MODE == 1 || SYSTEM_MODE == 4) {
                 // Workers have crossed the finish barrier; unfinished holds stay open.

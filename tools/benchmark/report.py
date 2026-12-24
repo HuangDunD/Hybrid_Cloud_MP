@@ -1040,6 +1040,9 @@ def build_report(directory, metadata=None, *, on_mvcc_timing=None):
                 "run_mode", "run_seconds", "prewarm_seconds", "generate_log", "thread_num", "node_count", "local_ratio", "write_txn_ratio", "zipf_theta", "id_reuse_prob", "id_reuse_window_size", "affinity_txn_ratio", "friend_seed",
                 "friend_anchor_reuse_prob", "friend_anchor_reuse_window_size")}
     overview.update({k: v for k, v in settings.items() if k.startswith(("handoff_", "chat_", "tenant_"))})
+    if settings.get('hybrid_stage') == 'replay':
+        overview.update({k: settings[k] for k in ('hybrid_stage', 'rule_version', 'rules_sha256',
+                         'selected_pages', 'selected_keys', 'training_seconds', 'search_seconds', 'calibration_home')})
     overview.update(sum_node_window_tps=total(cluster, "benchmark_committed_tps"), attempts=attempts, commits=commits, abort_pct=divide(aborts, attempts, 100),
                     legacy_sum_worker_tps=total(cluster, "throughput"),
                     avg_completed_attempt_ms=divide(total(cluster, "stats_txn_total_ns"), measured, 1e-6),
@@ -1070,7 +1073,17 @@ def result_complete(directory, case, mode, run_fingerprint):
     if (data.get('status') != 'complete' or data.get('run_fingerprint') != run_fingerprint
             or data.get('case_fingerprint') != fingerprint(case) or data.get('system_name') != mode):
         return False
-    for name in ('summary_human.txt', 'summary_matrix.txt', 'stats.log'):
+    training = data.get('hybrid_stage') == 'train'
+    if training:
+        try:
+            rules = json.loads((directory / 'hybrid_rules.json').read_text())
+            if (not isinstance(rules, dict) or rules.pop('sha256', None) != data['rules_sha256']
+                    or fingerprint(rules) != data['rules_sha256']):
+                return False
+        except (OSError, ValueError, KeyError):
+            return False
+    required = ('stats.log',) if training else ('summary_human.txt', 'summary_matrix.txt', 'stats.log')
+    for name in required:
         p = directory / name
         if not p.is_file() or not p.stat().st_size:
             return False
@@ -1081,6 +1094,10 @@ def result_complete(directory, case, mode, run_fingerprint):
         if not runtime_log.is_file() or not runtime_log.stat().st_size:
             return False
         if attempts is None or commits is None or not 0 <= commits <= attempts:
+            return False
+        if data.get('hybrid_stage') == 'replay' and (
+                not attempts or node.get('hybrid_loaded_version') != data.get('rule_version')
+                or node.get('hybrid_loaded_keys') != data.get('selected_keys')):
             return False
         if case['run_mode'] == 'count' and attempts != case['threads'] * case['attempts']:
             return False
@@ -1094,7 +1111,10 @@ def result_complete(directory, case, mode, run_fingerprint):
         seconds = node.get('benchmark_measurement_seconds')
         if not number(seconds) or seconds <= 0:
             return False
-        if case['run_mode'] == 'time' and not math.isclose(seconds, case['run_seconds'], rel_tol=1e-5):
+        if training:
+            if not attempts or seconds > case['run_seconds'] * 1.00001:
+                return False
+        elif case['run_mode'] == 'time' and not math.isclose(seconds, case['run_seconds'], rel_tol=1e-5):
             return False
     return True
 
@@ -1122,7 +1142,7 @@ def write_comparison(root):
         rows.append(build_report(p)[1])
     if rows:
         out = io.StringIO()
-        writer = csv.DictWriter(out, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(out, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
         writer.writeheader()
         writer.writerows(rows)
         atomic_text(root / 'comparison.csv', out.getvalue())

@@ -2,6 +2,7 @@
 #include "workload/key_partition.h"
 #include "hybrid/collection_rpc.h"
 #include "hybrid/rules.h"
+#include "hybrid/saved_rules.h"
 #include "workload/tpcc/partition.h"
 #include "oltp/catalog.h"
 #include "undo/manager.h"
@@ -282,7 +283,9 @@ public:
     }
     hybrid::RuleStore hybrid_rules_;
     bool hybrid_enabled_ = false;
+    bool hybrid_saved_ = false, hybrid_train_only_ = false;
     bool HybridEnabled() const { return hybrid_enabled_; }
+    bool HybridSaved() const { return hybrid_saved_; }
 
     // MIX only defers home-executed rows. Delegated locks require explicit Release.
     bool UsesDeferredAbort() const { return SYSTEM_MODE == 1 || (SYSTEM_MODE == 4 && WORKLOAD_MODE != 4); }
@@ -347,6 +350,19 @@ public:
             hybrid_enabled_ = SYSTEM_MODE == 4 && local_compute_node.get("hybrid_enabled").get_bool(false);
             two_pc_variant_configured_ = TwoPCVariantConfigured(local_compute_node);
             two_pc_variant_ = ReadTwoPCVariant(local_compute_node, SYSTEM_MODE == 4);
+            if (hybrid_enabled_) {
+                const auto pipeline = json_config.get("hybrid_pipeline");
+                hybrid_saved_ = pipeline.get("load_rules").get_bool(false);
+                hybrid_train_only_ = pipeline.get("train_only").get_bool(false);
+                CHECK(!(hybrid_saved_ && hybrid_train_only_));
+                if (hybrid_saved_) {
+                    const auto file = JsonConfig::load_file("../../config/hybrid_rules.json");
+                    hybrid_rules_.Install(hybrid::ReadSavedRules(file, two_pc_variant_, ComputeNodeCount,
+                        pipeline.get("rule_version").get_uint64(), [this](int table, int page) {
+                            return node_->getMetaManager()->GetPageKeys(table, page);
+                        }));
+                }
+            }
             page_cost_model_.Configure(page_cost::Config::Read(json_config));
             wal_stream_enabled_ = json_config.get("wal_stream").get_bool(false);
             compact_prepare_log_ = json_config.get("compact_prepare_log").get_bool(true);
@@ -474,6 +490,11 @@ public:
                 return HybridEnabled() ? node_->getMetaManager()->GetPageKeys(table, page) : nullptr;
             }, [this](hybrid::PhaseBoundaryRequest::Action action) -> std::string {
                 switch (action) {
+                    case hybrid::PhaseBoundaryRequest::FINISH_TRAINING:
+                        if (!hybrid_train_only_) return "not generating Hybrid rules";
+                        benchmark_stats::runtime.training_end_ns = benchmark_stats::NowNs();
+                        hybrid::Local().FinishTraining();
+                        return {};
                     case hybrid::PhaseBoundaryRequest::PAUSE_ADMISSIONS:
                         benchmark_stats::runtime.PauseAdmissions();
                         return {};
@@ -496,7 +517,9 @@ public:
                 }
                 return "unknown Hybrid phase boundary action";
             });
-            CHECK_EQ(server.AddService(&hybrid_collection, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+            if (!HybridSaved()) {
+                CHECK_EQ(server.AddService(&hybrid_collection, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+            }
             twopc_service::TwoPCServiceImpl twoPC_service_impl(this);
             storage_service::StoragePoolImpl storage_service_impl(log_manager.get(), disk_manager.get(), nullptr, nodes_channel, 0, nullptr);
             // 和存储层的通信

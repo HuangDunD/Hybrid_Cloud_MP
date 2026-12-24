@@ -16,6 +16,7 @@ from contextlib import closing
 import logging
 import hashlib
 from pathlib import Path
+from tools.benchmark import hybrid_rules
 from tools.benchmark.report import (MVCC_COMPUTE_TIMINGS, MVCC_STORAGE_TIMINGS, MVCC_COUNT_KEYS,
                                     MVCC_NS_KEYS, UNDO_ACTIVITY, redact, fingerprint,
                                     write_stats)
@@ -220,7 +221,7 @@ def resolve_attempt_num(bench_name: str) -> int:
 def run_settings():
     """Fingerprint the source/config used to plan a run, excluding credentials."""
     config = {p.name: redact(json.loads(p.read_text()))
-              for p in sorted(Path(workspace, 'config').glob('*.json'))}
+              for p in sorted(Path(workspace, 'config').glob('*.json')) if p.name != hybrid_rules.RULE_FILE}
     config['compute_node_config.json'] = redact(load_compute_config())
     config['compute_node_config.json']['hybrid_pipeline'] = copy.deepcopy(hybrid_options)
     source = hashlib.sha256()
@@ -465,7 +466,7 @@ def set_commit_variant(config, mode):
 def case_configs(configs, case, mode, node):
     # Build final files from the immutable plan snapshot. Storage keeps its
     # dataset configuration, compute nodes get their own workload parameters.
-    files = copy.deepcopy(configs)
+    files = copy.deepcopy({k: v for k, v in configs.items() if k != hybrid_rules.RULE_FILE})
     compute = files['compute_node_config.json']
     local = compute['local_compute_node']
     local['txn_system'] = {'eager': 0, 'lazy': 1, '2pc': 2, '2pc-cornus': 2,
@@ -475,6 +476,11 @@ def case_configs(configs, case, mode, node):
         # Snapshots from before these options existed used both legacy paths.
         compute['hybrid_pipeline'].setdefault('exclude_storage_fetch', False)
         compute['hybrid_pipeline'].setdefault('fix_all_page_keys', False)
+        if hybrid_rules.RULE_FILE in configs:
+            rules = configs[hybrid_rules.RULE_FILE][str(case['case_id'])]
+            files[hybrid_rules.RULE_FILE] = copy.deepcopy(rules)
+            compute['hybrid_pipeline'].update(load_rules=True, rule_version=rules['version'],
+                                              fix_all_page_keys=rules['fix_all_page_keys'])
     local.pop('friend_local_ratio', None)
     set_commit_variant(compute, mode)
     for key in ('run_mode', 'run_seconds', 'prewarm_seconds'):
@@ -537,6 +543,10 @@ def case_configs(configs, case, mode, node):
     return files
 
 
+def hybrid_context(configs, case):
+    return hybrid_rules.context(case, case_configs(configs, case, 'hybrid', 0), base_workload(case['workload']))
+
+
 def distribute_case_configs(configs, case, mode):
     endpoints = list(zip(compute_server_hostnames, compute_server_ports,
                          compute_server_usernames, compute_server_passwords))
@@ -552,8 +562,14 @@ def distribute_case_configs(configs, case, mode):
             ssh_exec(client, [f"mkdir -p {shlex.quote(directory)}"], verbose=False)
             with client.open_sftp() as sftp:
                 for name, config in case_configs(configs, case, mode, node).items():
-                    with sftp.open(os.path.join(directory, name), 'w') as out:
-                        out.write(json.dumps(config, indent=2) + '\n')
+                    path = os.path.join(directory, name)
+                    content = json.dumps(config, indent=2) + '\n'
+                    with sftp.open(path, 'w') as out:
+                        out.write(content)
+                    if name == hybrid_rules.RULE_FILE:
+                        with sftp.open(path, 'rb') as source:
+                            if source.read() != content.encode():
+                                raise RuntimeError(f'Hybrid rule transfer failed at {endpoint[0]}')
 
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         list(pool.map(upload, targets))
@@ -953,6 +969,7 @@ def fetch_node_results(client, node_idx, result_base_dir, build_dir, header=None
                             write_owner_count=0, id_reuse_prob=0, read_percent=0, write_percent=100)
             catalog = ycsb.get('pps_catalog')
             if (any(ycsb.get(k) != value for k, value in expected.items())
+                    or ycsb.get('point_updates') != header.get('point_updates')
                     or fingerprint(catalog) != header['pps_catalog_sha256']):
                 raise RuntimeError(f"node{node_idx} PPS configuration differs from the plan")
             for lane in range(header['thread_num']):
@@ -1402,8 +1419,11 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
                                             *TENANT_FIELDS, *PPS_FIELDS)
                         if case.get(k) is not None}
     if bench_name == PPS_WORKLOAD:
-        catalog = settings['config']['ycsb_config.json']['ycsb']['pps_catalog']
+        ycsb = settings['config']['ycsb_config.json']['ycsb']
+        catalog = ycsb['pps_catalog']
         pattern_settings['pps_catalog_sha256'] = fingerprint(catalog[:case['pps_products']])
+        if 'point_updates' in ycsb:
+            pattern_settings['point_updates'] = ycsb['point_updates']
     if case['access_pattern'] == 'handoff':
         pattern_settings.update({k: v for k, v in settings['config']['ycsb_config.json']['ycsb'].items()
                                  if k.startswith('handoff_')})
@@ -1426,14 +1446,20 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     hot_key_top_n = case['hot_key_top_n']
     combo_dir_name = case['directory']
     combo_dir = str(plan.result_path(result_dir, case, mode))
+    configs = settings['config']
+    train_only = False
+    rules = None
     if mode == 'hybrid':
-        options = settings['config']['compute_node_config.json']['hybrid_pipeline']
-        minimum = sum(options[k] for k in ('baseline_seconds', 'calibration_seconds', 'evaluation_seconds')) + options.get('feedback_seconds', 0) + 5
-        if case['run_mode'] != 'time' or case['run_seconds'] < minimum:
-            raise ValueError(f'Hybrid requires time mode and run_seconds >= {minimum}; allow extra time for search')
+        options = configs['compute_node_config.json']['hybrid_pipeline']
+        train_only = options.get('train_only', False)
+        if hybrid_rules.RULE_FILE in configs:
+            saved = configs[hybrid_rules.RULE_FILE][str(case['case_id'])]
+            rules = hybrid_rules.validate(saved, hybrid_context(configs, case))
+        else:
+            check_hybrid_duration(case, options)
     build_dir = remote_build_dir
     logging.info(f"Set Account Success for {bench_name}")
-    distribute_case_configs(settings['config'], case, mode)
+    distribute_case_configs(configs, case, mode)
     logging.info("Case configuration installed on all nodes")
 
     # 重新连接 rs_client 用于启动服务
@@ -1545,7 +1571,8 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
     if thread_errors:
         raise RuntimeError(f"{combo_dir_name} mode={mode} failed: {'; '.join(thread_errors)}")
 
-    fetch_collection_results(combo_dir, build_dir, mode)
+    if rules is None:
+        fetch_collection_results(combo_dir, build_dir, mode)
     fetch_storage_stats(combo_dir, build_dir)
     storage_stats = read_kv(Path(combo_dir, 'storage', 'storage_timing_stats.txt'))
     if storage_stats.get('storage_prewarm_replay_policy') != prewarm_replay:
@@ -1571,7 +1598,6 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
         raise RuntimeError(f'Nodes report different MVCC protocols in {combo_dir}: {protocols}')
     protocol = protocols.pop()
 
-    combo_summary, combo_keys = aggregate_results(combo_dir, len(compute_server_hostnames))
     combo_header = {
         "round": 0,  # Retained only in the legacy summary schema.
         "case_id": case["case_id"],
@@ -1591,6 +1617,27 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
         "node_count": len(compute_server_hostnames),
         "combo_path": combo_dir
     }
+    if train_only:
+        rules = hybrid_rules.export(combo_dir, hybrid_context(configs, case))
+    if rules is not None:
+        combo_header.update(hybrid_stage='train' if train_only else 'replay',
+                            rule_version=rules['version'], rules_sha256=rules['sha256'],
+                            selected_pages=rules['selected_pages'], selected_keys=rules['selected_keys'],
+                            training_seconds=rules['training_seconds'], search_seconds=rules['search_seconds'],
+                            calibration_home=rules['calibration_home'])
+    if train_only:
+        # Training has a timeout, not a comparable TPS window. Preserve raw
+        # diagnostics, but never publish the aggregate as a benchmark score.
+        metadata = dict(combo_header, status='complete', case_fingerprint=fingerprint(case),
+                        planned_case=case, run_fingerprint=run_fingerprint,
+                        code_revision=settings['code_revision'], source_fingerprint=settings['source_fingerprint'])
+        overview = dict(source=str(Path(combo_dir, hybrid_rules.RULE_FILE)), **combo_header)
+        atomic_text(Path(combo_dir, 'stats.log'), ''.join(f'{k}={v}\n' for k, v in overview.items()))
+        if not isolated_runtime:
+            plan.atomic_json(Path(combo_dir, 'metadata.json'), metadata)
+            cleanup_compute_logs_all_nodes(build_dir)
+        return metadata, overview
+    combo_summary, combo_keys = aggregate_results(combo_dir, len(compute_server_hostnames))
     # write dual outputs: human-friendly and machine-friendly
     mat_path = os.path.join(combo_dir, "summary_matrix.txt")
     with open(mat_path, 'w', encoding='utf-8') as mf:
@@ -2087,7 +2134,7 @@ class BenchmarkPlan:
         directory = BenchmarkPlan.result_path(root, case, mode)
         for pattern in (
             'summary_human.txt', 'summary_matrix.txt', 'stats.log', 'page_cost_*.tsv', 'page_cost_*.tsv.tmp', 'cost_model_access.tsv', 'cost_model_commit.tsv', 'hybrid_reply.json', 'hybrid/**/*.tsv',
-            'hybrid/**/*.json', 'hybrid/**/complete', 'node*/result.txt',
+            'hybrid/**/*.json', 'hybrid/**/complete', 'hybrid_rules.json', 'node*/result.txt',
             'node*/effective_config.json', 'node*/compute.out', 'node*/page_hold.tsv',
             'node*/page_cost.tsv', 'node*/page_cost_prewarm.tsv', 'node*/page_*.tsv.gz',
             'node*/page_*.tsv.gz.tmp', 'storage/storage_timing_stats.txt', 'storage/disk_io.jsonl',
@@ -2127,6 +2174,11 @@ def parse_options(argv=None):
     parser = argparse.ArgumentParser(description='Plan or execute a fresh benchmark run.')
     parser.add_argument('--modes', nargs='+', choices=plan.MODES,
                         help='execution modes in order, e.g. --modes hybrid (defaults to modes)')
+    hybrid_stage = parser.add_mutually_exclusive_group()
+    hybrid_stage.add_argument('--hybrid-train-only', action='store_true',
+                              help='export hybrid_rules.json after search and exit. --run-seconds is a timeout')
+    hybrid_stage.add_argument('--hybrid-rules', type=Path, metavar='PATH',
+                              help='run Hybrid with a saved rule file or training result directory, skipping search')
     parser.add_argument('--workloads', nargs='+', choices=WORKLOADS,
                         help='workloads for a new plan (defaults to bench_names)')
     parser.add_argument('--threads', type=int, dest='thread_num', help='workers per compute node')
@@ -2135,6 +2187,8 @@ def parse_options(argv=None):
     parser.add_argument('--smallbank-accounts', type=int, help='account count for all SmallBank workloads')
     parser.add_argument('--pps-products', type=int, nargs='+',
                         help='PPS product counts, each a positive multiple of 3 (default 300 1500 6000)')
+    parser.add_argument('--pps-from-plan', type=Path, metavar='PATH',
+                        help='reuse the exact PPS catalog and point_updates from a result directory or config.json')
     parser.add_argument('--pps-seed', type=int, help='uint32 PPS catalog and request seed (default 42)')
     parser.add_argument('--pps-items', type=int, help='distinct parts per product (1..24, default 6)')
     parser.add_argument('--pps-external', type=int,
@@ -2192,6 +2246,8 @@ def parse_options(argv=None):
                         help='budget for whole groups with --calibration-pages grouped (1..100, default 48)')
     parser.add_argument('--search-pages', type=int,
                         help='maximum pages in Hybrid joint search (1..8192, defaults to candidate_pages)')
+    parser.add_argument('--min-page-gain-us', type=float,
+                        help='minimum predicted net saving per attempt for a Hybrid candidate page')
     parser.add_argument('--baseline-seconds', type=int,
                         help='duration of the Hybrid all-Fusion baseline (1..3600)')
     parser.add_argument('--calibration-seconds', type=int,
@@ -2231,6 +2287,27 @@ def parse_options(argv=None):
     parser.add_argument('--run-mode', choices=('count', 'time'), help='count: attempts per worker; time: run seconds per node')
     parser.add_argument('--run-seconds', type=float, help='seconds to run each node in time mode')
     args = parser.parse_args(argv)
+    if args.pps_from_plan:
+        if any(getattr(args, k) is not None for k in PPS_FIELDS) or args.workloads not in (None, ['pps']):
+            parser.error('--pps-from-plan supplies the PPS workload, dimensions and seed')
+        args.workloads = ['pps']
+    if args.min_page_gain_us is not None and (
+            not math.isfinite(args.min_page_gain_us) or args.min_page_gain_us < 0):
+        parser.error('--min-page-gain-us must be finite and nonnegative')
+    if args.hybrid_train_only or args.hybrid_rules:
+        args.modes = args.modes or ['hybrid']
+        if 'hybrid' not in args.modes or (args.hybrid_train_only and set(args.modes) != {'hybrid'}):
+            parser.error('Training requires --modes hybrid alone. Replay requires hybrid in --modes')
+        if args.reuse_wal_files:
+            parser.error('Separate Hybrid runs require a fresh WAL for every mode')
+        if args.run_mode == 'count' or args.evaluation_seconds is not None:
+            parser.error('Separate Hybrid runs use --run-mode time and --run-seconds')
+        training_options = ('baseline_seconds', 'calibration_seconds', 'feedback_seconds', 'feedback_min_samples',
+                            'candidate_pages', 'search_pages', 'calibration_pages', 'calibration_group_percent',
+                            'exclude_storage_fetch', 'fix_all_page_keys', 'validate_fusion', 'min_home_samples',
+                            'random_fraction', 'min_page_gain_us')
+        if args.hybrid_rules and (args.calibration_home or any(getattr(args, k) is not None for k in training_options)):
+            parser.error('Set sampling, calibration and search options when generating Hybrid rules')
     if args.pps_products is not None and any(n <= 0 or n % 3 for n in args.pps_products):
         parser.error('--pps-products must be positive multiples of 3')
     if args.pps_seed is not None and not 0 <= args.pps_seed < 2**32:
@@ -2285,7 +2362,7 @@ def parse_options(argv=None):
 
 
 def apply_calibration_options(options, args):
-    for key in ('candidate_pages', 'calibration_group_percent', 'search_pages',
+    for key in ('candidate_pages', 'calibration_group_percent', 'search_pages', 'min_page_gain_us',
                 'baseline_seconds', 'calibration_seconds', 'feedback_seconds', 'feedback_min_samples', 'evaluation_seconds',
                 'exclude_storage_fetch', 'fix_all_page_keys', 'validate_fusion'):
         value = getattr(args, key)
@@ -2309,10 +2386,25 @@ def apply_calibration_options(options, args):
             options.pop(key, None)
 
 
+def check_hybrid_duration(case, options):
+    minimum = (options['baseline_seconds'] + options['calibration_seconds'] +
+               options.get('feedback_seconds', 0) + options['evaluation_seconds'] + 5)
+    if case['run_mode'] != 'time' or case['run_seconds'] < minimum:
+        raise ValueError(f'Hybrid requires time mode and run_seconds >= {minimum}; allow extra time for search')
+
+
 def prepare_plan(args, current):
     cases = plan.generate(current, len(compute_server_hostnames))
     root = (args.result_dir or Path(workspace, result_root_name,
             'benchmark_results_' + time.strftime('%Y%m%d_%H%M%S', time.localtime()))).resolve()
+    if args.hybrid_train_only:
+        for case in cases:
+            check_hybrid_duration(case, current['config']['compute_node_config.json']['hybrid_pipeline'])
+    if args.hybrid_rules:
+        contexts = {str(c['case_id']): hybrid_context(current['config'], c) for c in cases
+                    if not args.case_ids or c['case_id'] in args.case_ids}
+        # Freeze the actual placements in config.json. Deployment never rereads the input file.
+        current['config'][hybrid_rules.RULE_FILE] = hybrid_rules.load(args.hybrid_rules, contexts)
     identity = dict(config=current['config'], source=current['source_fingerprint'],
                     cases=cases, storage_final_replay=current['storage_final_replay'],
                     storage_prewarm_replay=current['storage_prewarm_replay'])
@@ -2382,6 +2474,28 @@ def pps_catalog(count, seed, items, external):
     return catalog
 
 
+def read_pps_plan(path):
+    # Historical T0 and T100 runs used different catalogs with identical CLI
+    # parameters. Only take workload data, never cluster or WAL settings.
+    saved = json.loads((path / 'config.json' if path.is_dir() else path).read_text())
+    if saved.get('bench_names') != [PPS_WORKLOAD]:
+        raise ValueError('Expected a PPS benchmark plan')
+    source = saved['config']['ycsb_config.json']['ycsb']
+    catalog = source['pps_catalog']
+    products, items = saved['pps_products'], source['pps_items']
+    if (not products or any(type(p) is not int or p < 3 or p % 3 for p in products)
+            or type(items) is not int or not 1 <= items <= 24 or not isinstance(catalog, list)
+            or len(catalog) != max(products) or len(catalog) != source['pps_products']
+            or any(not isinstance(row, list) or len(row) != items or
+                   any(type(key) is not int or not 0 <= key < PPS_PARTS for key in row)
+                   or len(set(row)) != items for row in catalog)):
+        raise ValueError('Invalid PPS catalog in saved plan')
+    if 'point_updates' in source and (type(source['point_updates']) is not int
+                                      or not 0 <= source['point_updates'] <= items):
+        raise ValueError('Invalid PPS point_updates in saved plan')
+    return products, source
+
+
 def configure_pps(args, settings):
     if settings['bench_names'] != [PPS_WORKLOAD]:
         if PPS_WORKLOAD in settings['bench_names'] or any(getattr(args, k) is not None for k in PPS_FIELDS):
@@ -2397,6 +2511,9 @@ def configure_pps(args, settings):
     seed = args.pps_seed if args.pps_seed is not None else 42
     items = args.pps_items if args.pps_items is not None else PPS_PARTS_PER_PRODUCT
     external = args.pps_external if args.pps_external is not None else -1
+    if args.pps_from_plan:
+        products, source = read_pps_plan(args.pps_from_plan)
+        seed, items, external = source['pps_seed'], source['pps_items'], source['pps_external']
     settings.update(pps_products=products, local_ratios=[1.0], write_txn_ratios=[1.0],
                     use_zipfian=False, id_reuse_probs=[0.0])
     files = settings['config']
@@ -2413,7 +2530,13 @@ def configure_pps(args, settings):
     # Freeze a single catalog in the plan. The order reads its product row
     # first, then updates exactly the listed inventory rows.
     count = max(products)
-    catalog = pps_catalog(count, seed, items, external)
+    if args.pps_from_plan:
+        catalog = source['pps_catalog']
+        ycsb.pop('point_updates', None)
+        if 'point_updates' in source:
+            ycsb['point_updates'] = source['point_updates']
+    else:
+        catalog = pps_catalog(count, seed, items, external)
     ycsb.update(pps_products=count, pps_seed=seed, pps_catalog=catalog, num_record=PPS_PARTS + count,
                 pps_items=items, pps_external=external,
                 use_zipfian=0, write_owner_count=0, id_reuse_prob=0.0, read_percent=0, write_percent=100)
@@ -2496,6 +2619,15 @@ def main(argv=None):
         current['bench_names'] = list(dict.fromkeys(args.workloads))
     configure_tenant(args, current)
     configure_pps(args, current)
+    if args.hybrid_train_only or args.hybrid_rules:
+        current['run_mode'] = 'time'
+        if args.hybrid_train_only:
+            pipeline.update(train_only=True, evaluation_seconds=0)
+            if args.run_seconds is None:
+                current['run_seconds'] = (pipeline['baseline_seconds'] + pipeline['calibration_seconds']
+                                          + pipeline.get('feedback_seconds', 0) + 330)
+        elif args.run_seconds is None:
+            current['run_seconds'] = run_seconds
     if set(current['bench_names']) <= set(CHAT_WORKLOADS) and args.id_reuse_probs is None:
         # The ordinary YCSB default would otherwise request a reuse window.
         current['id_reuse_probs'] = [0.0]
@@ -2584,7 +2716,8 @@ def main(argv=None):
                 writer = csv.DictWriter(table, fieldnames=columns)
                 writer.writeheader()
                 writer.writerows(sorted(rows, key=lambda row: row['source']))
-                plan.atomic_text(result_dir / 'comparison.csv', table.getvalue())
+                plan.atomic_text(result_dir / ('training.csv' if args.hybrid_train_only else 'comparison.csv'),
+                                 table.getvalue())
                 statuses[key] = 'complete'
                 logging.info('%s/%s done; see stats.log', case['directory'], mode)
             except BaseException as error:

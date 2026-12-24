@@ -20,7 +20,7 @@ Lazy 页锁在发生冲突时按页排队。释放写锁只唤醒队首写者，
 
 ## 多节点实验入口
 
-自动压测统一从根目录的 `test_multi_node.py` 启动，负责生成 case plan、执行和中断续跑。
+自动压测统一从根目录的 `test_multi_node.py` 启动，负责生成实验计划和执行。
 结果包含 `stats.log`、`comparison.csv` 和各节点原始日志，配置与统计口径见
 [实验说明](doc/benchmark_stats.md)。
 
@@ -34,10 +34,12 @@ Lazy 页锁在发生冲突时按页排队。释放写锁只唤醒队首写者，
 
 [PPS 下单事务](doc/PPS_ORDERPRODUCT.md) 用 `--workloads pps --pps-products 300 1500 6000` 启用。每笔订单先读产品清单，再扣减 6 种零件的库存。改变产品种类数可以考察不同节点共用库存页的程度。
 
+Hybrid 可以[分两次运行](doc/PPS_ORDERPRODUCT.md#分两次运行-hybrid)。先用 `--hybrid-train-only` 生成页面规则，再用 `--hybrid-rules 生成结果目录` 重新启动并正式计时。省略这两个选项可沿用原有的连续流程。
+
 ```bash
-# 只生成计划，确认参数后再执行
-python3 test_multi_node.py --plan-only --run-mode time --run-seconds 60 --result-dir result/my_plan
-python3 test_multi_node.py --resume-result-dir result/my_plan
+# 预览计划，执行时使用新目录
+python3 test_multi_node.py --dry-run --run-mode time --run-seconds 60
+python3 test_multi_node.py --run-mode time --run-seconds 60 --result-dir result/my_plan
 
 # 仅重新生成已有结果的报表
 python3 -m tools.benchmark.report result/my_plan

@@ -39,6 +39,14 @@ class WindowRatesTest(unittest.TestCase):
         self.assertEqual(rates[2]['sum_node_window_tps'], 2)
         self.assertEqual([r['attempts'] for r in window_rates(self.p, self.phase)], [4, 2])
 
+    def test_training_has_no_evaluation_window(self):
+        path = self.root / 'phases.tsv'
+        path.write_text('\n'.join(path.read_text().splitlines()[:-1]) + '\n')
+        with self.assertRaises(ValueError):
+            list(phase_rates(self.root))
+        (self.root / 'request.json').write_text('{"node_count": 2, "train_only": true}')
+        self.assertEqual([row['phase'] for row in phase_rates(self.root)], ['baseline', 'calibration'])
+
     def test_reject_bad_timing(self):
         for data in (self.nodes.replace('3000000100', '100'), self.nodes.replace('23\t1', '99\t1'),
                      self.nodes.replace('\t0\t1\n', '\t0\t0\n'),

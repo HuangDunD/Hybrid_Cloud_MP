@@ -31,6 +31,7 @@ class Collector {
     uint64_t id_ = 0, pending_ = 0, start_ns_ = 0, stop_ns_ = 0;
     uint64_t rule_version_ = 0;
     bool stopped_ = false;
+    bool training_finished_ = false;
     std::vector<Transaction> transactions_;
     std::vector<PageCost> costs_;
 #ifdef HYBRID_EXECUTION_DIAGNOSTICS
@@ -50,6 +51,7 @@ public:
         uint64_t epoch = 0, version = 0, time_ns = 0;
     };
     Admission WaitBegin(uint64_t deadline_ns);
+    void FinishTraining();
     void Finish(Transaction transaction, const PermissionWindow* sample = nullptr);
 #ifdef HYBRID_EXECUTION_DIAGNOSTICS
     bool TakePermissions(uint64_t id, PermissionWindow& out);
