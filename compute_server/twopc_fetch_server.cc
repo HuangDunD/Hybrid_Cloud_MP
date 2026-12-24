@@ -89,7 +89,7 @@ void ComputeServer::Get_2pc_Local_page(node_id_t node_id, table_id_t table_id, R
 void ComputeServer::Get_2pc_Remote_page(node_id_t node_id, table_id_t table_id, Rid rid, bool lock, char* &data , tx_id_t tx_id, const mvcc::Context* context, tx_id_t start_ts, uint64_t* holder_ts, node_id_t* txn_home_node, bool* not_found, bool* mvcc_conflict, bool* undo_full, const itemkey_t* lookup_key, bool* needs_creator_status, uint64_t hybrid_collect_epoch_id, int* observed_page){
     assert(SYSTEM_MODE == 2 || SYSTEM_MODE == 4);
     const auto cost_start = CostModelActive() ? page_cost::PageCostModel::NowNs() : 0;
-    auto start_time = std::chrono::high_resolution_clock::now();
+    const auto start_time = benchmark_stats::NowNs();
     twopc_service::GetDataItemRequest request;
     twopc_service::GetDataItemResponse response;
     request.set_hybrid_collect_epoch_id(hybrid_collect_epoch_id);
@@ -142,13 +142,13 @@ void ComputeServer::Get_2pc_Remote_page(node_id_t node_id, table_id_t table_id, 
         data = new char[file_hdr->record_size_];
         memcpy(data, tuple + sizeof(itemkey_t), file_hdr->record_size_);
     }
-    auto end_time = std::chrono::high_resolution_clock::now();
-    const auto fetch_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count();
+    const auto fetch_ns = benchmark_stats::NowNs() - start_time;
     twopc_remote_fetch_time_ns += fetch_ns;
     benchmark_stats::remote_fetch[response.abort() ? 1 : 0].Add(fetch_ns);
     twopc_remote_fetch_count++;
     if (sampled_page > 0)
-        node_->page_cost_stats_.RecordRemote(table_id, sampled_page, lock, response.abort(), fetch_ns);
+        node_->page_cost_stats_.RecordRemote(table_id, sampled_page, lock, response.abort(), fetch_ns,
+                                             {response.storage_fetch_count(), response.storage_fetch_ns()});
     if (sampled_page > 0 && response.has_txn_lock()) {
         const auto& sample = response.txn_lock();
         node_->page_cost_stats_.RecordTxnLock(hybrid_collect_epoch_id, table_id, sampled_page, page_cost::AccessRoute::Remote,

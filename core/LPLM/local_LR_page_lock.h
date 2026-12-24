@@ -2,6 +2,7 @@
 #include "common.h"
 #include "config.h"
 #include "compute_node/page_cost_stats.h"
+#include "dtx/benchmark_stats.h"
 
 #include <mutex>
 #include <map>
@@ -140,12 +141,16 @@ private:
         return w.remote;
     }
 
-    void Await(std::unique_lock<bthread::Mutex>& guard, bool ready, Waiter*& slot) {
-        if (ready) return;
-        assert(!slot);
-        Waiter w;
-        slot = &w;
-        w.Wait(guard);
+    using FetchStats = benchmark_stats::FetchBreakdown;
+    void Await(std::unique_lock<bthread::Mutex>& guard, bool ready, Waiter*& slot,
+               FetchStats* stages, FetchStats::Event event) {
+        FetchStats::AwaitEvent(stages, event, ready, [&] {
+            if (ready) return;
+            assert(!slot);
+            Waiter w;
+            slot = &w;
+            w.Wait(guard);
+        });
     }
 
     static void Signal(Waiter*& slot) {
@@ -262,14 +267,14 @@ public:
         Signal(grant_event_);
     }
 
-    double TryGetPushData(table_id_t table_id, PushStats* stats){
+    double TryGetPushData(table_id_t table_id, PushStats* stats, FetchStats* stages = nullptr){
         struct timespec start_time, end_time;
         clock_gettime(CLOCK_REALTIME, &start_time);
         
         std::unique_lock<bthread::Mutex> lock(mutex);
         assert(is_granting == true);
 
-        Await(lock, update_success, data_event_);
+        Await(lock, update_success, data_event_, stages, FetchStats::PushData);
         clock_gettime(CLOCK_REALTIME, &end_time);
         update_success = false;
         *stats = push_stats_;
@@ -278,11 +283,12 @@ public:
     }
 
     // 调用时机：fetch s/x page 的时候，无法立刻获得锁，我就来尝试看看能不能拿到锁
-    bool TryRemoteLockSuccess(table_id_t table_id, double* wait_push_time, PushStats* stats){
+    bool TryRemoteLockSuccess(table_id_t table_id, double* wait_push_time, PushStats* stats,
+                              FetchStats* stages = nullptr){
         std::unique_lock<bthread::Mutex> lock(mutex);
         assert(is_granting == true);
         // 等待远程锁成功通知
-        Await(lock, success_return, grant_event_);
+        Await(lock, success_return, grant_event_, stages, FetchStats::Grant);
         // LOG(INFO) << "Wait Lock Success , table_id = " << table_id << " page_id = " << page_id;
         // update_node == -1：不需要获取最新数据页，否则表示需要从最新节点获取，update_node 的值就是最新数据所在的节点
         // push_or_pull = true：远程推送过来，=false：当前节点需要主动去拉取
@@ -293,7 +299,7 @@ public:
             // 需要等待远程把数据给推送过来
             struct timespec start_time, end_time;
             clock_gettime(CLOCK_REALTIME, &start_time);
-            Await(lock, update_success, data_event_);
+            Await(lock, update_success, data_event_, stages, FetchStats::Data);
 
             clock_gettime(CLOCK_REALTIME, &end_time);
             auto wait = (end_time.tv_sec - start_time.tv_sec) + (double)(end_time.tv_nsec - start_time.tv_nsec) / 1000000000;

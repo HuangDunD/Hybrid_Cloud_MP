@@ -67,6 +67,41 @@ int main() {
     grown.ResetPageCostStats();
     assert(!grown.Snapshot(0, 50001).lazy[1].samples);
 
+    // A storage fetch is a subset of a page access. A peer push and an
+    // ordinary cache hit still contribute their own full elapsed time.
+    grown.RecordLazy(0, 1, Kind::Read, true, 1200, 10, 0, false, {1, 1000});
+    grown.RecordLazy(0, 1, Kind::Read, true, 150, 10, 60);
+    grown.RecordLazy(0, 1, Kind::Read, false, 20, 5, 0);
+    grown.RecordLazy(0, 1, Kind::Write, true, 300, 15, 0, false, {1, 230});
+    // The participant must not report another local access. Both fetches
+    // within a single failed write RPC belong to its one caller sample.
+    StorageFetch retried;
+    for (uint64_t ns : {70, 90}) {
+        grown.RecordLazy(0, 1, Kind::Write, true, ns + 30, 5, 0, true, {1, ns});
+        retried.Merge({1, ns});
+    }
+    grown.RecordRemote(0, 1, true, true, 450, retried);
+    grown.RecordRemote(0, 1, false, false, 800, {1, 500});
+    const auto records = grown.CollectedCosts(1);
+    CHECK_EQ(records.size(), 5u);
+    auto check_storage = [&](const char* op, uint64_t calls, uint64_t total, uint64_t fetches, uint64_t ns) {
+        for (const auto& record : records) if (record.operation() == op) {
+            CHECK_EQ(record.count(), calls);
+            CHECK_EQ(record.total_ns(), total);
+            CHECK_EQ(record.storage_fetch_count(), fetches);
+            CHECK_EQ(record.storage_fetch_ns(), ns);
+            return;
+        }
+        CHECK(false) << "missing page cost for " << op;
+    };
+    check_storage("acquire_read", 2, 1350, 1, 1000);
+    check_storage("local_read", 1, 20, 0, 0);
+    check_storage("acquire_write", 1, 300, 1, 230);
+    check_storage("remote_conflict_write", 1, 450, 2, 160);
+    check_storage("remote_read", 1, 800, 1, 500);
+    grown.ResetPageCostStats();
+    CHECK(grown.CollectedCosts(1).empty());
+
     PageCostStats history_stats;
     for (int t = 0; t < 8; ++t) history_stats.InitTable(t, 1000);
     PageCostModel history(history_stats);

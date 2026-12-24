@@ -49,21 +49,43 @@ Hybrid 使用原有三个阶段的时长。两种模式共用同一个逐页导�
 2. **Fixed 校准**。默认按访问该页的基线事务数加权、无放回抽取最多 `candidate_pages` 个数据页，
    再按 `random_fraction`、`seed` 随机保留页面。开启 `calibration_hot_pages` 时，改为直接取触达事务数最多的前
    `candidate_pages` 页，忽略随机保留比例和种子。每笔事务对同页只计一次，包含回滚事务。
-   同分时依次按表号和页号升序决定。两种方法都将页内已观察的 key 一起固定到
-   基线访问次数最多的节点；同一份输入窗口和 seed 可复现。没有把负载生成器复用参数交给模型。
-   规则仅包含采到的 key，未观察 key 继续 Fusion；并不硬锁住物理页，也不扫描整表提取所有 key。
+   同分时依次按表号和页号升序决定。
+   使用 `--calibration-pages grouped` 时，先保留最多 48% 的选页预算给共写组，余下按热度从未入选页中补齐。
+   只把完整成功事务中实际修改且固定目标相同的页相连。每个连通分量构成一组，按每页平均来自其他节点的写请求数降序排列。
+   排名统计包括回滚请求，分组只使用已提交的更改。先将预算均分给有合格组的各目标节点，再将剩余名额分给能放下的完整组。
+   单页、没有跨节点写请求的组和超出预算的组仍可通过热度排序入选。
+   三种方法都将选中页的 key 一起固定到
+   基线访问次数最多的节点。默认覆盖整页，关闭整页开关时仅覆盖基线采到的 key。
+   优化器不读取负载生成器的复用参数。物理页仍然可以按 Fusion 权限协议迁移。
 3. **优化并应用**：利用该混合窗口的真实远程访问与提交样本校准成本；逐页评估全体基线中有已解析逻辑访问的数据页，包括未抽中校准的页。按预计执行节省选最多 `search_pages` 个进入组合搜索，未指定时沿用 `candidate_pages`，
    根据共同事务建立小组，逐页分支 Fusion/Fixed 并保留有限条束搜索路径。
    小组联合评估可经过负收益中间状态；种子页不必保留 Fixed。每次接受后重新评估下一组，
    同一事务的提交增量在完整候选配置里只计算一次。空规则一直保留为收益为零的基线。
    发布选择结果后再收集一个 `optimized` 窗口，给出实际执行／提交时间与成功、回滚数量。
 
+正向与反向共用同一份候选页、目标节点、分组和计价表。正向从空规则出发，按种子页的预计执行节省从高到低处理小组。
+反向从全部入选候选页固定出发，按相反顺序处理同一批小组。两边都允许在组内保留或翻转页面，因此重叠小组可以修正先前的选择。
+反向起点若缺提交单价，优先减少缺价的压缩写集合数。最终仍有缺价时，反向方案不能参与选择。
+两个方向的非空结果分别计入一次本地提交成本偏移，净收益严格更高时才采用反向。平局保留正向。
+只对选出的方案做完整事务回放校验，启用 `validate_fusion` 时再做原有的窗口复核。
+
+例如，一笔事务保留发起节点写入，另有 9 页可以固定到同一远端。每页省 45 μs，首次新增远端写者多花 392 μs。
+一次最多翻转 8 页时，正向第一组最多得到 360 − 392 = −32 μs。反向从 9 页全选开始，能保留 405 − 392 = 13 μs 的收益。
+两种起点仍为启发式搜索，未保证全局最优。
+
 束搜索按候选页排名分配位图下标，每位表示该页是否 Fixed，目标节点在搜索前确定。
 保留页面状态的分支沿用父状态的得分。翻转一位时，加减该页的执行节省，再通过倒排索引
 找到受影响的压缩写集合，撤销旧提交增量并计入新提交增量。缺少提交单价的集合单独计数，
-后续翻转可能使其重新可计价。得分接近浮点舍入误差时，按原有顺序复算。
+后续翻转可能使其重新可计价。增量得分用 `long double` 累计，分别估计增量计算和按原顺序求和的误差。
+两个得分在误差范围内时，按原有顺序复算。若整组页面均不会改变提交写者，且每页收益的符号足够明确，
+直接选择执行收益为正的页。仍需要比较空规则与负本地提交成本偏移下的非空规则时，继续使用束搜索。
 同分时仍按选中页面的表号和页号序列比较。最终方案继续通过基线事务回放校验。
-回归测试目标为 `hybrid_optimizer_test`。
+回归测试目标为 `hybrid_optimizer_test` 和 `hybrid_group_calibration_test`。
+`optimization_timing.tsv` 中的 `sampling_seconds` 和 `search_seconds` 分别记录标定选页和 SearchPlan 调用的耗时，均不包含规则发布。
+`search.tsv` 的 `forward` 和 `reverse` 行记录两个方向各自的执行节省、提交增量、净收益及页数。
+`seconds` 只计对应方向的初始化和组内搜索，不包含共用的候选评估、分组、最终回放等过程。
+`missing` 表示缺提交单价的压缩写集合数。缺价的结果用 `N/A` 表示。
+`proposal` 行的 `direction` 标明胜出方向。比较总搜索开销应使用 `optimization_timing.tsv` 中的 `search_seconds`。
 
 每个 DTX 在 TxBegin 保存不可变规则快照，执行时 `MixExecutor(table,key,rid,write)`
 查找目标；旧事务继续使用旧规则，新事务使用新规则。节点逐个收到规则后即可接纳新事务，
@@ -136,6 +158,33 @@ hybrid_options = dict(protocol='2pc-cornus', baseline_seconds=5, calibration_sec
 搜索时固定页集合按候选上限分配位图。目标节点号先压缩为连续下标，目标节点不超过 64 个时，写者去重只需一张 64 位位图。超过 64 个时回到完整位图。
 候选页充足且 `random_fraction=0.5` 时，默认标定期预计固定 500 页（原来为 32 页），
 实际数量随抽样结果变化。扩大标定范围可能改变远程访问比例和测得的单价。
+
+#### 存储取页计时与整页路由（2026-12-21）
+
+新计划默认同时开启下列两项。修改涉及采集和取行 RPC，请用同一版本重新构建和部署各节点。
+
+* `exclude_storage_fetch` 在第一阶段逐页估价和第二阶段的四种访问单价中，扣除业务页面直接调用存储 RPC 的耗时，保留请求次数。该耗时包括等待指定 LSN 的回放。计算节点之间的页推送、申请权限、推页前等待日志和装入缓冲池的耗时仍然计入。委托取行时，参与节点将本次请求中所有业务页重取的存储耗时随响应带回，由 Home 计一次。开关不改变实际执行、提交定价、端到端延迟或 TPS 的计量。
+* `fix_all_page_keys` 让标定和最终发布共用整页展开逻辑。Meta Server 按每批最多 512 个 (table, page) 查询计算节点 0 的预取索引，验证结果后统一发布 (table, key) 到目标节点的规则。空规则跳过查询。缺页、重复 key 或漏掉基线已见 key 时报告错误，并按已有流程尝试恢复 Fusion。此办法依赖当前基准负载的静态 key 到 RID 映射。若扩展到运行中发生物理搬迁或增删 key 的场景，需要额外维护索引一致性。
+
+各阶段逐页表保留原始 `total_us`，增加 `storage_fetch_count`、`storage_fetch_us`、`non_storage_us`、`non_storage_us_per_call`。标定表 `cost_model_access.tsv` 的 `total_us` 和 `us_per_call` 始终对应评分实际使用的价格，另列 `raw_total_us` 和存储取页次数、耗时。两个开关和各窗口时长写入 `hybrid/request.json`。`calibration_rules.tsv` 和 `optimized_rules.tsv` 记录实际发布的全部 key。
+
+| 实验 | 存储耗时扣除 | 整页路由 | 命令行附加参数 |
+| --- | --- | --- | --- |
+| A | 关 | 关 | `--no-exclude-storage-fetch --no-fix-all-page-keys` |
+| B | 开 | 关 | `--exclude-storage-fetch --no-fix-all-page-keys` |
+| C | 关 | 开 | `--no-exclude-storage-fetch --fix-all-page-keys` |
+| D | 开 | 开 | `--exclude-storage-fetch --fix-all-page-keys` |
+
+例如，在已配置内网和独立运行目录的压测机上执行 D 组。A、B、C 组分别替换最后两个开关，每组使用新结果目录。
+
+```bash
+python3 test_multi_node.py --modes hybrid --workloads ycsb-friend smallbank-friend \
+  --threads 8 --run-mode time --run-seconds 85 --baseline-seconds 10 \
+  --calibration-seconds 10 --evaluation-seconds 20 --calibration-pages hot \
+  --calibration-home --search-pages 8192 --friend-zipf-theta 0.8 --friend-seed 42 \
+  --friend-local-ratio 0.5 --affinity-txn-ratio 0.5 --friend-anchor-reuse-probs 0.5 \
+  --write-txn-ratios 0.5 --reuse-wal-files --exclude-storage-fetch --fix-all-page-keys
+```
 
 #### 分开验证选页与 Home 定价（2026-12-15）
 

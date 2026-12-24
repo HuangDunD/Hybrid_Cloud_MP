@@ -1,9 +1,12 @@
 #include "hybrid/optimizer.h"
+#include "hybrid/search_groups.h"
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <chrono>
 #include <cmath>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -34,7 +37,9 @@ class FusionRuleCosts {
     std::vector<std::vector<size_t>> affected_; // candidate slot -> compressed write groups
     std::vector<size_t> page_order_;            // slots in FixedRules key order
     std::vector<std::array<std::optional<double>, 2>> delta_; // [remote writers][home writes]
-    double rounding_unit_ = 0;
+    long double ordered_error_ = 0;
+    long double increment_error_ = 0;
+    mutable size_t full_scores_ = 0;
 
     // Page slots and writer IDs have unrelated cardinalities. The latter
     // are dense, so a small cluster needs just one word per writer set.
@@ -110,26 +115,59 @@ public:
             max_delta = std::max(max_delta, std::abs(delta));
             integral &= std::trunc(delta) == delta;
         }
-        // Bound roundoff per addition, including cancellation. Integer sums
-        // that fit exactly need no slow path even on tie-heavy workloads.
-        double magnitude = max_delta * baseline.Transactions().size();
+        // At each update a pattern contributes either its old charge, zero or
+        // its new charge. This bounds the sums even during cancellation. Use
+        // separate error budgets for a canonical double sum and the longer
+        // incremental path. Both use the same double-valued terms.
+        long double magnitude = static_cast<long double>(max_delta) * baseline.Transactions().size();
         for (double value : saved_) {
             magnitude += std::abs(value);
             integral &= std::trunc(value) == value;
         }
-        if (!integral || magnitude >= 0x1p52)
-            rounding_unit_ = 8 * std::numeric_limits<double>::epsilon() * magnitude;
+        if (!integral || magnitude >= 0x1p52) {
+            ordered_error_ = 8 * std::numeric_limits<double>::epsilon() * magnitude *
+                             (saved_.size() + writes_.size());
+            increment_error_ = 8 * std::numeric_limits<long double>::epsilon() * magnitude;
+        }
     }
 
     struct State {
         Bitmap fixed;
-        double saved = 0;
+        long double saved = 0;
         size_t missing = 0;
         size_t operations = 0;
         mutable std::optional<double> ordered;
     };
 
     size_t Slot(Page page) const { return slots_.at(page); }
+    size_t FullScores() const { return full_scores_; }
+    double PageExecution(Page page) const { return saved_[Slot(page)]; }
+
+    bool Independent(size_t slot) const {
+        return affected_[slot].empty() && std::isfinite(saved_[slot]) &&
+               std::abs(saved_[slot]) > 2 * ordered_error_;
+    }
+
+    bool AllIndependent() const {
+        return writes_.empty() && std::all_of(page_order_.begin(), page_order_.end(),
+                                             [&](size_t slot) { return Independent(slot); });
+    }
+
+    // Price the dense starting point once. Set only real slots, and count
+    // unpriced writer patterns just as Flip does for a partial plan.
+    State AllFixed() const {
+        State state;
+        for (auto slot : page_order_) {
+            state.fixed.set(slot);
+            state.saved += saved_[slot];
+        }
+        for (const auto& w : writes_) {
+            if (auto delta = CommitDelta(w, state.fixed)) state.saved -= w.transactions * *delta;
+            else ++state.missing;
+        }
+        state.operations = page_order_.size() + writes_.size();
+        return state;
+    }
 
     State Flip(const State& parent, size_t slot) const {
         State next = parent;
@@ -147,11 +185,31 @@ public:
         return next;
     }
 
+    // With no movable writes in the entire group, each prefix has a unique
+    // best choice if every page's gain exceeds the possible rounding error
+    // of two canonical scores. This is also the prefix every beam retains.
+    // Keep mixed groups and near-zero pages on the normal tie-breaking path.
+    bool SolveIndependentGroup(State& winner, const std::vector<Page>& group) const {
+        for (const auto& page : group) if (!Independent(Slot(page))) return false;
+        for (const auto& page : group) {
+            const auto slot = Slot(page);
+            if (winner.fixed[slot] != (saved_[slot] > 0))
+                winner = Flip(winner, slot);
+        }
+        return true;
+    }
+
+    double Execution(const State& state) const {
+        double saved = 0;
+        for (auto slot : page_order_) if (state.fixed[slot]) saved += saved_[slot];
+        return saved;
+    }
+
     // Preserve the original addition order for diagnostics and close calls.
     double Ordered(const State& state) const {
         if (state.ordered) return *state.ordered;
-        double saved = 0;
-        for (auto slot : page_order_) if (state.fixed[slot]) saved += saved_[slot];
+        ++full_scores_;
+        double saved = Execution(state);
         for (const auto& w : writes_)
             saved -= w.transactions * CommitDelta(w, state.fixed).value();
         state.ordered = saved;
@@ -160,9 +218,9 @@ public:
 
     int Compare(const State& a, const State& b) const {
         if (a.missing || b.missing) return int(!a.missing) - int(!b.missing);
-        double x = a.saved, y = b.saved;
-        if (rounding_unit_ && std::abs(x - y) <= rounding_unit_ *
-            (a.operations + b.operations + 2 * (saved_.size() + writes_.size()))) {
+        long double x = a.saved, y = b.saved;
+        if (ordered_error_ && std::abs(x - y) <=
+            2 * ordered_error_ + increment_error_ * (a.operations + b.operations)) {
             x = Ordered(a);
             y = Ordered(b);
         }
@@ -288,10 +346,12 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
     FixCostTable result;
     result.distributed_protocol = protocol;
     legacy << "kind\ttable\tpage\thome\ttarget\twrite\tcount\tmean_ns\n" << std::setprecision(15);
-    access_report << "route\toperation\tcount\ttotal_us\tus_per_call\n" << std::fixed << std::setprecision(6);
+    access_report << "route\toperation\tcount\ttotal_us\tus_per_call"
+                     "\traw_total_us\tstorage_fetch_count\tstorage_fetch_us\n" << std::fixed << std::setprecision(6);
     commit_report << "phase\tprotocol\twriters\thome_writes\tcount\ttotal_us\tus_per_commit\n"
                   << std::fixed << std::setprecision(6);
     Sample samples[2][2];
+    Sample storage[2][2];
     for (const auto& [page, target] : pages) {
         const auto entry = calibration.Pages().find(page);
         if (entry == calibration.Pages().end()) continue;
@@ -302,7 +362,10 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
                                      : (op == "local_read" || op == "acquire_read");
             const bool write = remote ? (op == "remote_write" || op == "remote_conflict_write")
                                       : (op == "local_write" || op == "acquire_write" || op == "acquire_upgrade");
-            if (read || write) samples[remote][write].Add(cost.count(), cost.total_ns());
+            if (read || write) {
+                samples[remote][write].Add(cost.count(), PricedAccessNs(cost, exclude_storage_fetch_));
+                storage[remote][write].Add(cost.storage_fetch_count(), cost.storage_fetch_ns());
+            }
         }
     }
     for (bool remote : {false, true}) for (bool write : {false, true}) {
@@ -317,7 +380,9 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
         } else {
             access_report << "N/A";
         }
-        access_report << '\n';
+        const auto& fetched = storage[remote][write];
+        const auto raw = sample.ns + (exclude_storage_fetch_ ? fetched.ns : 0);
+        access_report << '\t' << raw / 1e3 << '\t' << fetched.count << '\t' << fetched.ns / 1e3 << '\n';
     }
     std::map<FixCostTable::CommitKey, Sample> chosen;
     for (bool fixed : {false, true}) {
@@ -358,10 +423,13 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
     return result;
 }
 
-FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& costs,
-        size_t limit, size_t group_size, size_t beam_width, std::ostream& out) const {
-    CostEvaluator evaluator(baseline_);
+Optimizer::Plan Optimizer::SearchPlan(const FixedRules& candidates, const FixCostTable& costs,
+        size_t limit, size_t group_size, size_t beam_width, std::ostream& out,
+        const FusionWindow* check, double min_page_gain_us) const {
+    CostEvaluator evaluator(baseline_, exclude_storage_fetch_);
     FixedRules usable;
+    const auto attempts = std::max<size_t>(1, baseline_.Transactions().size());
+    const double min_page_gain_ns = min_page_gain_us * 1000.0 * attempts;
     out << "kind\ttable\tpage\ttarget\texecution_saved_ns\tcommit_added_ns\tnet_saved_ns\treason\n";
     std::vector<std::pair<double, Page>> seeds;
     for (const auto& [page, target] : candidates) {
@@ -372,7 +440,9 @@ FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& c
         out << e.error;
         for (const auto& missing : e.missing_costs) out << ' ' << missing;
         out << '\n';
-        if (!e.error.empty() || !e.execution_saved_ns) continue;
+        const bool below_threshold = min_page_gain_us > 0 &&
+            (!e.net_saved_ns || *e.net_saved_ns < min_page_gain_ns);
+        if (!e.error.empty() || !e.execution_saved_ns || below_threshold) continue;
         seeds.emplace_back(-*e.execution_saved_ns, page);
     }
     std::sort(seeds.begin(), seeds.end());
@@ -383,70 +453,155 @@ FixedRules Optimizer::Search(const FixedRules& candidates, const FixCostTable& c
     // The Home shift is common to all nonempty plans. Charging it to the
     // first flip would prune sets of individually insufficient pages.
     const double shift = costs.HomeShiftNs();
-    std::optional<State> best_nonempty;
-    State winner;
-    std::vector<State> beam, expanded;
-    for (const auto& [_, seed] : seeds) {
-        // Jointly reconsider pages sharing transactions, including already selected
-        // pages. A seed need not remain Fixed in the winning configuration.
-        std::map<Page, size_t> overlap;
-        for (size_t number : baseline_.Pages().at(seed).transactions)
-            for (const auto& visit : baseline_.Transactions()[number].pages)
-                if (visit.page != seed && usable.count(visit.page)) ++overlap[visit.page];
-        std::vector<std::pair<size_t, Page>> neighbors;
-        for (const auto& [page, count] : overlap) neighbors.emplace_back(count, page);
-        std::sort(neighbors.begin(), neighbors.end(), [](const auto& a, const auto& b) {
-            return a.first != b.first ? a.first > b.first : a.second < b.second;
-        });
-        std::vector<Page> group{seed};
-        for (const auto& [count, page] : neighbors) {
-            if (group.size() == group_size) break;
-            group.push_back(page);
-        }
-        const auto tie_order = score.TieOrder(winner, group);
-        beam.assign(1, winner);
-        for (const auto& page : group) {
-            const auto slot = score.Slot(page);
-            expanded.clear();
-            // Group pages are distinct. Keeping or flipping this new slot
-            // cannot merge two different prefixes, so no dedup map is needed.
-            for (const auto& state : beam) {
-                expanded.push_back(state);
-                expanded.push_back(score.Flip(state, slot));
+    // If every group already takes SolveIndependentGroup, each visit sets
+    // the same bit to the same value. Each slot occurs once as a seed, so
+    // its appearances as a neighbor are redundant. Never filter individual
+    // pages from a mixed workload: that could change the beam's neighbors.
+    const bool independent = shift == 0 && score.AllIndependent();
+    const auto groups = BuildSearchGroups(baseline_, seeds, independent ? 1 : group_size);
+    auto search = [&](bool reverse) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        State winner = reverse ? score.AllFixed() : State{};
+        std::optional<State> best_nonempty;
+        std::vector<State> beam, expanded;
+        size_t independent_groups = 0;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const auto& group = groups[reverse ? groups.size() - 1 - i : i];
+            if (reverse && shift < 0 && !winner.missing && winner.fixed.any() &&
+                (!best_nonempty || score.Compare(winner, *best_nonempty) > 0))
+                best_nonempty = winner;
+            // A negative shift may make a losing nonempty prefix profitable.
+            // Until the first winner, let the beam track best_nonempty as usual.
+            if (!winner.missing && (shift >= 0 || winner.fixed.any()) &&
+                score.SolveIndependentGroup(winner, group)) {
+                ++independent_groups;
+                continue;
             }
-            std::sort(expanded.begin(), expanded.end(), [&](const State& a, const State& b) {
-                return score.Better(a, b, tie_order);
-            });
-            // A cheaper calibrated window can make a slightly negative
-            // relative score profitable, even when the empty prefix wins.
-            if (shift < 0 && winner.fixed.none()) {
-                for (const auto& state : expanded) {
-                    if (state.missing || state.fixed.none()) continue;
-                    if (!best_nonempty || score.Compare(state, *best_nonempty) > 0)
-                        best_nonempty = state;
-                    break;
+            const auto tie_order = score.TieOrder(winner, group);
+            beam.assign(1, winner);
+            for (const auto& page : group) {
+                const auto slot = score.Slot(page);
+                expanded.clear();
+                // Group pages are distinct. Keeping or flipping this new slot
+                // cannot merge two different prefixes, so no dedup map is needed.
+                for (const auto& state : beam) {
+                    expanded.push_back(state);
+                    expanded.push_back(score.Flip(state, slot));
                 }
+                std::sort(expanded.begin(), expanded.end(), [&](const State& a, const State& b) {
+                    if (reverse && a.missing != b.missing) return a.missing < b.missing;
+                    return score.Better(a, b, tie_order);
+                });
+                // A cheaper calibrated window can make a slightly negative
+                // relative score profitable, even when the empty prefix wins.
+                if (shift < 0 && (reverse || winner.fixed.none())) {
+                    for (const auto& state : expanded) {
+                        if (state.missing || state.fixed.none()) continue;
+                        if (!best_nonempty || score.Compare(state, *best_nonempty) > 0)
+                            best_nonempty = state;
+                        break;
+                    }
+                }
+                if (expanded.size() > beam_width) expanded.resize(beam_width);
+                beam.swap(expanded);
             }
-            if (expanded.size() > beam_width) expanded.resize(beam_width);
-            beam.swap(expanded);
+            if (beam.empty()) continue;
+            const auto& next = beam.front();
+            // An unpriced dense start can take several groups to repair.
+            // Never cost a missing bucket at zero or compare its partial sum.
+            if ((reverse && next.missing < winner.missing) || score.Compare(next, winner) > 0)
+                winner = next;
         }
-        if (!beam.empty() && score.Compare(beam.front(), winner) > 0) winner = beam.front();
-    }
-    if (winner.fixed.none() && best_nonempty) winner = *best_nonempty;
+        if (best_nonempty && (winner.fixed.none() || score.Compare(*best_nonempty, winner) > 0))
+            winner = *best_nonempty;
+        const auto seconds = std::chrono::duration<double>(Clock::now() - start).count();
+        out << std::setprecision(15) << (reverse ? "reverse" : "forward") << "\t-1\t-1\t-1\t";
+        if (winner.missing) {
+            out << "N/A\tN/A\tN/A";
+        } else {
+            const double execution = score.Execution(winner);
+            const double net = score.Ordered(winner) - (winner.fixed.any() ? shift : 0);
+            out << execution << '\t' << execution - net << '\t' << net;
+        }
+        out << "\tpages=" << winner.fixed.count() << " missing=" << winner.missing
+            << " seconds=" << seconds << " independent_groups=" << independent_groups << '\n';
+        return winner;
+    };
+    const auto forward = search(false);
+    const auto reverse = search(true);
+    auto gain = [&](const State& state) {
+        return score.Ordered(state) - (state.fixed.any() ? shift : 0);
+    };
+    // The forward seed is always priceable. Keep the original rules on ties.
+    const bool use_reverse = !reverse.missing && gain(reverse) > gain(forward);
+    const auto& winner = use_reverse ? reverse : forward;
+    std::clog << "hybrid_search seeds=" << seeds.size()
+              << " compare_full_scores=" << score.FullScores() << '\n';
     auto best = score.Rules(winner, usable);
     const double relative = score.Ordered(winner);
     const double corrected = relative - (best.empty() ? 0 : shift);
-    const auto exact = evaluator.EvaluateFixedPages(best, costs);
+    // Execution sums the original per-page prices in FixedRules key order.
+    // Recompute the joint writer transitions independently of the beam.
+    const auto exact = evaluator.ReplayCommits(best, costs, score.Execution(winner));
     if (!exact.net_saved_ns || std::abs(*exact.net_saved_ns - corrected) >
             1e-3 + 1e-8 * (std::abs(relative) + std::abs(shift)))
         throw std::runtime_error("search gain disagrees with baseline transaction replay");
     out << std::setprecision(15)
         << "proposal\t-1\t-1\t-1\t" << *exact.execution_saved_ns << '\t' << *exact.commit_added_ns
         << '\t' << *exact.net_saved_ns << "\tpages=" << best.size()
-        << " home_shift_ns=" << (best.empty() ? 0 : shift) << '\n';
-    if (*exact.net_saved_ns <= 0) best.clear();
-    out << "selected\t-1\t-1\t-1\tN/A\tN/A\t" << (best.empty() ? 0 : *exact.net_saved_ns)
+        << " home_shift_ns=" << (best.empty() ? 0 : shift)
+        << " direction=" << (use_reverse ? "reverse" : "forward") << '\n';
+    double saved = *exact.net_saved_ns;
+    if (check && !best.empty()) {
+        // Freeze the entire proposal, including targets. Selecting pages again on
+        // this window would reintroduce selection bias. Only reprice execution:
+        // the joint writer replay and the single Home shift stay on the baseline.
+        const auto& window = check->calibration;
+        const CostEvaluator second(window, exclude_storage_fetch_);
+        const size_t n1 = baseline_.Transactions().size(), n2 = window.Transactions().size();
+        size_t sampled = 0, checked = 0, absent = 0, invalid = 0;
+        double retained_ns = 0, second_ns = 0;
+        for (const auto& [page, target] : best) {
+            if (check->sampled.count(page)) {
+                ++sampled;
+                retained_ns += score.PageExecution(page);
+                continue;
+            }
+            auto it = window.Pages().find(page);
+            if (it == window.Pages().end() || it->second.transactions.empty()) {
+                ++absent; // zero demand, no credit for this page in the second window
+                continue;
+            }
+            const auto one = second.EvaluateFixNewPage(page, target, {}, costs);
+            if (!one.error.empty() || !one.execution_saved_ns) {
+                ++invalid;
+            } else {
+                ++checked;
+                second_ns += *one.execution_saved_ns;
+            }
+        }
+        // Compare equal numbers of attempts, even if both windows last the same time.
+        const bool valid = !invalid && (checked || !absent);
+        out << "validation\t-1\t-1\t-1\t";
+        if (valid) {
+            const double execution = retained_ns + (checked ? second_ns * n1 / n2 : 0.0);
+            saved = execution - *exact.commit_added_ns;
+            out << execution << '\t' << *exact.commit_added_ns << '\t' << saved;
+        } else {
+            saved = 0;
+            out << "N/A\t" << *exact.commit_added_ns << "\tN/A";
+        }
+        out << "\tchecked=" << checked << " sampled=" << sampled << " absent=" << absent
+            << " invalid=" << invalid << " baseline_attempts=" << n1 << " calibration_attempts=" << n2
+            << " retained_ns=" << retained_ns << " second_ns=" << second_ns << '\n';
+    }
+    if (*exact.net_saved_ns <= 0 || saved <= 0) {
+        best.clear();
+        saved = 0;
+    }
+    out << "selected\t-1\t-1\t-1\tN/A\tN/A\t" << saved
         << "\tpages=" << best.size() << '\n';
-    return best;
+    return {std::move(best), saved};
 }
 } // namespace hybrid

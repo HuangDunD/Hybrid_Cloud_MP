@@ -1,6 +1,9 @@
 #include "hybrid/collection_rpc.h"
+#include "hybrid/group_calibration.h"
 #include "hybrid/optimizer.h"
+#include "hybrid/page_rules.h"
 #include <brpc/controller.h>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -30,10 +33,14 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
     std::unique_lock<bthread::Mutex> lock(control_, std::try_to_lock);
     if (!lock.owns_lock()) { reply->set_error("another collection or optimization is running"); return; }
     const auto search_pages = request->search_pages() ? request->search_pages() : request->candidate_pages();
+    const auto group_percent = request->calibration_group_percent() ?
+        request->calibration_group_percent() : kDefaultCalibrationGroupPercent;
     if (!request->baseline_seconds() || !request->calibration_seconds() || !request->evaluation_seconds() ||
         request->baseline_seconds() > 3600 || request->calibration_seconds() > 3600 || request->evaluation_seconds() > 3600 ||
         !std::isfinite(request->random_fraction()) || request->random_fraction() <= 0 || request->random_fraction() > 1 ||
+        !std::isfinite(request->min_page_gain_us()) || request->min_page_gain_us() < 0 ||
         (request->calibration_home() && !request->min_home_samples()) ||
+        group_percent > 100 || (request->calibration_group_percent() && !request->calibration_grouped_pages()) ||
         !request->candidate_pages() || request->candidate_pages() > Optimizer::kMaxCalibrationPages ||
         search_pages > Optimizer::kMaxCandidates ||
         !request->group_size() || request->group_size() > 8 || !request->beam_width() || request->beam_width() > 64 ||
@@ -46,6 +53,7 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
     reply->set_directory(directory.string());
     RuleSet fusion; fusion.set_version(version); fusion.set_protocol(request->protocol());
     bool published = false;
+    bool admissions_paused = false;
     try {
         std::filesystem::create_directory(directory);
         std::ofstream parameters(directory / "request.json");
@@ -54,12 +62,19 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
             << ",\"evaluation_seconds\":" << request->evaluation_seconds()
             << ",\"random_fraction\":" << request->random_fraction() << ",\"seed\":" << request->seed()
             << ",\"calibration_hot_pages\":" << (request->calibration_hot_pages() ? "true" : "false")
+            << ",\"calibration_grouped_pages\":" << (request->calibration_grouped_pages() ? "true" : "false")
+            << ",\"calibration_group_percent\":" << (request->calibration_grouped_pages() ? group_percent : 0)
             << ",\"calibration_home\":" << (request->calibration_home() ? "true" : "false")
+            << ",\"exclude_storage_fetch\":" << (request->exclude_storage_fetch() ? "true" : "false")
+            << ",\"fix_all_page_keys\":" << (request->fix_all_page_keys() ? "true" : "false")
+            << ",\"validate_fusion\":" << (request->validate_fusion() ? "true" : "false")
             << ",\"min_home_samples\":" << request->min_home_samples()
             << ",\"search_pages\":" << search_pages
             << ",\"node_count\":" << nodes_.size()
             << ",\"candidate_pages\":" << request->candidate_pages() << ",\"group_size\":" << request->group_size()
-            << ",\"beam_width\":" << request->beam_width() << ",\"protocol\":\"" << request->protocol() << "\"}\n";
+            << ",\"beam_width\":" << request->beam_width()
+            << ",\"min_page_gain_us\":" << request->min_page_gain_us()
+            << ",\"protocol\":\"" << request->protocol() << "\"}\n";
         parameters.close();
         if (!parameters) throw std::runtime_error("cannot save optimization parameters");
         auto publish = [&](const RuleSet& rules, const std::string& phase) {
@@ -81,7 +96,11 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
                   "\tabort_total_us\tabort_per_success_us\tsuccess_p50_us\tsuccess_p95_us\tsuccess_p99_us\n"
                << std::setprecision(12);
         auto collect = [&](const char* phase, uint32_t seconds, uint64_t rules) {
-            CollectRequest input; input.set_seconds(seconds); input.set_rule_version(rules); CollectReply output;
+            CollectRequest input;
+            input.set_seconds(seconds);
+            input.set_rule_version(rules);
+            input.set_phase(phase);
+            CollectReply output;
             CollectWindow(nullptr, input, output, (directory / phase).string());
             if (!output.complete()) throw std::runtime_error(output.error());
             auto index = Snapshot();
@@ -107,13 +126,34 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         };
         publish(fusion, "baseline");
         auto baseline = collect("baseline", request->baseline_seconds(), version);
-        Optimizer optimizer(*baseline);
+        Optimizer optimizer(*baseline, request->exclude_storage_fetch());
+        // Every compute node prefetched the same static index. Resolve at node
+        // zero once so every node and the TSV receive identical key rules.
+        auto lookup = [&](const PageKeysRequest& batch, PageKeysReply& result) {
+            CollectionNode_Stub stub(nodes_.at(0).get());
+            brpc::Controller controller;
+            stub.GetPageKeys(&controller, &batch, &result, nullptr);
+            if (controller.Failed())
+                throw std::runtime_error("Hybrid page lookup at node 0: " + controller.ErrorText());
+        };
+        auto rules_for = [&](const FixedRules& pages, uint64_t rule_version) {
+            return request->fix_all_page_keys()
+                ? FullPageRules(*baseline, pages, rule_version, request->protocol(), lookup)
+                : optimizer.Keys(pages, rule_version, request->protocol());
+        };
         const auto candidates = optimizer.Candidates();
-        const auto sampled = request->calibration_hot_pages()
-            ? optimizer.HotPages(candidates, request->candidate_pages())
-            : optimizer.RandomPages(candidates, request->candidate_pages(), request->random_fraction(), request->seed());
+        using Clock = std::chrono::steady_clock;
+        const auto sampling_start = Clock::now();
+        FixedRules sampled;
+        if (request->calibration_grouped_pages())
+            sampled = GroupCalibrationPages(*baseline, candidates, request->candidate_pages(), group_percent);
+        else if (request->calibration_hot_pages())
+            sampled = optimizer.HotPages(candidates, request->candidate_pages());
+        else
+            sampled = optimizer.RandomPages(candidates, request->candidate_pages(), request->random_fraction(), request->seed());
+        const auto sampling_end = Clock::now();
         const auto calibration_version = ++version;
-        publish(optimizer.Keys(sampled, version, request->protocol()), "calibration");
+        publish(rules_for(sampled, version), "calibration");
         auto calibration = collect("calibration", request->calibration_seconds(), version);
         std::ofstream costs(directory / "calibrated_costs.tsv");
         std::ofstream access(directory / "cost_model_access.tsv"), commits(directory / "cost_model_commit.tsv");
@@ -126,21 +166,43 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         if (!access || !commits) throw std::runtime_error("cannot save cost model tables");
         costs.close();
         std::ofstream search(directory / "search.tsv");
-        const auto selected = optimizer.Search(candidates, table, search_pages, request->group_size(),
-            request->beam_width(), search);
+        const Optimizer::FusionWindow check{*calibration, sampled};
+        const auto search_start = Clock::now();
+        const auto plan = optimizer.SearchPlan(candidates, table, search_pages, request->group_size(),
+            request->beam_width(), search, request->validate_fusion() ? &check : nullptr,
+            request->min_page_gain_us());
+        const auto search_end = Clock::now();
         search.close();
         if (!costs || !search) throw std::runtime_error("cannot save calibration/search diagnostics");
-        const auto estimate = CostEvaluator(*baseline).EvaluateFixedPages(selected, table);
-        if (!estimate.net_saved_ns) throw std::runtime_error("selected configuration lacks measured costs");
-        publish(optimizer.Keys(selected, ++version, request->protocol()), "optimized");
+        std::ofstream timing(directory / "optimization_timing.tsv");
+        timing << "sampling_seconds\tsearch_seconds\n" << std::setprecision(12)
+               << std::chrono::duration<double>(sampling_end - sampling_start).count() << '\t'
+               << std::chrono::duration<double>(search_end - search_start).count() << '\n';
+        timing.close();
+        if (!timing) throw std::runtime_error("cannot save optimization timing");
+        auto boundary_error = PhaseBoundary(PhaseBoundaryRequest::PAUSE_ADMISSIONS);
+        if (!boundary_error.empty()) throw std::runtime_error(boundary_error);
+        admissions_paused = true;
+        boundary_error = PhaseBoundary(PhaseBoundaryRequest::WAIT_IDLE);
+        if (!boundary_error.empty()) throw std::runtime_error(boundary_error);
+        boundary_error = PhaseBoundary(PhaseBoundaryRequest::ISOLATE_STORAGE);
+        if (!boundary_error.empty()) throw std::runtime_error(boundary_error);
+        publish(rules_for(plan.rules, ++version), "optimized");
+        boundary_error = PhaseBoundary(PhaseBoundaryRequest::RESUME_ADMISSIONS);
+        if (!boundary_error.empty()) throw std::runtime_error(boundary_error);
+        admissions_paused = false;
         collect("optimized", request->evaluation_seconds(), version);
-        reply->set_sampled_pages(sampled.size()); reply->set_selected_pages(selected.size());
-        reply->set_rule_version(version); reply->set_estimated_saved_ns(*estimate.net_saved_ns);
+        reply->set_sampled_pages(sampled.size()); reply->set_selected_pages(plan.rules.size());
+        reply->set_rule_version(version); reply->set_estimated_saved_ns(plan.estimated_saved_ns);
         std::ofstream complete(directory / "complete"); complete << version << '\n'; complete.close();
         if (!complete) throw std::runtime_error("cannot save completion marker");
         reply->set_complete(true);
     } catch (const std::exception& e) {
         std::string error = e.what();
+        if (admissions_paused) {
+            const auto resume_error = PhaseBoundary(PhaseBoundaryRequest::RESUME_ADMISSIONS);
+            if (!resume_error.empty()) error += "; resume admissions: " + resume_error;
+        }
         // Restore Fusion for new transactions; already-running transactions retain
         // their immutable rules. No lock/permission state is rolled back here.
         if (published) {

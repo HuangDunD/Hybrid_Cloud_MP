@@ -32,6 +32,12 @@ public:
               std::unordered_map<table_id_t, std::string> table_names = {},
               storage::FlushOptions flush = {});
     ~LogReplay();
+    // Stop only the WAL replay worker. The page flusher remains active so
+    // experiments can isolate replay CPU/read pressure from dirty-page writeback.
+    void StopReplayWorker();
+    // Sync page and undo writes already produced by replay while keeping the
+    // background page flusher alive for the evaluation phase.
+    void SyncBackgroundPages();
     // Finish the active replay pass and join the worker without consuming the remaining WAL.
     void StopBackgroundReplay();
     void RecoverAndStart(bool collect_sql_outcomes = false);

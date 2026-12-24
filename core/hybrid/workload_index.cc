@@ -48,12 +48,15 @@ bool WorkloadIndex::WritePageCostReport(std::ostream& out) const {
     };
     struct Totals {
         uint64_t calls = 0, ns = 0, log_wait_ns = 0, log_wait_count = 0;
+        uint64_t storage_ns = 0, storage_count = 0;
         uint64_t lock_calls = 0, lock_ns = 0, rejected = 0, rejected_after_transfer = 0;
     };
     out << "node\ttable\tpage\toperation\tcount\ttotal_us\tus_per_call"
            "\ttxn_lock_acquire_count\ttxn_lock_acquire_us\ttxn_lock_us_per_acquire"
            "\tlock_rejected_count\trejected_after_page_transfer_count"
-           "\tlog_wait_us\tlog_wait_us_per_call\tlog_wait_count\n" << std::fixed << std::setprecision(3);
+           "\tlog_wait_us\tlog_wait_us_per_call\tlog_wait_count"
+           "\tstorage_fetch_count\tstorage_fetch_us\tnon_storage_us\tnon_storage_us_per_call\n"
+        << std::fixed << std::setprecision(3);
     for (const auto& [page, entry] : pages_) {
         std::map<int, std::array<Totals, RouteCount>> by_home;
         for (const auto txn : entry.transactions) by_home.try_emplace(transactions_[txn].record.home());
@@ -68,6 +71,9 @@ bool WorkloadIndex::WritePageCostReport(std::ostream& out) const {
                 sum.rejected_after_transfer += cost.rejected_after_page_transfer_count();
             } else {
                 sum.calls += cost.count();
+                if (cost.storage_fetch_ns() > cost.total_ns()) return false;
+                sum.storage_ns += cost.storage_fetch_ns();
+                sum.storage_count += cost.storage_fetch_count();
                 sum.ns += cost.total_ns();
                 sum.log_wait_ns += cost.log_wait_ns();
                 sum.log_wait_count += cost.log_wait_count();
@@ -92,6 +98,9 @@ bool WorkloadIndex::WritePageCostReport(std::ostream& out) const {
                 } else {
                     out << "\t\t\t";
                 }
+                const auto net_us = (sum.ns - sum.storage_ns) / 1000.0L;
+                out << '\t' << sum.storage_count << '\t' << sum.storage_ns / 1000.0L << '\t' << net_us << '\t';
+                if (sum.calls) out << net_us / sum.calls;
                 out << '\n';
             }
         }

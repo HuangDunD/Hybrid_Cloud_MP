@@ -1,6 +1,12 @@
 #pragma once
 
 #include "workload/friend_graph.h"
+#include "workload/ycsb/handoff.h"
+#include "workload/ycsb/friend_chat.h"
+#include "workload/ycsb/tenant.h"
+#include <array>
+#include <cstring>
+#include <memory>
 #include <cassert>
 #include <algorithm>
 #include <cstdint>
@@ -115,14 +121,136 @@ public:
     void LoadTable(const key_partition::Layout& layout = {});
     void VerifyData();
 
+    void EnableHandoff(int nodes, int workers, int shared_percent, int bank, bool shuffle,
+                       int swap_writes, bool independent) {
+        CHECK(!affinity::workload && !write_owner_count && id_reuse_prob == 0);
+        handoff_ = std::make_unique<ycsb_handoff::Plan>(nodes, workers, record_count,
+            num_records_per_page, random_generate, write_op_per_txn, shared_percent, bank, shuffle,
+            swap_writes, independent);
+    }
+    const ycsb_handoff::Plan* Handoff() const { return handoff_.get(); }
+    void EnableChat(int nodes, double locality, double probability, uint32_t seed,
+                    uint32_t session_ms, std::vector<int> active, bool stable = false) {
+        CHECK(affinity::workload && !handoff_ && !write_owner_count && id_reuse_prob == 0);
+        chat_ = std::make_unique<ycsb_chat::Plan>(record_count, nodes, write_op_per_txn, zipf_theta,
+            locality, probability, seed, affinity::workload_seed, session_ms, std::move(active), stable);
+    }
+    const ycsb_chat::Plan* Chat() const { return chat_.get(); }
+    void EnableTenant(int nodes, int shared_percent, uint32_t seed,
+                      ycsb_tenant::WritePattern pattern = ycsb_tenant::WritePattern::Random,
+                      int write_local_percent = -1) {
+        CHECK(!affinity::workload && !handoff_ && !chat_ && !write_owner_count && id_reuse_prob == 0);
+        CHECK(access_pattern == 1 && !random_generate && num_records_per_page > 0 &&
+              ycsb_tenant::kRows % num_records_per_page == 0)
+            << "YCSB tenant requires ordered, page-aligned tenant ranges";
+        CHECK(pattern == ycsb_tenant::WritePattern::Random ||
+              (read_op_per_txn == 3 && write_op_per_txn == 7 && num_records_per_page == ycsb_tenant::kNodes))
+            << "Controlled tenant writes require 3 reads, 7 writes and 3 rows per page";
+        tenant_ = std::make_unique<ycsb_tenant::Plan>(nodes, record_count, shared_percent, zipf_theta,
+                                                     seed, pattern, write_local_percent);
+    }
+    const ycsb_tenant::Plan* Tenant() const { return tenant_.get(); }
+
+    // PPS uses the same physical heap, indexes and routing as the existing
+    // benchmark. Product keys follow all inventory keys on a page boundary.
+    void EnablePPS(const JsonConfig& ycsb_config);
+    int PPSProducts() const { return static_cast<int>(pps_catalog_.size()); }
+    uint32_t PPSSeed() const { return pps_seed_; }
+    const std::vector<uint32_t>& PPSParts(uint32_t product) const {
+        return pps_catalog_.at(product);
+    }
+
+    // Experimental transactional YCSB. Reuse the deterministic request tape,
+    // but never access a product row. The first N keys are read-modify-writes.
+    bool PointMix(const std::vector<uint32_t>& keys, tx_id_t tx_id, DTX* dtx, bool measured) {
+        dtx->TxBegin(tx_id);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto key = keys[i];
+            auto row = std::make_shared<DataItem>(0);
+            if (measured && i < static_cast<size_t>(point_updates_)) {
+                dtx->AddToReadWriteSet(row, key, [key](DataItem& item) {
+                    auto data = ReadPPSRow<PPSPart>(item, key);
+                    --data.stock;
+                    std::memcpy(item.value, &data, sizeof(data));
+                });
+            } else {
+                dtx->AddToReadOnlySet(row, key);
+            }
+        }
+        if (!dtx->TxExe()) return false;
+        if (dtx->tx_status == TXStatus::TX_VAL_NOTFOUND) {
+            dtx->TxAbortWorkLoad();
+            return false;
+        }
+        for (const auto& entry : dtx->read_only_set) {
+            CHECK(entry.second.is_fetched);
+            ReadPPSRow<PPSPart>(*entry.second.item_ptr, entry.first);
+        }
+        return dtx->TxCommit();
+    }
+
+    bool PPSOrder(uint64_t product, tx_id_t tx_id, DTX* dtx, bool deduct_stock) {
+        CHECK(product < pps_catalog_.size());
+        if (point_updates_ >= 0)
+            return PointMix(PPSParts(product), tx_id, dtx, deduct_stock);
+        dtx->TxBegin(tx_id);
+        const itemkey_t product_key = kPPSParts + product;
+        auto row = std::make_shared<DataItem>(0);
+        dtx->AddToReadOnlySet(row, product_key);
+        if (!dtx->TxExe()) return false;
+
+        // Issue the dependent accesses using the list retrieved in this
+        // transaction. The input catalog is only an integrity check here.
+        const auto recipe = ReadPPSRow<PPSProduct>(*row, product_key);
+        const auto& expected = PPSParts(product);
+        CHECK(std::equal(expected.begin(), expected.end(), recipe.parts.begin()))
+            << "Unexpected PPS parts list";
+        if (!deduct_stock) {
+            // Prewarm the same rows through each protocol's normal snapshot reads.
+            // A write-set entry without an update would still acquire a logged lock.
+            for (size_t i = 0; i < expected.size(); ++i)
+                dtx->AddToReadOnlySet(std::make_shared<DataItem>(0), recipe.parts[i]);
+            if (!dtx->TxExe()) return false;
+            CHECK(dtx->read_write_set.empty() && dtx->read_only_set.size() == 1 + expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const auto& item = dtx->read_only_set[i + 1].second;
+                CHECK(item.is_fetched);
+                ReadPPSRow<PPSPart>(*item.item_ptr, recipe.parts[i]);
+            }
+            return dtx->TxCommit();
+        }
+        bool out_of_stock = false;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const auto key = recipe.parts[i];
+            dtx->AddToReadWriteSet(std::make_shared<DataItem>(0), key,
+                [key, &out_of_stock](DataItem& item) {
+                    auto part = ReadPPSRow<PPSPart>(item, key);
+                    if (part.stock <= 0) {
+                        out_of_stock = true;
+                        return;
+                    }
+                    --part.stock;
+                    std::memcpy(item.value, &part, sizeof(part));
+                });
+        }
+        if (!dtx->TxExe()) return false;
+        if (out_of_stock || dtx->tx_status == TXStatus::TX_VAL_NOTFOUND) {
+            dtx->TxAbortWorkLoad();
+            return false;
+        }
+        return dtx->TxCommit();
+    }
+
     // 事务生成函数，生成多个读集和写集
     bool YCSB_Multi_RW(uint64_t *seed , tx_id_t tx_id , DTX *dtx , std::vector<std::vector<ZipFanGen>>& zip_fans,
-                      IdReuseWindow& id_window, bool is_partitioned = false){
+                      IdReuseWindow& id_window, bool is_partitioned = false,
+                      const ycsb_handoff::Keys* planned = nullptr){
         dtx->TxBegin(tx_id);
 
         // 1. 生成 10 个 key，放在 vec 里
         std::vector<itemkey_t> keys(10);
-        generate_ten_keys(keys , seed , is_partitioned , dtx, zip_fans, id_window);
+        if (planned) std::copy(planned->begin(), planned->end(), keys.begin());
+        else generate_ten_keys(keys , seed , is_partitioned , dtx, zip_fans, id_window);
 
         for (int i = 0 ; i < 10 ; i++){
             if (rw_flags[i]){
@@ -339,6 +467,36 @@ private:
 
 private:
     RmManager* rm_manager;
+    // Prefix of the existing row value. memcpy avoids assuming that an
+    // inventory quantity is aligned in a serialized DataItem.
+    static constexpr uint32_t kPPSParts = 9000;
+    static constexpr size_t kMaxPPSItems = 24;
+    struct PPSProduct {
+        uint32_t magic, key;
+        // All products in a run use the same prefix length. The remaining
+        // slots are zero, preserving the original six-item on-disk layout.
+        std::array<uint32_t, kMaxPPSItems> parts;
+    };
+    struct PPSPart {
+        uint32_t magic, key;
+        int64_t stock;
+    };
+    static_assert(sizeof(PPSPart) <= sizeof(ycsb_user_table_val));
+    static_assert(sizeof(PPSProduct) <= sizeof(ycsb_user_table_val));
+    uint32_t pps_seed_ = 0;
+    int point_updates_ = -1;
+    std::vector<std::vector<uint32_t>> pps_catalog_;
+    template<class T>
+    static T ReadPPSRow(const DataItem& item, itemkey_t key) {
+        CHECK(item.valid && item.value && item.value_size == sizeof(ycsb_user_table_val));
+        T row;
+        std::memcpy(&row, item.value, sizeof(row));
+        CHECK(row.magic == ycsb_user_table_magic && row.key == key) << "Unexpected PPS row";
+        return row;
+    }
+    std::unique_ptr<ycsb_handoff::Plan> handoff_;
+    std::unique_ptr<ycsb_chat::Plan> chat_;
+    std::unique_ptr<ycsb_tenant::Plan> tenant_;
     std::string bench_name;
     std::vector<S_BLinkIndexHandle*> bl_indexes;
     std::vector<S_SecFSM*> fsm_trees;

@@ -26,6 +26,7 @@ import fcntl
 import io
 import itertools
 import math
+import random
 import re
 from collections import deque
 from tools.benchmark.report import atomic_text, atomic_json, result_complete, read_kv
@@ -54,6 +55,7 @@ modes = ['2pc-cornus']
 _CALIBRATION_DEFAULTS = dict(calibration_hot_pages=False, calibration_home=False, min_home_samples=100)
 hybrid_options = dict(protocol='2pc-cornus', baseline_seconds=5, calibration_seconds=5,
                       evaluation_seconds=5, random_fraction=0.5, seed=1,
+                      exclude_storage_fetch=True, fix_all_page_keys=True,
                       candidate_pages=1000, group_size=8, beam_width=8, **_CALIBRATION_DEFAULTS)
 bench_names = ['ycsb']
 thread_num = 8
@@ -119,14 +121,31 @@ logging.getLogger("paramiko").setLevel(logging.WARNING)
 # Planning works without Paramiko and never installs packages or contacts hosts.
 paramiko = None
 isolated_runtime = False
-ID_REUSE_WORKLOADS = ('ycsb', 'smallbank')
+PAYMENT_WORKLOAD = 'smallbank-payment'
+PPS_WORKLOAD = 'pps'
+PPS_FIELDS = ('pps_products', 'pps_seed', 'pps_items', 'pps_external')
+PPS_PARTS = 9000
+PPS_PARTS_PER_PRODUCT = 6
+TENANT_WORKLOAD = 'ycsb-tenant'
+TENANT_BASE_FIELDS = ('tenant_shared_percent', 'tenant_seed')
+TENANT_FIELDS = TENANT_BASE_FIELDS + ('tenant_write_pattern', 'tenant_write_local_percent')
+TENANT_WRITE_PATTERNS = ('random', 'matched', 'single', 'split')
+TENANT_ROWS = 28800
+ID_REUSE_WORKLOADS = ('ycsb', 'smallbank', PAYMENT_WORKLOAD, TENANT_WORKLOAD)
+CHAT_WORKLOAD = 'ycsb-friend-chat'
+STABLE_CHAT_WORKLOAD = 'ycsb-friend-chat-stable'
+CHAT_WORKLOADS = (CHAT_WORKLOAD, STABLE_CHAT_WORKLOAD)
+CHAT_FIELDS = ('chat_session_ms', 'chat_active_users')
 FRIEND_WORKLOADS = tuple(name + '-friend' for name in attempt_num_by_bench)
+AFFINITY_WORKLOADS = FRIEND_WORKLOADS + CHAT_WORKLOADS
 ANCHOR_FIELDS = ('friend_anchor_reuse_prob', 'friend_anchor_reuse_window_size')
-WORKLOADS = tuple(attempt_num_by_bench) + FRIEND_WORKLOADS
+WORKLOADS = tuple(attempt_num_by_bench) + (PAYMENT_WORKLOAD, TENANT_WORKLOAD, PPS_WORKLOAD) + AFFINITY_WORKLOADS
 
 
 def base_workload(name):
-    return name.removesuffix('-friend')
+    if name == PAYMENT_WORKLOAD:
+        return 'smallbank'
+    return 'ycsb' if name in CHAT_WORKLOADS or name in (TENANT_WORKLOAD, PPS_WORKLOAD) else name.removesuffix('-friend')
 
 
 def load_ssh_dependency():
@@ -452,10 +471,24 @@ def case_configs(configs, case, mode, node):
     local['txn_system'] = {'eager': 0, 'lazy': 1, '2pc': 2, '2pc-cornus': 2,
                            '2pc-cornus-opt': 2, 'single': 3, 'mix': 4, 'hybrid': 4}[mode]
     local['hybrid_enabled'] = mode == 'hybrid'
+    if mode == 'hybrid':
+        # Snapshots from before these options existed used both legacy paths.
+        compute['hybrid_pipeline'].setdefault('exclude_storage_fetch', False)
+        compute['hybrid_pipeline'].setdefault('fix_all_page_keys', False)
     local.pop('friend_local_ratio', None)
     set_commit_variant(compute, mode)
     for key in ('run_mode', 'run_seconds', 'prewarm_seconds'):
         local['benchmark_' + key] = case[key]
+    if case['workload'] == PPS_WORKLOAD:
+        # The plan contains one catalog. Smaller trials always use its prefix,
+        # including on the storage node that loads the immutable product rows.
+        ycsb = files['ycsb_config.json']['ycsb']
+        products = case['pps_products']
+        if (any(ycsb.get(k) != case.get(k) for k in PPS_FIELDS if k != 'pps_products')
+                or len(ycsb['pps_catalog']) < products):
+            raise ValueError('PPS catalog does not match this case')
+        ycsb.update(num_record=PPS_PARTS + products, pps_products=products,
+                    pps_catalog=ycsb['pps_catalog'][:products])
     if node is None:
         return files
     local['machine_id'] = node
@@ -463,7 +496,24 @@ def case_configs(configs, case, mode, node):
         compute[key] = case[key]
     bench = base_workload(case['workload'])
     workload = files[bench + '_config.json'][bench]
-    if case['workload'] in FRIEND_WORKLOADS:
+    if case['workload'] == PAYMENT_WORKLOAD:
+        workload['payment_only'] = 1
+    elif bench == 'smallbank':
+        workload.pop('payment_only', None)
+    if case['workload'] == TENANT_WORKLOAD:
+        workload.pop('tenant_write_pattern', None)
+        workload.pop('tenant_write_local_percent', None)
+        workload.update({k: case[k] for k in TENANT_FIELDS if k in case})
+        writes = round(case['write_txn_ratio'] * 100)
+        workload.update(read_percent=100 - writes, write_percent=writes)
+    if case['workload'] in CHAT_WORKLOADS:
+        workload.update(chat_session_ms=case['chat_session_ms'],
+                        chat_active_users=list(map(int, case['chat_active_users'].split('+'))))
+        if case['workload'] == STABLE_CHAT_WORKLOAD:
+            workload['chat_stable'] = 1
+        else:
+            workload.pop('chat_stable', None)
+    if case['workload'] in AFFINITY_WORKLOADS:
         local['affinity_txn_ratio'] = case['affinity_txn_ratio']
         local['friend_seed'] = case['friend_seed']
         if case['local_ratio'] is not None:
@@ -476,7 +526,7 @@ def case_configs(configs, case, mode, node):
     workload['use_zipfian'] = int(case['access_pattern'] == 'theta')
     if workload['use_zipfian']:
         workload['zipf_theta'] = case['pattern_value']
-    elif bench != 'tpcc':
+    elif bench != 'tpcc' and case['access_pattern'] == 'txhot':
         field = {'smallbank': 'num_hot_rate', 'ycsb': 'TX_HOT'}.get(bench, 'hot_percent')
         workload[field] = int(case['pattern_value'])
     if bench == 'tatp':
@@ -655,6 +705,13 @@ def start_remote_services_checked(client, primary_build_dir, workload_name, fall
     if prewarm_replay not in ('drain', 'overlap') or (prewarm_replay == 'overlap' and not isolated_runtime):
         raise ValueError('Replay overlap requires an isolated benchmark')
     storage_program = ['env', f'HYBRID_BENCHMARK_OVERLAP_REPLAY={int(prewarm_replay == "overlap")}', f'HYBRID_BENCHMARK_SKIP_FINAL_REPLAY={int(final_replay == "snapshot")}']
+    # Diagnostic isolation switch. When set by an experiment runner, stop the
+    # background WAL replay a fixed time after the measurement reset. The WAL
+    # writer stays active, so this only removes replay interference from the
+    # later window and preserves LSN allocation.
+    stop_replay_after_ms = os.environ.get('HYBRID_BENCHMARK_STOP_REPLAY_AFTER_MS')
+    if stop_replay_after_ms:
+        storage_program.append(f'HYBRID_BENCHMARK_STOP_REPLAY_AFTER_MS={stop_replay_after_ms}')
     if wal_batch_trace is not None:
         storage_program.append(f'HYBRID_WAL_BATCH_TRACE={wal_batch_trace}')
     storage_program.extend(['./storage_pool', workload_name])
@@ -843,6 +900,25 @@ def fetch_runtime_logs(client, node_idx, result_base_dir, build_dir):
         logging.warning('Missing runtime log: node%s/compute.out', node_idx)
 
 
+def verify_pps_sample(path, home, lane, catalog):
+    with path.open(encoding='utf-8', newline='') as stream:
+        reader = csv.reader(stream, delimiter='\t')
+        columns = ['home', 'lane', 'index', 'product'] + [f'part{i}' for i in range(len(catalog[0]))]
+        if next(reader, None) != columns:
+            raise RuntimeError(f'Invalid PPS sample header in {path}')
+        rows = list(reader)
+    if len(rows) != 32:
+        raise RuntimeError(f'Expected 32 PPS orders in {path}')
+    for index, row in enumerate(rows):
+        try:
+            node, worker, pos, product, *parts = map(int, row)
+        except ValueError as error:
+            raise RuntimeError(f'Invalid PPS sample in {path} at index {index}') from error
+        if ((node, worker, pos) != (home, lane, index) or not 0 <= product < len(catalog)
+                or product % 3 != home or parts != catalog[product]):
+            raise RuntimeError(f'PPS order disagrees with planned catalog or origin in {path} at index {index}')
+
+
 def fetch_node_results(client, node_idx, result_base_dir, build_dir, header=None):
     node_dir = os.path.join(result_base_dir, f"node{node_idx}")
     os.makedirs(node_dir, exist_ok=True)
@@ -870,6 +946,38 @@ def fetch_node_results(client, node_idx, result_base_dir, build_dir, header=None
             with sftp.open(f"{remote_workspace}/config/{name}") as source:
                 effective[name] = redact(json.loads(source.read()))
         Path(node_dir, 'effective_config.json').write_text(json.dumps(effective, indent=2) + '\n')
+        if header['bench_name'] == PPS_WORKLOAD:
+            ycsb = effective['ycsb_config.json']['ycsb']
+            expected = {k: header.get(k) for k in PPS_FIELDS}
+            expected.update(num_record=PPS_PARTS + header['pps_products'], use_zipfian=0,
+                            write_owner_count=0, id_reuse_prob=0, read_percent=0, write_percent=100)
+            catalog = ycsb.get('pps_catalog')
+            if (any(ycsb.get(k) != value for k, value in expected.items())
+                    or fingerprint(catalog) != header['pps_catalog_sha256']):
+                raise RuntimeError(f"node{node_idx} PPS configuration differs from the plan")
+            for lane in range(header['thread_num']):
+                name = f'pps_sample_{lane}.tsv'
+                sample = Path(node_dir, name)
+                sftp.get(f'{build_dir}/compute_server/{name}', str(sample))
+                verify_pps_sample(sample, node_idx, lane, catalog)
+        if header['bench_name'] == PAYMENT_WORKLOAD:
+            bank = effective['smallbank_config.json']['smallbank']
+            if (bank.get('payment_only'), bank['use_zipfian'], bank['zipf_theta']) != (1, 1, header['zipf_theta']):
+                raise RuntimeError(f"node{node_idx} SmallBank payment configuration differs from the plan")
+            for lane in range(header['thread_num']):
+                name = f'smallbank_payment_sample_{lane}.tsv'
+                sftp.get(f'{build_dir}/compute_server/{name}', str(Path(node_dir, name)))
+        if header['bench_name'] == TENANT_WORKLOAD:
+            ycsb = effective['ycsb_config.json']['ycsb']
+            expected = {k: header.get(k) for k in TENANT_FIELDS}
+            expected.update(num_record=TENANT_ROWS, use_zipfian=1, zipf_theta=header['zipf_theta'],
+                            write_percent=round(header['write_txn_ratio'] * 100))
+            if (any(ycsb.get(k) != value for k, value in expected.items())
+                    or ('tenant_write_local_percent' in ycsb and type(ycsb['tenant_write_local_percent']) is not int)):
+                raise RuntimeError(f"node{node_idx} YCSB tenant configuration differs from the plan")
+            for lane in range(header['thread_num']):
+                name = f'ycsb_tenant_sample_{lane}.tsv'
+                sftp.get(f'{build_dir}/compute_server/{name}', str(Path(node_dir, name)))
         for key in ANCHOR_FIELDS:
             if header.get(key) is not None:
                 actual = effective['compute_node_config.json']['local_compute_node'].get(key)
@@ -1281,7 +1389,7 @@ def compute_args(case, mode, node):
     execution_mode = ('mix' if mode == 'hybrid' else
                       '2pc' if mode in ('2pc-cornus', '2pc-cornus-opt') else mode)
     args = [base_workload(case['workload']), execution_mode, case['threads'], case['write_txn_ratio']]
-    if case['workload'] not in FRIEND_WORKLOADS:
+    if case['workload'] not in AFFINITY_WORKLOADS:
         args.append(case['local_ratio'])
     args.append(node)
     return ' '.join(map(str, args))
@@ -1290,19 +1398,26 @@ def compute_args(case, mode, node):
 def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_trace=None):
     bench_name = case['workload']
     dataset = base_workload(bench_name)
-    friend_settings = {k: case[k] for k in ('affinity_txn_ratio', 'friend_seed', *ANCHOR_FIELDS)
-                       if case.get(k) is not None}
+    pattern_settings = {k: case[k] for k in ('affinity_txn_ratio', 'friend_seed', *ANCHOR_FIELDS, *CHAT_FIELDS,
+                                            *TENANT_FIELDS, *PPS_FIELDS)
+                        if case.get(k) is not None}
+    if bench_name == PPS_WORKLOAD:
+        catalog = settings['config']['ycsb_config.json']['ycsb']['pps_catalog']
+        pattern_settings['pps_catalog_sha256'] = fingerprint(catalog[:case['pps_products']])
+    if case['access_pattern'] == 'handoff':
+        pattern_settings.update({k: v for k, v in settings['config']['ycsb_config.json']['ycsb'].items()
+                                 if k.startswith('handoff_')})
     reuse_prob = case.get('id_reuse_prob')
     reuse_window = case.get('id_reuse_window_size')
     if bench_name in ID_REUSE_WORKLOADS:
         # Older plans inherited each missing field from the saved workload configuration.
-        config = settings['config'][f'{bench_name}_config.json'][bench_name]
+        config = settings['config'][f'{dataset}_config.json'][dataset]
         reuse_prob = case.get('id_reuse_prob', config.get('id_reuse_prob', 0.0))
         reuse_window = case.get('id_reuse_window_size', config.get('id_reuse_window_size', 64))
     current_attempt_num = case['attempts']
     thread_num = case['threads']
     locality = {} if case['local_ratio'] is None else {'local_ratio': case['local_ratio']}
-    if bench_name not in FRIEND_WORKLOADS:
+    if bench_name not in AFFINITY_WORKLOADS:
         locality['local_txn_ratio'] = case['local_ratio']
     use_zipfian = case['access_pattern'] == 'theta'
     pattern_value = case['pattern_value']
@@ -1369,14 +1484,14 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
                     "round": 0,  # Retained only in the legacy summary schema.
                     "case_id": case["case_id"],
                     "bench_name": bench_name,
-                    **friend_settings,
+                    **pattern_settings,
                     "system_name": mode,
                     **locality,
                     "use_zipfian": use_zipfian,
                     "zipf_theta": pattern_value if use_zipfian else "",
                     "id_reuse_prob": reuse_prob,
                     "id_reuse_window_size": reuse_window,
-                    "tx_hot": pattern_value if not use_zipfian else "",
+                    "tx_hot": pattern_value if case['access_pattern'] == 'txhot' else "",
                     "thread_num": thread_num,
                     "write_txn_ratio": write_txn_ratio,
                     "hybrid_skew_threshold": hybrid_skew_threshold,
@@ -1385,6 +1500,19 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
                     "combo_path": out_dir
                 }
                 fetch_node_results(client, i, out_dir, build_dir, header)
+                if bench_name in CHAT_WORKLOADS:
+                    with client.open_sftp() as sftp:
+                        names = [f'ycsb_chat_{kind}_{lane}.tsv' for kind in ('counts', 'sample')
+                                 for lane in range(thread_num)]
+                        if i == 0:
+                            names.append('ycsb_chat_groups.tsv')
+                        for name in names:
+                            sftp.get(f'{build_dir}/compute_server/{name}', str(node_dir / name))
+                if case['access_pattern'] == 'handoff':
+                    with client.open_sftp() as sftp:
+                        for lane in range(thread_num):
+                            name = f'ycsb_handoff_{lane}.tsv'
+                            sftp.get(f'{build_dir}/compute_server/{name}', str(node_dir / name))
             finally:
                 client.close()
         except Exception as e:
@@ -1448,14 +1576,14 @@ def run_case_mode(result_dir, case, mode, settings, run_fingerprint, wal_batch_t
         "round": 0,  # Retained only in the legacy summary schema.
         "case_id": case["case_id"],
         "bench_name": bench_name,
-        **friend_settings,
+        **pattern_settings,
         "system_name": mode,
         **locality,
         "use_zipfian": use_zipfian,
         "zipf_theta": pattern_value if use_zipfian else "",
         "id_reuse_prob": reuse_prob,
         "id_reuse_window_size": reuse_window,
-        "tx_hot": pattern_value if not use_zipfian else "",
+        "tx_hot": pattern_value if case['access_pattern'] == 'txhot' else "",
         "thread_num": thread_num,
         "write_txn_ratio": write_txn_ratio,
         "hybrid_skew_threshold": hybrid_skew_threshold,
@@ -1610,6 +1738,18 @@ class BenchmarkPlan:
             name += f"-aff{value('affinity_txn_ratio')}-seed{case['friend_seed']}"
         if case.get('friend_anchor_reuse_prob') is not None:
             name += f"-anchor{value('friend_anchor_reuse_prob')}-win{case['friend_anchor_reuse_window_size']}"
+        if case.get('chat_session_ms') is not None:
+            name += f"-session{case['chat_session_ms']}ms-active{case['chat_active_users']}"
+        if 'pps_seed' in case:
+            if case.get('pps_items', PPS_PARTS_PER_PRODUCT) != PPS_PARTS_PER_PRODUCT or case.get('pps_external', -1) != -1:
+                name += f"-items{case['pps_items']}-external{case['pps_external']}"
+            name += f"-seed{case['pps_seed']}"
+        if case.get('tenant_shared_percent') is not None:
+            name += f"-shared{case['tenant_shared_percent']}-seed{case['tenant_seed']}"
+            if 'tenant_write_pattern' in case:
+                name += f"-writes-{case['tenant_write_pattern']}"
+            if 'tenant_write_local_percent' in case:
+                name += f"-localwrite{case['tenant_write_local_percent']}"
         return name
 
     @staticmethod
@@ -1635,17 +1775,79 @@ class BenchmarkPlan:
             if any((not math.isfinite(case[k]) for k in BenchmarkPlan.FLOAT_FIELDS)):
                 raise ValueError('Non-finite parameter in case plan')
             if case['local_ratio'] is None:
-                if case['workload'] not in FRIEND_WORKLOADS:
+                if case['workload'] not in AFFINITY_WORKLOADS:
                     raise ValueError('Regular workloads require local_ratio')
             elif not 0 <= case['local_ratio'] <= 1:
                 raise ValueError('local_ratio must be between 0 and 1')
             if any((not 0 <= case[k] <= 1 for k in ('write_txn_ratio', 'hybrid_skew_threshold'))):
                 raise ValueError('Ratios must be between 0 and 1')
-            if case['access_pattern'] not in ('theta', 'txhot') or case['pattern_value'] < 0:
+            if case['workload'] == PPS_WORKLOAD:
+                products, seed = case.get('pps_products'), case.get('pps_seed')
+                items = case.get('pps_items', PPS_PARTS_PER_PRODUCT)
+                external = case.get('pps_external', -1)
+                if (('pps_items' in case) != ('pps_external' in case) or type(items) is not int
+                        or not 1 <= items <= 24 or type(external) is not int or not -1 <= external <= items):
+                    raise ValueError('PPS requires 1..24 items and -1..items external parts')
+                if (case['nodes'] != 3 or case['run_mode'] != 'time' or type(products) is not int
+                        or products < 3 or products % 3 or type(seed) is not int or not 0 <= seed < 2**32
+                        or case['local_ratio'] != 1 or case['write_txn_ratio'] != 1
+                        or case['access_pattern'] != 'products' or case['pattern_value'] != products
+                        or case.get('affinity_txn_ratio') is not None or case.get('friend_seed') is not None):
+                    raise ValueError('PPS requires 3 nodes, time mode, equal product counts and local OrderProduct only')
+            elif fields.intersection(PPS_FIELDS):
+                raise ValueError('PPS settings require --workloads pps alone')
+            elif case['access_pattern'] not in ('theta', 'txhot', 'handoff') or case['pattern_value'] < 0:
                 raise ValueError('Invalid access pattern')
-            if case['workload'] in FRIEND_WORKLOADS:
+            if case['workload'] == PAYMENT_WORKLOAD and (
+                    case['access_pattern'] != 'theta' or case['local_ratio'] != 1
+                    or case['write_txn_ratio'] != 1 or case.get('id_reuse_prob') != 0):
+                raise ValueError('SmallBank payment requires local payers, Zipf payees, only writes and no ID reuse')
+            if case['workload'] == TENANT_WORKLOAD:
+                shared, seed = (case.get(k) for k in TENANT_BASE_FIELDS)
+                write_pattern = case.get('tenant_write_pattern', 'random')
+                if write_pattern not in TENANT_WRITE_PATTERNS:
+                    raise ValueError('Invalid tenant write pattern')
+                if write_pattern != 'random' and case['write_txn_ratio'] != 0.7:
+                    raise ValueError('YCSB tenant matched, single and split require 3 reads and 7 writes')
+                if 'tenant_write_local_percent' in case:
+                    local = case['tenant_write_local_percent']
+                    if write_pattern != 'single' or type(local) is not int or not 0 <= local <= 100:
+                        raise ValueError('--tenant-write-local-percent requires single and an integer in [0, 100]')
+                if (type(shared) is not int or not 0 <= shared <= 100 or
+                        type(seed) is not int or not 0 <= seed < 2**32 or
+                        case['nodes'] != 3 or case['local_ratio'] != 1 - shared / 200 or
+                        case['access_pattern'] != 'theta' or case['pattern_value'] >= 1 or
+                        case['write_txn_ratio'] not in [i / 10 for i in range(11)] or
+                        case.get('id_reuse_prob') != 0 or case.get('affinity_txn_ratio') is not None or
+                        case.get('friend_seed') is not None):
+                    raise ValueError('YCSB tenant requires 3 nodes, 0..100% shared, uint32 seed, matching locality, '
+                                     '0 <= theta < 1, 0..10 writes out of 10 and no ID reuse or Friend')
+            elif fields.intersection(TENANT_FIELDS):
+                raise ValueError('Tenant settings require --workloads ycsb-tenant alone')
+            if case['access_pattern'] == 'handoff' and (
+                    case['workload'] != 'ycsb' or case['nodes'] != 3 or case['run_mode'] != 'time'
+                    or case['pattern_value'] not in (0, 25, 50, 75, 100) or case.get('id_reuse_prob') != 0
+                    or case['write_txn_ratio'] not in [i / 10 for i in range(1, 10)]):
+                raise ValueError('YCSB handoff requires 3 nodes, time mode, no ID reuse and 1..9 writes out of 10')
+            if case['workload'] in AFFINITY_WORKLOADS:
                 if not 0 <= case['affinity_txn_ratio'] <= 1:
                     raise ValueError('affinity_txn_ratio must be between 0 and 1')
+            if case['workload'] in CHAT_WORKLOADS:
+                if (case['run_mode'] != 'time' or case['access_pattern'] != 'theta'
+                        or case['local_ratio'] is None or case.get('friend_anchor_reuse_prob')
+                        or case['write_txn_ratio'] not in [i / 10 for i in range(1, 10)]
+                        or not 0 <= case['friend_seed'] < 2**32):
+                    raise ValueError('Chat requires time mode, Zipf, locality, a uint32 seed, no anchor reuse and 1..9 writes')
+                ms = case.get('chat_session_ms')
+                if type(ms) is not int or not 1 <= ms < 2**32:
+                    raise ValueError('Chat requires a positive uint32 session length in milliseconds')
+                counts = [int(v) for v in (case.get('chat_active_users') or '').split('+')]
+                if counts != sorted(set(counts)) or not all(1 <= k <= 10 for k in counts):
+                    raise ValueError('Chat requires distinct active user counts between 1 and 10')
+                if case['workload'] == STABLE_CHAT_WORKLOAD and not set(counts) <= {1, case['nodes']}:
+                    raise ValueError('Stable chat requires 1 or the compute node count as active users')
+            elif any(case.get(k) is not None for k in CHAT_FIELDS):
+                raise ValueError('Chat settings require ycsb-friend-chat')
             if 'friend_anchor_reuse_prob' in fields:
                 prob, size = (case[k] for k in ANCHOR_FIELDS)
                 if case['workload'] in FRIEND_WORKLOADS:
@@ -1679,13 +1881,35 @@ class BenchmarkPlan:
     @staticmethod
     def fields_for(case):
         # Preserve the original plan schema and fingerprint when reuse is disabled.
-        return BenchmarkPlan.FIELDS + (ANCHOR_FIELDS if 'friend_anchor_reuse_prob' in case else ())
+        return (BenchmarkPlan.FIELDS + (ANCHOR_FIELDS if 'friend_anchor_reuse_prob' in case else ())
+                + (CHAT_FIELDS if 'chat_session_ms' in case else ())
+                + tuple(k for k in (*TENANT_FIELDS, *PPS_FIELDS) if k in case))
 
     @staticmethod
     def generate(settings, node_count):
         cases = []
         pattern = 'theta' if settings['use_zipfian'] else 'txhot'
         values = settings['zipfian_theta'] if settings['use_zipfian'] else settings['tx_hot_list']
+        handoff = settings.get('config', {}).get('ycsb_config.json', {}).get('ycsb', {}).get('handoff_shared_percent')
+        if PPS_WORKLOAD in settings['bench_names']:
+            if settings['bench_names'] != [PPS_WORKLOAD]:
+                raise ValueError('Select --workloads pps alone')
+            pattern, values = 'products', settings['pps_products']
+        if TENANT_WORKLOAD in settings['bench_names']:
+            if settings['bench_names'] != [TENANT_WORKLOAD]:
+                raise ValueError('Select --workloads ycsb-tenant alone')
+            tenant = settings['config']['ycsb_config.json']['ycsb']
+            if tenant.get('write_owner_count') or 'chat_session_ms' in tenant:
+                raise ValueError('YCSB tenant requires write_owner_count=0 and no Chat')
+        use_chat = any(name in CHAT_WORKLOADS for name in settings['bench_names'])
+        if use_chat:
+            config = settings['config']['ycsb_config.json']['ycsb']
+            if config.get('write_owner_count') or config['num_record'] < node_count * (node_count+1) * 10:
+                raise ValueError('Chat requires write_owner_count=0 and enough records for one group per node')
+        if handoff is not None:
+            if settings['bench_names'] != ['ycsb']:
+                raise ValueError('YCSB handoff requires --workloads ycsb')
+            pattern, values = 'handoff', [handoff]
         requested = settings.get('id_reuse_probs')
         anchors = list(dict.fromkeys(float(p) for p in settings.get('friend_anchor_reuse_probs', [0.0])))
         capacity = settings.get('friend_anchor_reuse_window_size', 64)
@@ -1713,28 +1937,37 @@ class BenchmarkPlan:
             if any(requested) and not set(ID_REUSE_WORKLOADS + FRIEND_WORKLOADS).intersection(settings['bench_names']):
                 raise ValueError('id_reuse_prob only applies to YCSB and SmallBank')
         for bench in settings['bench_names']:
-            friend = bench in FRIEND_WORKLOADS
+            friend = bench in AFFINITY_WORKLOADS
             localities = friend_localities if friend else settings['local_ratios']
+            write_ratios = settings['write_txn_ratios']
             ratios = settings.get('affinity_txn_ratios', affinity_txn_ratios) if friend else [None]
             patterns = settings.get('friend_zipfian_theta', friend_zipfian_theta) if friend and settings['use_zipfian'] else values
             probs = [None]
             window = None
             if bench in ID_REUSE_WORKLOADS:
-                config = settings['config'][f'{bench}_config.json'][bench]
+                dataset = base_workload(bench)
+                config = settings['config'][f'{dataset}_config.json'][dataset]
                 values_for_bench = requested if requested is not None else [config.get('id_reuse_prob', 0.0)]
                 probs = list(dict.fromkeys(float(prob) for prob in values_for_bench))
                 window = int(window_setting) if window_setting is not None \
                     else int(config.get('id_reuse_window_size', 64))
                 if window < 1:
                     raise ValueError(f'{bench} requires a positive id_reuse_window_size for ID reuse')
+                if bench == PAYMENT_WORKLOAD:
+                    if config['num_accounts'] < max(2, node_count):
+                        raise ValueError('SmallBank payment needs at least two accounts and one per node')
+                    # Collapse the sweep before taking the product. Other workloads retain their own axes.
+                    localities, write_ratios, probs = [1.0], [1.0], [0.0]
+                    patterns = list(dict.fromkeys(settings['zipfian_theta']))
             for value, local, writes, skew, topn, prob, ratio, anchor in itertools.product(
-                    patterns, localities, settings['write_txn_ratios'],
+                    patterns, localities, write_ratios,
                     settings['hybrid_skew_thresholds'], settings['hot_key_top_ns'], probs, ratios,
                     anchors if friend else [None]):
                 case = dict(case_id=len(cases) + 1, workload=bench, threads=settings['thread_num'],
                             nodes=node_count, attempts=settings['attempts'][base_workload(bench)],
                             local_ratio=None if local is None else float(local),
-                            access_pattern=pattern, pattern_value=float(value), id_reuse_prob=prob,
+                            access_pattern='theta' if bench == PAYMENT_WORKLOAD else pattern,
+                            pattern_value=float(value), id_reuse_prob=prob,
                             id_reuse_window_size=window, affinity_txn_ratio=ratio,
                             friend_seed=settings.get('friend_seed', friend_seed) if friend else None,
                             write_txn_ratio=float(writes), hybrid_skew_threshold=float(skew), hot_key_top_n=topn,
@@ -1743,6 +1976,18 @@ class BenchmarkPlan:
                 if use_anchors:
                     case.update(friend_anchor_reuse_prob=anchor,
                                 friend_anchor_reuse_window_size=capacity if friend else None)
+                if bench == PPS_WORKLOAD:
+                    pps = settings['config']['ycsb_config.json']['ycsb']
+                    case.update({k: pps[k] for k in PPS_FIELDS if k in pps})
+                    case['pps_products'] = value
+                if bench == TENANT_WORKLOAD:
+                    case.update({k: tenant[k] for k in TENANT_FIELDS if k in tenant})
+                if use_chat:
+                    chat = bench in CHAT_WORKLOADS
+                    defaults = sorted({1, node_count}) if bench == STABLE_CHAT_WORKLOAD else [1, 3]
+                    case.update(chat_session_ms=settings.get('chat_session_ms', 1000) if chat else None,
+                                chat_active_users='+'.join(map(str, sorted(settings.get('chat_active_users', defaults))))
+                                if chat else None)
                 case['directory'] = BenchmarkPlan.case_name(case)
                 cases.append(case)
         return BenchmarkPlan.validate(cases)
@@ -1800,6 +2045,12 @@ class BenchmarkPlan:
             if 'friend_anchor_reuse_prob' in fields:
                 for key, cast in zip(ANCHOR_FIELDS, (float, int)):
                     case[key] = cast(case[key]) if case[key] else None
+            if 'chat_session_ms' in fields:
+                case['chat_session_ms'] = int(case['chat_session_ms']) if case['chat_session_ms'] else None
+                case['chat_active_users'] = case['chat_active_users'] or None
+            for key in (*TENANT_BASE_FIELDS, 'tenant_write_local_percent', *PPS_FIELDS):
+                if key in fields:
+                    case[key] = int(case[key])
             case['modes'] = case['modes'].split(',')
         return BenchmarkPlan.validate(cases, fields=fields)
 
@@ -1881,7 +2132,26 @@ def parse_options(argv=None):
     parser.add_argument('--threads', type=int, dest='thread_num', help='workers per compute node')
     parser.add_argument('--write-txn-ratios', type=float, nargs='+',
                         help='write ratios (YCSB counts writes among ten operations)')
-    parser.add_argument('--smallbank-accounts', type=int, help='account count for SmallBank and smallbank-friend')
+    parser.add_argument('--smallbank-accounts', type=int, help='account count for all SmallBank workloads')
+    parser.add_argument('--pps-products', type=int, nargs='+',
+                        help='PPS product counts, each a positive multiple of 3 (default 300 1500 6000)')
+    parser.add_argument('--pps-seed', type=int, help='uint32 PPS catalog and request seed (default 42)')
+    parser.add_argument('--pps-items', type=int, help='distinct parts per product (1..24, default 6)')
+    parser.add_argument('--pps-external', type=int,
+                        help='parts outside product ID modulo 3 per order (0..items, default -1: uniform catalog)')
+    parser.add_argument('--zipf-theta', type=float, nargs='+', dest='zipfian_theta',
+                        help='Zipf theta for regular workloads, keys within each YCSB tenant and SmallBank payees')
+    parser.add_argument('--tenant-shared-percent', type=int,
+                        help='percentage of transactions accessing shared tenants in ycsb-tenant (0..100, default 50)')
+    parser.add_argument('--tenant-seed', type=int,
+                        help='unsigned 32-bit seed for ycsb-tenant request streams (default 42)')
+    parser.add_argument('--tenant-write-pattern', choices=TENANT_WRITE_PATTERNS,
+                        help='ycsb-tenant writes by key partition: random (original default), matched (independent), '
+                             'single (7) or split (5+2). The latter three use 10 distinct logical pages, '
+                             '3 reads and 7 writes per transaction.')
+    parser.add_argument('--tenant-write-local-percent', type=int,
+                        help='single only: percent of transactions writing to the origin partition '
+                             '(0..100, default: choose uniformly among all partitions)')
     parser.add_argument('--affinity-txn-ratios', '--affinity-txn-ratio', type=float, nargs='+',
                         help='*-friend probabilities (default 0.8, Fig. 6: 0 0.2 0.4 0.6 0.8 1)')
     locality = parser.add_mutually_exclusive_group()
@@ -1891,6 +2161,11 @@ def parse_options(argv=None):
     locality.add_argument('--friend-global-anchors', action='store_true',
                           help='use the historical global anchor distribution and city graph')
     parser.add_argument('--friend-seed', type=int, help='shared graph seed for *-friend (default 42)')
+    parser.add_argument('--chat-session-ms', type=int, help='actor session length for ycsb-friend-chat (default 1000 ms)')
+    parser.add_argument('--chat-active-users', type=int, nargs='+', choices=range(1, 11),
+                        help='active speakers per room, one value or a mixture (default 1 3)')
+    parser.add_argument('--friend-workload-seed', type=int,
+                        help='vary the Friend worker streams independently of the graph (default 0)')
     parser.add_argument('--friend-anchor-reuse-probs', type=float, nargs='+',
                         help='probabilities of choosing a recent first ID in *-friend (default 0)')
     parser.add_argument('--friend-anchor-reuse-window-size', type=int,
@@ -1901,14 +2176,38 @@ def parse_options(argv=None):
                         help='one or more record ID reuse probabilities for YCSB/SmallBank (0..1; positive values require Zipfian access)')
     parser.add_argument('--id-reuse-window-size', type=int,
                         help='worker ID reuse window capacity for YCSB/SmallBank (positive integer)')
+    parser.add_argument('--ycsb-shared-percent', type=int, choices=(0, 25, 50, 75, 100),
+                        help='enable 3-node YCSB handoff, with this percentage switching per sweep instead of per second')
+    parser.add_argument('--ycsb-page-bank', type=int, help='disjoint YCSB page set, numbered from 0')
+    order = parser.add_mutually_exclusive_group()
+    order.add_argument('--ycsb-shuffle', action='store_true',
+                       help='shuffle the order of templates within each 16-transaction handoff sweep')
+    order.add_argument('--ycsb-independent', action='store_true',
+                       help='draw a template and a fast-page rotation independently with replacement for every transaction')
+    parser.add_argument('--ycsb-swap-writes', type=int, choices=(0, 1, 2), default=0,
+                        help='exchange writes between paired fast and slow templates (requires 50%% shared and five writes)')
+    parser.add_argument('--candidate-pages', type=int,
+                        help='maximum pages fixed during Hybrid calibration (1..8192, default 1000)')
+    parser.add_argument('--calibration-group-percent', type=int,
+                        help='budget for whole groups with --calibration-pages grouped (1..100, default 48)')
     parser.add_argument('--search-pages', type=int,
                         help='maximum pages in Hybrid joint search (1..8192, defaults to candidate_pages)')
+    parser.add_argument('--baseline-seconds', type=int,
+                        help='duration of the Hybrid all-Fusion baseline (1..3600)')
+    parser.add_argument('--calibration-seconds', type=int,
+                        help='duration of Hybrid fixed-page calibration (1..3600)')
     parser.add_argument('--evaluation-seconds', type=int,
                         help='duration of Hybrid measurement after the optimized rules are published (1..3600)')
-    parser.add_argument('--calibration-pages', choices=('weighted_random', 'hot'),
-                        help='Hybrid calibration pages: weighted_random (default) or most frequently visited')
+    parser.add_argument('--exclude-storage-fetch', action=argparse.BooleanOptionalAction,
+                        help='subtract storage fetch RPC time from Hybrid page costs (default enabled)')
+    parser.add_argument('--fix-all-page-keys', action=argparse.BooleanOptionalAction,
+                        help='route every key on pages selected for calibration and evaluation (default enabled)')
+    parser.add_argument('--validate-fusion', action=argparse.BooleanOptionalAction,
+                        help='check the Hybrid plan against still-Fusion pages in calibration (default disabled)')
+    parser.add_argument('--calibration-pages', choices=('weighted_random', 'hot', 'grouped'),
+                        help='Hybrid calibration pages: weighted_random (default), hot, or co-written groups plus hot pages')
     parser.add_argument('--random-fraction', type=float,
-                        help='fraction of pages for weighted_random in (0, 1] (default 0.5, ignored for hot)')
+                        help='fraction of pages for weighted_random in (0, 1] (default 0.5, ignored for hot and grouped)')
     parser.add_argument('--calibration-home', action='store_true',
                         help='price home-only commits from Hybrid calibration when enough samples exist')
     parser.add_argument('--min-home-samples', type=int,
@@ -1928,16 +2227,49 @@ def parse_options(argv=None):
     parser.add_argument('--run-mode', choices=('count', 'time'), help='count: attempts per worker; time: run seconds per node')
     parser.add_argument('--run-seconds', type=float, help='seconds to run each node in time mode')
     args = parser.parse_args(argv)
+    if args.pps_products is not None and any(n <= 0 or n % 3 for n in args.pps_products):
+        parser.error('--pps-products must be positive multiples of 3')
+    if args.pps_seed is not None and not 0 <= args.pps_seed < 2**32:
+        parser.error('--pps-seed must be an unsigned 32-bit integer')
+    if args.pps_items is not None and not 1 <= args.pps_items <= 24:
+        parser.error('--pps-items must be in [1, 24]')
+    if args.pps_external is not None and not -1 <= args.pps_external <= (args.pps_items or PPS_PARTS_PER_PRODUCT):
+        parser.error('--pps-external must be -1 or between 0 and --pps-items')
+    if args.zipfian_theta is not None and any(not math.isfinite(x) or x < 0 for x in args.zipfian_theta):
+        parser.error('--zipf-theta must contain finite, nonnegative values')
+    if args.tenant_shared_percent is not None and not 0 <= args.tenant_shared_percent <= 100:
+        parser.error('--tenant-shared-percent must be an integer in [0, 100]')
+    if args.tenant_seed is not None and not 0 <= args.tenant_seed < 2**32:
+        parser.error('--tenant-seed must be an unsigned 32-bit integer')
+    if args.tenant_write_local_percent is not None and not 0 <= args.tenant_write_local_percent <= 100:
+        parser.error('--tenant-write-local-percent must be an integer in [0, 100]')
+    if args.ycsb_shared_percent is None and (args.ycsb_page_bank is not None or args.ycsb_shuffle or args.ycsb_independent):
+        parser.error('YCSB handoff options require --ycsb-shared-percent')
+    if args.ycsb_page_bank is not None and args.ycsb_page_bank < 0:
+        parser.error('--ycsb-page-bank must be nonnegative')
+    if args.ycsb_swap_writes and args.ycsb_shared_percent != 50:
+        parser.error('exchanging writes requires --ycsb-shared-percent 50')
+    if args.ycsb_shared_percent is not None and any(args.id_reuse_probs or ()):
+        parser.error('YCSB handoff cannot be combined with ID reuse')
+    if args.friend_workload_seed is not None and not 0 <= args.friend_workload_seed < 2**32:
+        parser.error('--friend-workload-seed must be an unsigned 32-bit integer')
     if args.case_ids is not None:
         if any(case_id < 1 for case_id in args.case_ids):
             parser.error('--case-ids must be positive')
         args.case_ids = list(dict.fromkeys(args.case_ids))
     if args.id_reuse_window_size is not None and args.id_reuse_window_size < 1:
         parser.error('--id-reuse-window-size must be a positive integer')
+    if args.candidate_pages is not None and not 1 <= args.candidate_pages <= 8192:
+        parser.error('--candidate-pages must be in [1, 8192]')
+    if args.calibration_group_percent is not None:
+        if args.calibration_pages != 'grouped' or not 1 <= args.calibration_group_percent <= 100:
+            parser.error('--calibration-group-percent requires grouped calibration and a value in [1, 100]')
     if args.search_pages is not None and not 1 <= args.search_pages <= 8192:
         parser.error('--search-pages must be in [1, 8192]')
-    if args.evaluation_seconds is not None and not 1 <= args.evaluation_seconds <= 3600:
-        parser.error('--evaluation-seconds must be in [1, 3600]')
+    for phase in ('baseline', 'calibration', 'evaluation'):
+        seconds = getattr(args, phase + '_seconds')
+        if seconds is not None and not 1 <= seconds <= 3600:
+            parser.error(f'--{phase}-seconds must be in [1, 3600]')
     if args.random_fraction is not None and not 0 < args.random_fraction <= 1:
         parser.error('--random-fraction must be in (0, 1]')
     if args.min_home_samples is not None and not 1 <= args.min_home_samples < 2**64:
@@ -1946,12 +2278,18 @@ def parse_options(argv=None):
 
 
 def apply_calibration_options(options, args):
-    if args.search_pages is not None:
-        options['search_pages'] = args.search_pages
-    if args.evaluation_seconds is not None:
-        options['evaluation_seconds'] = args.evaluation_seconds
+    for key in ('candidate_pages', 'calibration_group_percent', 'search_pages',
+                'baseline_seconds', 'calibration_seconds', 'evaluation_seconds',
+                'exclude_storage_fetch', 'fix_all_page_keys', 'validate_fusion'):
+        value = getattr(args, key)
+        if value is not None:
+            options[key] = value
     if args.calibration_pages is not None:
-        options['calibration_hot_pages'] = args.calibration_pages == 'hot'
+        options['calibration_hot_pages'] = args.calibration_pages in ('hot', 'grouped')
+        if args.calibration_pages == 'grouped':
+            options['calibration_grouped_pages'] = True
+        else:
+            options.pop('calibration_grouped_pages', None)
     if args.random_fraction is not None and not options.get('calibration_hot_pages'):
         options['random_fraction'] = args.random_fraction
     if args.calibration_home:
@@ -2021,6 +2359,100 @@ def prepare_compute_build(result_dir):
     logging.info('Compute build %s (-%s, SHA256 %s)', binary, compile_opt_level, digest.hexdigest())
 
 
+def pps_catalog(count, seed, items, external):
+    rng = random.Random(seed)
+    if external == -1:
+        # Keep the original uniform catalog byte-for-byte for six parts.
+        return [rng.sample(range(PPS_PARTS), items) for _ in range(count)]
+    local = [range(home, PPS_PARTS, 3) for home in range(3)]
+    away = [[key for key in range(PPS_PARTS) if key % 3 != home] for home in range(3)]
+    catalog = []
+    for product in range(count):
+        home = product % 3
+        parts = rng.sample(away[home], external) + rng.sample(local[home], items - external)
+        rng.shuffle(parts)
+        catalog.append(parts)
+    return catalog
+
+
+def configure_pps(args, settings):
+    if settings['bench_names'] != [PPS_WORKLOAD]:
+        if PPS_WORKLOAD in settings['bench_names'] or any(getattr(args, k) is not None for k in PPS_FIELDS):
+            raise ValueError('Select --workloads pps alone for PPS options')
+        return
+    if (any(args.id_reuse_probs or ()) or args.zipfian_theta is not None
+            or any(r != 1 for r in args.write_txn_ratios or ()) or args.friend_global_anchors
+            or any(getattr(args, k) is not None for k in ('friend_seed', 'friend_workload_seed',
+                'friend_local_ratios', 'friend_zipfian_theta', 'friend_anchor_reuse_probs',
+                'friend_anchor_reuse_window_size', 'affinity_txn_ratios'))):
+        raise ValueError('PPS uses local products, uniform requests and OrderProduct only')
+    products = list(dict.fromkeys(args.pps_products or [300, 1500, 6000]))
+    seed = args.pps_seed if args.pps_seed is not None else 42
+    items = args.pps_items if args.pps_items is not None else PPS_PARTS_PER_PRODUCT
+    external = args.pps_external if args.pps_external is not None else -1
+    settings.update(pps_products=products, local_ratios=[1.0], write_txn_ratios=[1.0],
+                    use_zipfian=False, id_reuse_probs=[0.0])
+    files = settings['config']
+    pipeline = files['compute_node_config.json']['hybrid_pipeline']
+    for key in ('baseline_seconds', 'calibration_seconds', 'evaluation_seconds'):
+        if getattr(args, key) is None:
+            pipeline[key] = 30
+    if args.run_seconds is None:
+        settings['run_seconds'] = 420 if 'hybrid' in settings['modes'] else 30
+    files['storage_node_config.json']['local_storage_node']['random_generate'] = False
+    ycsb = files['ycsb_config.json']['ycsb']
+    if any(k.startswith(('tenant_', 'chat_', 'handoff_')) for k in ycsb):
+        raise ValueError('PPS cannot be combined with a YCSB generator')
+    # Freeze a single catalog in the plan. The order reads its product row
+    # first, then updates exactly the listed inventory rows.
+    count = max(products)
+    catalog = pps_catalog(count, seed, items, external)
+    ycsb.update(pps_products=count, pps_seed=seed, pps_catalog=catalog, num_record=PPS_PARTS + count,
+                pps_items=items, pps_external=external,
+                use_zipfian=0, write_owner_count=0, id_reuse_prob=0.0, read_percent=0, write_percent=100)
+
+
+def configure_tenant(args, settings):
+    if settings['bench_names'] != [TENANT_WORKLOAD]:
+        if TENANT_WORKLOAD in settings['bench_names'] or any(getattr(args, k) is not None for k in TENANT_FIELDS):
+            raise ValueError('Select --workloads ycsb-tenant alone for tenant options')
+        return
+    if any(args.id_reuse_probs or ()):
+        raise ValueError('YCSB tenant cannot be combined with ID reuse')
+    if args.friend_global_anchors or any(getattr(args, key) is not None for key in (
+            'friend_seed', 'friend_workload_seed', 'friend_local_ratios', 'friend_zipfian_theta',
+            'friend_anchor_reuse_probs', 'friend_anchor_reuse_window_size', 'affinity_txn_ratios')):
+        raise ValueError('YCSB tenant cannot be combined with Friend options')
+    shared = args.tenant_shared_percent if args.tenant_shared_percent is not None else 50
+    seed = args.tenant_seed if args.tenant_seed is not None else 42
+    write_pattern = args.tenant_write_pattern or 'random'
+    default_ratio = 0.5 if write_pattern == 'random' else 0.7
+    # A shared tenant receives half its requests from its primary node.
+    settings.update(local_ratios=[1 - shared / 200], use_zipfian=True, id_reuse_probs=[0.0],
+                    write_txn_ratios=list(dict.fromkeys(args.write_txn_ratios or [default_ratio])))
+    files = settings['config']
+    pipeline = files['compute_node_config.json']['hybrid_pipeline']
+    for key in ('baseline_seconds', 'calibration_seconds', 'evaluation_seconds'):
+        if getattr(args, key) is None:
+            pipeline[key] = 30
+    # Time spent exporting, searching and publishing is outside the three windows.
+    if args.run_seconds is None:
+        settings['run_seconds'] = 420 if 'hybrid' in settings['modes'] else 30
+    files['storage_node_config.json']['local_storage_node']['random_generate'] = False
+    tenant = files['ycsb_config.json']['ycsb']
+    tenant.update(num_record=TENANT_ROWS, tenant_shared_percent=shared, tenant_seed=seed,
+                  use_zipfian=1, id_reuse_prob=0.0, zipf_theta=settings['zipfian_theta'][0])
+    # Leave the original plan, directory and workload JSON unchanged for random writes.
+    if write_pattern == 'random':
+        tenant.pop('tenant_write_pattern', None)
+    else:
+        tenant['tenant_write_pattern'] = write_pattern
+    if args.tenant_write_local_percent is None:
+        tenant.pop('tenant_write_local_percent', None)
+    else:
+        tenant['tenant_write_local_percent'] = args.tenant_write_local_percent
+
+
 def main(argv=None):
     args = parse_options(argv)
     compute_opt_arg()  # Reject a typo before creating results or deploying.
@@ -2030,10 +2462,15 @@ def main(argv=None):
     pipeline = current['config'].get('compute_node_config.json', {}).get('hybrid_pipeline')
     if pipeline is not None:
         apply_calibration_options(pipeline, args)
+    if args.friend_workload_seed is not None:
+        local = current['config']['compute_node_config.json']['local_compute_node']
+        local['friend_workload_seed'] = args.friend_workload_seed
     if args.reuse_wal_files:
         current['reuse_wal_files'] = True
     if args.smallbank_accounts is not None:
         current['config']['smallbank_config.json']['smallbank']['num_accounts'] = args.smallbank_accounts
+    if args.zipfian_theta is not None:
+        current.update(use_zipfian=True, zipfian_theta=list(dict.fromkeys(args.zipfian_theta)))
     for name in ('affinity_txn_ratios', 'friend_local_ratios', 'friend_seed', 'friend_zipfian_theta', 'thread_num',
                  'friend_anchor_reuse_probs', 'friend_anchor_reuse_window_size', 'write_txn_ratios'):
         if getattr(args, name) is not None:
@@ -2050,14 +2487,39 @@ def main(argv=None):
         current['trace_wal_batches'] = True
     if args.workloads:
         current['bench_names'] = list(dict.fromkeys(args.workloads))
-    if all(name in FRIEND_WORKLOADS for name in current['bench_names']):
+    configure_tenant(args, current)
+    configure_pps(args, current)
+    if set(current['bench_names']) <= set(CHAT_WORKLOADS) and args.id_reuse_probs is None:
+        # The ordinary YCSB default would otherwise request a reuse window.
+        current['id_reuse_probs'] = [0.0]
+    if args.chat_session_ms is not None or args.chat_active_users is not None:
+        if not set(CHAT_WORKLOADS).intersection(current['bench_names']):
+            raise ValueError('Chat options require a chat workload')
+        if args.chat_session_ms is not None:
+            current['chat_session_ms'] = args.chat_session_ms
+        if args.chat_active_users is not None:
+            current['chat_active_users'] = sorted(args.chat_active_users)
+    if all(name in AFFINITY_WORKLOADS for name in current['bench_names']):
         current.pop('local_ratios', None)
-    if args.friend_global_anchors or not set(FRIEND_WORKLOADS).intersection(current['bench_names']):
+    if args.friend_global_anchors or not set(AFFINITY_WORKLOADS).intersection(current['bench_names']):
         current.pop('friend_local_ratios', None)
     for name in ('run_mode', 'run_seconds'):
         value = getattr(args, name)
         if value is not None:
             current[name] = value
+    if args.ycsb_shared_percent is not None:
+        if current['bench_names'] != ['ycsb']:
+            raise ValueError('YCSB handoff requires --workloads ycsb')
+        ycsb = current['config']['ycsb_config.json']['ycsb']
+        if ycsb.get('write_owner_count'):
+            raise ValueError('YCSB handoff requires write_owner_count=0')
+        if args.ycsb_swap_writes and set(current['write_txn_ratios']) != {0.5}:
+            raise ValueError('exchanging writes requires --write-txn-ratios 0.5')
+        # The template, not the ordinary per-key locality sampler, selects all keys.
+        current.update(id_reuse_probs=[0.0], local_ratios=[0.5], use_zipfian=False)
+        ycsb.update(handoff_shared_percent=args.ycsb_shared_percent, handoff_page_bank=args.ycsb_page_bank or 0,
+                    handoff_shuffle=int(args.ycsb_shuffle), handoff_swap_writes=args.ycsb_swap_writes,
+                    handoff_independent=int(args.ycsb_independent), use_zipfian=0, id_reuse_prob=0.0)
     result_dir, cases, settings, run_fingerprint = prepare_plan(args, current)
     selected_ids = set(args.case_ids) if args.case_ids else None
     if selected_ids is not None:
@@ -2110,7 +2572,9 @@ def main(argv=None):
                 # summaries are serialized again, never the historical raw data.
                 rows.append(overview)
                 table = io.StringIO()
-                writer = csv.DictWriter(table, fieldnames=list(rows[0]))
+                # A single plan may contain both legacy and chat workloads.
+                columns = list(dict.fromkeys(key for row in rows for key in row))
+                writer = csv.DictWriter(table, fieldnames=columns)
                 writer.writeheader()
                 writer.writerows(sorted(rows, key=lambda row: row['source']))
                 plan.atomic_text(result_dir / 'comparison.csv', table.getvalue())

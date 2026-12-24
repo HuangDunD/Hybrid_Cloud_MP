@@ -18,6 +18,16 @@ enum class Kind : uint8_t { Read, Write, Upgrade };
 
 enum class AccessRoute : uint8_t { Local, Ownership, Remote };
 
+// A subset of the caller's measured access time. One delegated row request
+// can re-fetch its page after releasing the latch for a status lookup.
+struct StorageFetch {
+    uint64_t count = 0, ns = 0;
+    void Merge(StorageFetch other) {
+        count += other.count;
+        ns += other.ns;
+    }
+};
+
 // Request-scoped and only timed in a collection window. A physical peer push
 // on the initial fetch or any refetch belongs to the same row-lock attempt.
 struct TxnLockSample {
@@ -54,8 +64,10 @@ public:
     };
     struct Cost : Average {
         uint64_t total_ns = 0;
-        void Add(uint64_t ns, double alpha, int64_t now, double ttl_ms) {
+        StorageFetch storage;
+        void Add(uint64_t ns, double alpha, int64_t now, double ttl_ms, StorageFetch fetched = {}) {
             total_ns += ns;
+            storage.Merge(fetched);
             Average::Add(ns / 1e6, alpha, now, ttl_ms);
         }
     };
@@ -147,6 +159,8 @@ public:
                 hybrid::PageCost sample;
                 sample.set_table_id(table); sample.set_page_id(page); sample.set_operation(op);
                 sample.set_count(c.samples); sample.set_total_ns(c.total_ns);
+                sample.set_storage_fetch_count(c.storage.count);
+                sample.set_storage_fetch_ns(c.storage.ns);
                 if (lazy) {
                     sample.set_log_wait_ns(lazy->log_wait_ns);
                     sample.set_log_wait_count(lazy->log_wait_count);
@@ -219,7 +233,8 @@ public:
     // Called while the successful Fetch still holds its page latch. Commit
     // cleanup is excluded by the caller, as in the existing hold statistics.
     void RecordLazy(int table, int page, Kind kind, bool permission_request,
-                    uint64_t ns, uint64_t local_ns, uint64_t log_ns, bool delegated = false) {
+                    uint64_t ns, uint64_t local_ns, uint64_t log_ns, bool delegated = false,
+                    StorageFetch storage = {}) {
         const auto now = NowNs();
         std::lock_guard<std::mutex> guard(Mutex(table, page));
         auto& p = At(table, page);
@@ -233,7 +248,7 @@ public:
         BeginCostWindow(p, id);
         if (permission_request) {
             auto& c = p.lazy[static_cast<size_t>(kind)];
-            c.Add(ns, alpha_, now, ttl_ms_);
+            c.Add(ns, alpha_, now, ttl_ms_, storage);
             c.local_lock_ns += local_ns;
             c.log_wait_ns += log_ns;
             c.log_wait_count += log_ns > 0;
@@ -270,7 +285,8 @@ public:
         h.max_completed_accesses = std::max(h.max_completed_accesses, h.active_accesses);
         h.active_accesses = 0;
     }
-    void RecordRemote(int table, int page, bool write, bool conflict, uint64_t ns) {
+    void RecordRemote(int table, int page, bool write, bool conflict, uint64_t ns,
+                      StorageFetch storage = {}) {
         if (!hybrid::Local().Active()) return;
         const auto now = NowNs();
         std::lock_guard<std::mutex> guard(Mutex(table, page));
@@ -278,7 +294,7 @@ public:
         if (!id) return;
         auto& p = At(table, page);
         BeginCostWindow(p, id);
-        p.remote[write][conflict].Add(ns, alpha_, now, ttl_ms_);
+        p.remote[write][conflict].Add(ns, alpha_, now, ttl_ms_, storage);
     }
     void ObserveAcquisition(int table, int page, Kind kind, double ms, int64_t now) {
         if (!std::isfinite(ms) || ms < 0) return;
@@ -316,7 +332,8 @@ public:
     // Snapshot under a partition lock; file I/O happens after releasing it.
     void DumpCosts(std::ostream& out) {
         out << "table_id\tpage_id\toperation\taccess\toutcome\tcount\ttotal_ns\trecent_ms"
-            << "\tlast_sample_ns\tlocal_lock_ns\tpage_transfer_log_wait_ns\tpage_transfer_log_wait_count\tscope\thybrid_collect_epoch_id\n";
+            << "\tlast_sample_ns\tlocal_lock_ns\tpage_transfer_log_wait_ns\tpage_transfer_log_wait_count\tscope\thybrid_collect_epoch_id"
+            << "\tstorage_fetch_count\tstorage_fetch_ns\n";
         const char* kinds[] = {"read", "write", "upgrade"};
         ForEachPage([&](int t, int p, const Page& row) {
             auto emit = [&](const char* op, const char* access, const char* outcome, const Cost& c,
@@ -324,7 +341,8 @@ public:
                 if (!c.samples) return;
                 out << t << '\t' << p << '\t' << op << '\t' << access << '\t' << outcome
                     << '\t' << c.samples << '\t' << c.total_ns << '\t' << c.ms << '\t' << c.updated
-                    << '\t' << local << '\t' << log << '\t' << log_count << "\thybrid_collection\t" << row.hybrid_collect_epoch_id << '\n';
+                    << '\t' << local << '\t' << log << '\t' << log_count << "\thybrid_collection\t" << row.hybrid_collect_epoch_id
+                    << '\t' << c.storage.count << '\t' << c.storage.ns << '\n';
             };
             for (size_t k = 0; k < row.lazy.size(); ++k) {
                 const auto& c = row.lazy[k];

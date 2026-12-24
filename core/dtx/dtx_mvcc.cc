@@ -65,6 +65,7 @@ bool DTX::ExecuteLazy(bool fail_abort) {
     stats_attempt.execution.Start(began);
     compute_server->OnTxnExecuted();
     tx_status = TXStatus::TX_EXE;
+    const bool mix_routing = UsesMixRouting();
     for (size_t index = 0; index < read_only_set.size(); ++index) {
         auto& entry = read_only_set[index];
         auto& item = entry.second;
@@ -73,24 +74,30 @@ bool DTX::ExecuteLazy(bool fail_abort) {
         const auto key = entry.first;
         const auto rid = RidForUnlock(table, key);
         if (rid.page_no_ == INVALID_PAGE_ID) {
-            hybrid_observation_.Visit(table, key, -1, compute_server->getNodeID(), false);
+            if (hybrid_observation_.Active())
+                hybrid_observation_.Visit(table, key, -1, compute_server->getNodeID(), false);
             item.item_ptr->valid = 0;
             item.is_fetched = true;
             tx_status = TXStatus::TX_VAL_NOTFOUND;
             continue;
         }
-        if (SYSTEM_MODE == 4 && MixExecutor(table, key, rid, false) != compute_server->getNodeID()) {
+        if (mix_routing) {
+            item.node_id = MixExecutor(table, key, rid, false);
+        }
+        if (mix_routing && item.node_id != compute_server->getNodeID()) {
             Fetch2pcMvccBatch({{index, rid}}, false, false);
             continue;
         }
-        hybrid_observation_.Visit(table, key, rid.page_no_, compute_server->getNodeID(), false);
+        if (hybrid_observation_.Active())
+            hybrid_observation_.Visit(table, key, rid.page_no_, compute_server->getNodeID(), false);
         auto private_row = PrivateMvcc(table, key);
         undo::RowImage row;
         if (private_row)
             row = *private_row;
-        else if (SYSTEM_MODE == 4) {
+        else if (mix_routing) {
             row = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::LocalRecord, [&] {
-                return compute_server->Read2pcVisibleRow(table, rid, *mvcc_snapshot_);
+                return compute_server->Read2pcVisibleRow(table, rid, *mvcc_snapshot_, nullptr,
+                    stats_attempt.execution.diagnose ? &stats_attempt.execution : nullptr);
             });
             CHECK(row.id.key == key);
         } else {
@@ -118,14 +125,17 @@ bool DTX::ExecuteLazy(bool fail_abort) {
         if (item.is_fetched) continue;
         const auto rid = RidForUnlock(item.item_ptr->table_id, entry.first);
         if (rid.page_no_ == INVALID_PAGE_ID) {
-            hybrid_observation_.Visit(item.item_ptr->table_id, entry.first, -1, compute_server->getNodeID(), true);
+            if (hybrid_observation_.Active())
+                hybrid_observation_.Visit(item.item_ptr->table_id, entry.first, -1, compute_server->getNodeID(), true);
             item.item_ptr->valid = 0;
             item.is_fetched = true;
             tx_status = TXStatus::TX_VAL_NOTFOUND;
             continue;
         }
-        if (SYSTEM_MODE == 4) {
+        if (mix_routing) {
             item.node_id = MixExecutor(item.item_ptr->table_id, entry.first, rid, true);
+            if (hybrid_rules_)
+                mix_access_.try_emplace({item.item_ptr->table_id, entry.first}, MixAccess{item.node_id});
             if (item.node_id != compute_server->getNodeID()) {
                 Fetch2pcMvccBatch({{index, rid}}, true, false);
                 if (tx_status == TXStatus::TX_ABORTING) break;
@@ -156,7 +166,8 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
     const auto id = MvccIdentity(table, rid, key);
     const auto hdr = compute_server->get_file_hdr_cached(table);
     const auto home = compute_server->getNodeID();
-    hybrid_observation_.Visit(table, key, rid.page_no_, home, true);
+    if (hybrid_observation_.Active())
+        hybrid_observation_.Visit(table, key, rid.page_no_, home, true);
     auto private_row = PrivateMvcc(table, key);
     const auto epoch = hybrid_observation_.Id();
     page_cost::TxnLockSample observation;
@@ -171,7 +182,7 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
         // 页 X 权限保护锁字段的检查和修改；留下的行写锁负责阻止其他事务覆盖这一行。
         Page* page = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Acquire, [&] {
             return compute_server->FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute,
-                                              sample);
+                sample, false, nullptr, stats_attempt.execution.diagnose ? &stats_attempt.execution.write : nullptr);
         });
         if (sample) sample->Resume();
         const bool resolved = stats_attempt.execution.Measure(ExecutionTiming::OldWriter, [&] {
@@ -306,8 +317,9 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& b
     // Lazy 和 MIX 本地写保留每行第一次覆盖前的镜像。
     mvcc_tail_ = ref;
     ++mvcc_writes_;
-    hybrid_observation_.Changed(table, key, rid.page_no_, compute_server->getNodeID());
-    if (SYSTEM_MODE == 4) {
+    if (hybrid_observation_.Active())
+        hybrid_observation_.Changed(table, key, rid.page_no_, compute_server->getNodeID());
+    if (UsesMixRouting()) {
         auto& route = mix_access_.at({table, key});
         CHECK(route.executor == compute_server->getNodeID());
         route.installed = ref;
@@ -333,7 +345,7 @@ LLSN DTX::CommitMvccWriter(const mvcc::Context& context) {
 bool DTX::FlushLazyWrites() {
     for (auto& entry : read_write_set) {
         auto& item = entry.second;
-        if (SYSTEM_MODE == 4 && item.node_id != compute_server->getNodeID()) continue;
+        if (UsesMixRouting() && item.node_id != compute_server->getNodeID()) continue;
         if (item.is_fetched && item.mvcc_original && Changed(item) &&
             !InstallMvcc(item, entry.first, RidForUnlock(item.item_ptr->table_id, entry.first))) {
             return false;
@@ -368,10 +380,10 @@ bool DTX::CommitLazy() {
     // 事务已经完成发布，后续写者此后才能接手这些行。
     // participant_commit 标记 MIX 事务也锁过不归自己写的行。
     compute_server->txn_status()->FinishTx(
-        start_ts, TxnStatus{compute_node_service::TXN_COMMITTED, commit_ts, SYSTEM_MODE == 4});
+        start_ts, TxnStatus{compute_node_service::TXN_COMMITTED, commit_ts, UsesMixRouting()});
     for (const auto& entry : locked_locks_)
         compute_server->TryCleanCommittedRecord(entry.first.table_id, entry.second, entry.first.key, tx_id,
-                                                start_ts, commit_ts, SYSTEM_MODE == 4
+                                                start_ts, commit_ts, UsesMixRouting()
                                                     ? std::optional<node_id_t>(compute_server->getNodeID()) : std::nullopt);
     tx_status = TXStatus::TX_COMMIT;
     return true;
@@ -460,7 +472,8 @@ void DTX::AbortLazy() {
 
 DataItemPtr DTX::SqlVisibleRow(undo::RowImage row) {
     CHECK(WORKLOAD_MODE == 4 && mvcc_snapshot_);
-    hybrid_observation_.Visit(row.id.table, row.id.key, row.id.page, compute_server->getNodeID(), false);
+    if (hybrid_observation_.Active())
+        hybrid_observation_.Visit(row.id.table, row.id.key, row.id.page, compute_server->getNodeID(), false);
     row = compute_server->Mvcc().VisibleRow(*mvcc_snapshot_, std::move(row));
     if (row.version.deleted) return nullptr;
     auto item = std::make_shared<DataItem>(row.id.table);

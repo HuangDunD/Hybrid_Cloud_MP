@@ -21,10 +21,20 @@ using ExecutionTiming = benchmark_stats::ExecutionTiming;
 
 node_id_t DTX::MixExecutor(table_id_t table, itemkey_t key, const Rid& rid, bool write) {
     const auto home = compute_server->getNodeID();
+    // Published Hybrid rules are immutable for the lifetime of this DTX.  A
+    // read only route decision needs only this one global snapshot lookup.
+    // The per-transaction map below is kept for the legacy MIX fallback and
+    // for write-side commit metadata, not as a second global route table.
+    if (hybrid_rules_) {
+        const auto start = stats_attempt.execution.diagnose ? benchmark_stats::NowNs() : 0;
+        const auto executor = hybrid_rules_->Executor(table, key, home);
+        if (start) stats_attempt.execution.rule_lookup_ns += benchmark_stats::NowNs() - start;
+        return executor;
+    }
+
+    // Preserve the old MIX policy when Hybrid is not enabled.
     auto [entry, first] = mix_access_.try_emplace({table, key}, MixAccess{home});
-    if (first && hybrid_rules_)
-        entry->second.executor = hybrid_rules_->Executor(table, key, home);
-    else if (first && ShouldFetchVia2PC(table, key, rid, write))
+    if (first && ShouldFetchVia2PC(table, key, rid, write))
         entry->second.executor = compute_server->get_node_id_by_page_id(table, rid.page_no_);
     if (first) {
         if (entry->second.executor == home) ++stats_totals.mix_lazy_keys;
@@ -53,7 +63,8 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
         benchmark_stats::ExecutionTiming::Scope check(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Check);
         auto& [key, item] = items[index];
         const auto table = item.item_ptr->table_id;
-        hybrid_observation_.Visit(table, key, result.observed_page > 0 ? result.observed_page : rid.page_no_, item.node_id, write);
+        if (hybrid_observation_.Active())
+            hybrid_observation_.Visit(table, key, result.observed_page > 0 ? result.observed_page : rid.page_no_, item.node_id, write);
         if (compute_server->UsesKeyRouting() && write && (result.bytes || result.si_conflict))
             participants.insert(item.node_id); // SI may reject after the row lock was granted
         if (result.own) {
@@ -129,7 +140,8 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
         const auto table = item.item_ptr->table_id;
         auto own = write ? std::nullopt : PrivateMvcc(table, key);
         const bool by_key = compute_server->UsesKeyRouting();
-        const auto node = SYSTEM_MODE == 4 ? mix_access_.at({table, key}).executor
+        const auto node = hybrid_rules_ ? item.node_id
+                        : SYSTEM_MODE == 4 ? mix_access_.at({table, key}).executor
                         : by_key ? compute_server->KeyOwner(table, key)
                                  : compute_server->get_node_id_by_page_id(table, rid.page_no_);
         item.node_id = node;
@@ -239,7 +251,7 @@ mvcc::Context DTX::ExportMvccParticipant(node_id_t node) {
 
 std::vector<DTX::MvccWrite> DTX::MvccWriteSet(bool changed_only) {
     CHECK(mvcc_snapshot_);
-    if (SYSTEM_MODE == 4) {
+    if (UsesMixRouting()) {
         std::vector<MvccWrite> writes;
         for (const auto& [id, rid] : locked_locks_) {
             const auto& route = mix_access_.at(id);
@@ -312,7 +324,7 @@ std::set<node_id_t> DTX::MvccReleaseNodes(const std::vector<MvccWrite>& writes) 
         return nodes;
     }
     for (const auto& write : writes)
-        nodes.insert(SYSTEM_MODE == 4 ? mix_access_.at({write.table, write.key}).executor
+        nodes.insert(UsesMixRouting() ? mix_access_.at({write.table, write.key}).executor
                                       : read_write_set[write.index].second.node_id);
     return nodes;
 }
@@ -321,13 +333,13 @@ std::map<node_id_t, std::vector<twopc_service::ItemID>> DTX::MvccItemMap(
         const std::vector<MvccWrite>& writes) const {
     std::map<node_id_t, std::vector<twopc_service::ItemID>> result;
     for (const auto& write : writes) {
-        const auto node = SYSTEM_MODE == 4 ? mix_access_.at({write.table, write.key}).executor
+        const auto node = UsesMixRouting() ? mix_access_.at({write.table, write.key}).executor
                                            : read_write_set[write.index].second.node_id;
         twopc_service::ItemID id;
         id.set_table_id(write.table);
         id.set_page_no(write.rid.page_no_);
         id.set_slot_id(write.rid.slot_no_);
-        if (SYSTEM_MODE == 4) id.set_key(write.key);
+        if (UsesMixRouting()) id.set_key(write.key);
         result[node].push_back(id);
     }
     return result;

@@ -87,6 +87,16 @@ class MetaManager {
     return index_cache_;
   }
 
+  // Built once from the prefetched benchmark index, independent of page residency.
+  const std::vector<itemkey_t>* GetPageKeys(table_id_t table, page_id_t page) const {
+    if (!page_cache_) return nullptr;
+    const auto& tables = page_cache_->getPageCache();
+    const auto it = tables.find(table);
+    if (it == tables.end()) return nullptr;
+    const auto row = it->second.find(page);
+    return row == it->second.end() ? nullptr : &row->second;
+  }
+
   // 是否启用随机生成的 key（与存储层 storage_node_config.json 中的 random_generate 一致）
   bool GetRandomGenerate() const { return random_generate_; }
 

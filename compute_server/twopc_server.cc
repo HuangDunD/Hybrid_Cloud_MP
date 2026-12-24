@@ -11,7 +11,9 @@ namespace twopc_service {
 namespace {
 // The participant uses the same page-access primitive as its transaction mode.
 Page* FetchPage(ComputeServer& server, table_id_t table, page_id_t page, bool exclusive,
-                benchmark_stats::Stage phase = benchmark_stats::StageCount, bool delegated = false, page_cost::TxnLockSample* lock_sample = nullptr) {
+                benchmark_stats::Stage phase = benchmark_stats::StageCount, bool delegated = false,
+                page_cost::TxnLockSample* lock_sample = nullptr, page_cost::StorageFetch* request_storage = nullptr,
+                benchmark_stats::FetchBreakdown* read_stages = nullptr) {
     if (SYSTEM_MODE == 2) {
         const auto epoch = phase == benchmark_stats::Execute && !delegated && table < 10000
             ? hybrid::Local().Active() : 0;
@@ -22,7 +24,8 @@ Page* FetchPage(ComputeServer& server, table_id_t table, page_id_t page, bool ex
         return frame;
     }
     CHECK(SYSTEM_MODE == 4);
-    return exclusive ? server.rpc_lazy_fetch_x_page(table, page, phase, false, delegated, lock_sample) : server.rpc_lazy_fetch_s_page(table, page, phase, delegated);
+    return exclusive ? server.rpc_lazy_fetch_x_page(table, page, phase, false, delegated, lock_sample, request_storage)
+                     : server.rpc_lazy_fetch_s_page(table, page, phase, delegated, request_storage, read_stages);
 }
 void ReleasePage(ComputeServer& server, table_id_t table, page_id_t page, bool exclusive) {
     if (SYSTEM_MODE == 2) {
@@ -609,12 +612,20 @@ void TwoPCServiceImpl::Abort(::google::protobuf::RpcController* controller,
 
 // **************** participant MVCC helpers ****************
 undo::RowImage ComputeServer::Read2pcVisibleRow(table_id_t table, const Rid& rid,
-                                                 const mvcc::Snapshot& snapshot) {
+                                                 const mvcc::Snapshot& snapshot,
+                                                 page_cost::StorageFetch* request_storage,
+                                                 benchmark_stats::ExecutionTiming* timing) {
+    using E = benchmark_stats::ExecutionTiming;
     const auto& reader = snapshot.context();
     const auto hdr = get_file_hdr_cached(table);
     std::optional<mvcc::TxnId> certified;
     for (;;) {
-        auto* page = twopc_service::FetchPage(*this, table, rid.page_no_, false, benchmark_stats::Execute, reader.id.home != getNodeID());
+        auto* page = twopc_service::FetchPage(*this, table, rid.page_no_, false, benchmark_stats::Execute,
+                                              reader.id.home != getNodeID(), nullptr, request_storage,
+                                              timing ? &timing->read : nullptr);
+        // The participant has no home timer. At home this nested scope
+        // restores LocalRecord on retries as well as on normal return.
+        E::Scope row_scope(timing, E::RowCopy);
         const auto key = twopc_service::KeyAt(page->get_data(), *hdr, rid.slot_no_);
         auto row = mvcc::CopyRow(page->get_data(), *hdr, twopc_service::Identify(table, rid, key));
         const auto* item = twopc_service::ItemAt(page->get_data(), *hdr, rid.slot_no_);
@@ -623,7 +634,9 @@ undo::RowImage ComputeServer::Read2pcVisibleRow(table_id_t table, const Rid& rid
             CHECK(item->timeStamp && (item->timeStamp & 255) == item->txn_home_node);
             owner = mvcc::TxnId{item->txn_home_node, item->timeStamp >> 8};
         }
+        if (timing) timing->Switch(E::Release, benchmark_stats::NowNs());
         twopc_service::ReleasePage(*this, table, rid.page_no_, false);
+        if (timing) timing->Switch(E::ReadVisibility, benchmark_stats::NowNs());
         // Before Prepare has installed this row, the lock is the only trace of
         // its pending creator. Never wait for the creator while holding the page.
         if (owner && !(*owner == reader.id) && !(row.version.creator == *owner) && !(owner == certified)) {
@@ -639,11 +652,11 @@ undo::RowImage ComputeServer::Read2pcVisibleRow(table_id_t table, const Rid& rid
 }
 
 char* ComputeServer::Fetch2pcReadRow(table_id_t table_id, const Rid& rid, const mvcc::Context& context,
-                                    bool* not_found) {
+                                    bool* not_found, page_cost::StorageFetch* request_storage) {
     CHECK(IsMvccWorkload());
     auto& snapshots = Mvcc().Snapshots();
     const auto snapshot = context.id.home == getNodeID() ? snapshots.Local(context) : snapshots.RemoteRead(context);
-    auto row = Read2pcVisibleRow(table_id, rid, snapshot);
+    auto row = Read2pcVisibleRow(table_id, rid, snapshot, request_storage);
     *not_found = row.version.deleted;
     return twopc_service::EncodeRow(row, *get_file_hdr_cached(table_id));
 }
@@ -652,7 +665,7 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
                                      tx_id_t tx_id, tx_id_t start_ts, node_id_t requester,
                                      uint64_t* holder_ts, node_id_t* holder_home, bool* conflict,
                                      itemkey_t* out_key, bool* full, const itemkey_t* locked_key, mvcc::WriteCheck* keyed_check,
-                                     page_cost::TxnLockSample* sample) {
+                                    page_cost::TxnLockSample* sample, page_cost::StorageFetch* request_storage) {
     CHECK(IsMvccWorkload());
     const auto snapshot = Mvcc().Participant(context);
     using Manager = undo::Manager;
@@ -667,11 +680,11 @@ char* ComputeServer::Fetch2pcWriteRow(table_id_t table_id, const Rid& rid, const
     const auto hdr = get_file_hdr_cached(table_id);
     const auto self = node_->getNodeID();
     Page* page = twopc_service::FetchPage(*this, table_id, rid.page_no_, true, benchmark_stats::Execute, requester != getNodeID(),
-                                           sample);
+                                           sample, request_storage);
     if (sample) sample->Resume();
     // A delegated writer may encounter a migrated MIX home lock after commit or abort.
     if (SYSTEM_MODE == 4 &&
-        !ResolveFinishedWriter(table_id, rid, tx_id, start_ts, requester, page, nullptr, sample)) {
+        !ResolveFinishedWriter(table_id, rid, tx_id, start_ts, requester, page, nullptr, sample, request_storage)) {
         twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
         ++mvcc_lock_conflicts_;
         *conflict = true;
@@ -790,9 +803,18 @@ void ComputeServer::HandleMvccGetDataItem(const twopc_service::GetDataItemReques
                                           table_id_t table_id, page_id_t page_id, int slot_id,
                                           bool lock) {
     const auto context = mvcc_2pc::DecodeContext(request->mvcc());
+    // Home accounts for the entire RPC, even when a later lock check fails.
+    page_cost::StorageFetch storage;
+    auto* request_storage = request->hybrid_collect_epoch_id() ? &storage : nullptr;
+    auto report_storage = [&] {
+        if (!storage.count) return;
+        response->set_storage_fetch_count(storage.count);
+        response->set_storage_fetch_ns(storage.ns);
+    };
     bool not_found = false;
     if (!lock) {
-        char* row = Fetch2pcReadRow(table_id, Rid{page_id, slot_id}, context, &not_found);
+        char* row = Fetch2pcReadRow(table_id, Rid{page_id, slot_id}, context, &not_found, request_storage);
+        report_storage();
         response->set_data(row, get_file_hdr_cached(table_id)->record_size_);
         delete[] row;
         response->set_not_found(not_found);
@@ -808,7 +830,8 @@ void ComputeServer::HandleMvccGetDataItem(const twopc_service::GetDataItemReques
     char* row = Fetch2pcWriteRow(table_id, Rid{page_id, slot_id}, context,
                                  request->transaction_id(), request->start_ts(), request->requester_node(),
                                  &holder_ts, &holder_home, &conflict, nullptr, &full, by_key ? &key : nullptr, &check,
-                                 request->hybrid_collect_epoch_id() ? &sample : nullptr);
+                                 request->hybrid_collect_epoch_id() ? &sample : nullptr, request_storage);
+    report_storage();
     if (sample.measured) {
         auto* observation = response->mutable_txn_lock();
         observation->set_elapsed_ns(sample.elapsed_ns);

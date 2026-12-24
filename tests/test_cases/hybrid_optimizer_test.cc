@@ -1,10 +1,22 @@
 #include "hybrid/optimizer.h"
+#include "hybrid/search_groups.h"
+#include "hybrid/page_rules.h"
+#include "hybrid/rules.h"
 #include "hybrid/phase_stats.h"
 #include "hybrid/collection.h"
+#include "dtx/benchmark_stats.h"
+#include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <map>
+#include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace hybrid;
@@ -47,17 +59,291 @@ struct Fixture {
             a->set_changed(true);
         }
     }
-    void Check(size_t group, const FixedRules& expected, double gain) {
+    std::string Check(size_t group, const FixedRules& expected, double gain) {
         index.Append(0, rows);
         std::ostringstream log;
-        const auto rules = Optimizer(index).Search(targets, costs, targets.size(), group, 8, log);
-        if (rules != expected || CostEvaluator(index).EvaluateFixedPages(rules, costs).net_saved_ns != gain)
+        const auto plan = Optimizer(index).SearchPlan(targets, costs, targets.size(), group, 8, log);
+        if (plan.rules != expected || plan.estimated_saved_ns != gain ||
+            CostEvaluator(index).EvaluateFixedPages(plan.rules, costs).net_saved_ns != gain)
             throw std::runtime_error("unexpected Hybrid search result: " + log.str());
+        return log.str();
     }
 };
+
+// Independent oracle: count one vote per distinct page pair in each raw
+// attempt, including the observed prefix of a transaction that aborted.
+void CheckSearchGroups() {
+    using Page = WorkloadIndex::PageKey;
+    std::mt19937 rng(42);
+    std::vector<std::pair<double, Page>> seeds;
+    ReadReply rows;
+    for (int i = 0; i < 30; ++i) {
+        const Page page{i % 3, 1 + i / 3};
+        seeds.emplace_back(i, page);
+        auto* txn = rows.add_transactions();
+        txn->set_complete(true);
+        txn->set_committed(true);
+        auto* a = txn->add_accesses();
+        a->set_table_id(page.first);
+        a->set_page_id(page.second);
+        a->set_reads(1);
+    }
+    for (int i = 0; i < 64; ++i) {
+        Transaction pattern;
+        pattern.set_complete(true);
+        pattern.set_committed(i % 3 != 0);
+        const int length = 2 + rng() % 12;
+        for (int j = 0; j < length; ++j) {
+            const auto page = seeds[rng() % seeds.size()].second;
+            auto* a = pattern.add_accesses();
+            a->set_table_id(page.first);
+            a->set_page_id(page.second);
+            a->set_reads(1);
+        }
+        for (int repeat = 0; repeat <= i % 5; ++repeat)
+            *rows.add_transactions() = pattern;
+    }
+    WorkloadIndex index(1);
+    index.Append(0, rows);
+    // Rank order differs from the page-key order used to break ties.
+    for (size_t limit : {30, 13, 2}) {
+        seeds.resize(limit);
+        std::set<Page> usable;
+        for (const auto& seed : seeds) usable.insert(seed.second);
+        std::map<Page, std::map<Page, int>> counts;
+        for (const auto& txn : index.Transactions()) {
+            std::set<Page> visited;
+            for (const auto& a : txn.record.accesses()) {
+                const Page page{a.table_id(), a.page_id()};
+                if (usable.count(page)) visited.insert(page);
+            }
+            for (const auto& p : visited)
+                for (const auto& q : visited) if (q != p) ++counts[p][q];
+        }
+        for (size_t width : {1, 2, 8, 0}) {
+            std::vector<std::vector<Page>> expected;
+            for (const auto& seed : seeds) {
+                std::vector<std::pair<int, Page>> order;
+                for (const auto& [other, count] : counts[seed.second])
+                    order.emplace_back(-count, other);
+                std::sort(order.begin(), order.end());
+                expected.push_back({seed.second});
+                for (const auto& neighbor : order) {
+                    if (expected.back().size() == width) break;
+                    expected.back().push_back(neighbor.second);
+                }
+            }
+            if (BuildSearchGroups(index, seeds, width) != expected)
+                throw std::runtime_error("Hybrid grouping changed seed order, neighbors or ties");
+        }
+    }
+}
+
+void CheckMinimumPageGain() {
+    Fixture f;
+    f.Page(1, 0, 1000);
+    f.Write({1});
+    f.index.Append(0, f.rows);
+    std::ostringstream log;
+    const auto filtered = Optimizer(f.index).SearchPlan(
+        f.targets, f.costs, 1, 1, 8, log, nullptr, 2.0);
+    if (!filtered.rules.empty())
+        throw std::runtime_error("minimum page gain did not filter a low-gain page");
+    const auto retained = Optimizer(f.index).SearchPlan(
+        f.targets, f.costs, 1, 1, 8, log, nullptr, 0.5);
+    if (retained.rules != f.targets)
+        throw std::runtime_error("minimum page gain filtered a qualifying page");
+}
 } // namespace
 
 int main() {
+    CheckSearchGroups();
+    CheckMinimumPageGain();
+    {
+        // A missing price on the first writer transition must still report
+        // the entire union of touched transactions, without double counting.
+        Fixture f;
+        f.Page(1, 1, 10);
+        f.Page(2, 1, 20);
+        f.Write({1, 2});
+        f.Write({2});
+        f.index.Append(0, f.rows);
+        f.costs.commit_ns.erase({1, false});
+        auto estimate = CostEvaluator(f.index).EvaluateFixedPages(f.targets, f.costs);
+        if (estimate.net_saved_ns || estimate.error.empty() || estimate.affected_transactions != 2)
+            throw std::runtime_error("incorrect coverage for unpriced plan");
+    }
+    {
+        RuleStore store;
+        const auto initial = store.Snapshot();
+        RuleSet input;
+        auto add = [&](int table, uint64_t key, int node) {
+            auto* r = input.add_keys();
+            r->set_table_id(table);
+            r->set_key(key);
+            r->set_target(node);
+        };
+        constexpr auto last = std::numeric_limits<uint64_t>::max();
+        input.set_version(7);
+        if (!initial->Empty() || initial->Size() != 0)
+            throw std::runtime_error("empty Hybrid route snapshot is not empty");
+        add(3, last, 1);
+        add(3, last - 2, 254);
+        add(3, last, 0);
+        store.Install(input);
+        const auto first = store.Snapshot();
+        if (initial->version || initial->Executor(3, last, 8) != 8 ||
+            first->version != 7 || first->Empty() || first->Size() != 2 ||
+            first->Executor(3, last, 8) != 0 ||
+            first->Executor(3, last - 1, 8) != 8 || first->Executor(3, last - 2, 8) != 254 ||
+            first->Executor(3, 0, 8) != 8 || first->Executor(1, last, 8) != 8)
+            throw std::runtime_error("incorrect dense Hybrid rule lookup");
+
+        input.set_version(8);
+        add(100003, last, 5);
+        add(-2, 1, 255);
+        add(100003, 0, 7);
+        add(3, last, 2);
+        add(-2, 2, 9001);
+        add(100003, last, 6);
+        store.Install(input);
+        const auto second = store.Snapshot();
+        input.Clear();
+        if (first->Executor(3, last, 8) != 0 || second->version != 8 ||
+            second->Executor(3, last, 8) != 2 || second->Executor(100003, last, 8) != 6 ||
+            second->Executor(100003, 0, 8) != 7 || second->Executor(100003, 1, 8) != 8 ||
+            second->Executor(-2, 1, 8) != 255 || second->Executor(-2, 2, 8) != 9001 ||
+            second->Executor(4, last, 8) != 8 || second->Executor(100004, last, 8) != 8)
+            throw std::runtime_error("incorrect mixed Hybrid rule lookup");
+
+        store.Install(input);
+        std::thread publisher([&] {
+            for (int i = 1; i <= 256; ++i) {
+                input.Clear();
+                input.set_version(i);
+                add(0, 42, i);
+                store.Install(input);
+            }
+        });
+        bool consistent = true;
+        for (int i = 0; i < 1024; ++i) {
+            const auto current = store.Snapshot();
+            if (current->Executor(0, 42, 0) != int(current->version)) consistent = false;
+        }
+        publisher.join();
+        if (!consistent || store.Snapshot()->Executor(0, 42, 0) != 256 ||
+            second->Executor(3, last, 8) != 2)
+            throw std::runtime_error("inconsistent Hybrid rule snapshot");
+    }
+    {
+        // One joint transfer with two changed pages on the same remote writer.
+        // Page 1 was sampled, so only page 2 can be repriced in calibration.
+        Fixture f, v;
+        f.Page(1, 1, 15);
+        f.Page(2, 1, 40);
+        f.Write({1, 2});
+        f.index.Append(0, f.rows);
+        v.Page(1, 1, 50000);
+        v.rows.mutable_costs(0)->set_operation("remote_write");
+        v.Page(2, 1, 1020);
+        v.rows.mutable_costs(1)->set_storage_fetch_ns(1000);
+        v.Write({2});
+        v.Write({2});
+        v.index.Append(0, v.rows);
+        const FixedRules sampled{{{0, 1}, 1}};
+        const Optimizer::FusionWindow window{v.index, sampled};
+        const Optimizer opt(f.index);
+        std::ostringstream original, checked;
+        const auto before = opt.SearchPlan(f.targets, f.costs, 2, 2, 8, original);
+        const auto after = opt.SearchPlan(f.targets, f.costs, 2, 2, 8, checked, &window);
+        // (15 + 40) - 20 originally, then (15 + 20 / 2) - 20.
+        if (before.rules != f.targets || before.estimated_saved_ns != 35 ||
+            after.rules != f.targets || after.estimated_saved_ns != 5 ||
+            original.str().find("validation") != std::string::npos ||
+            checked.str().find("checked=1 sampled=1 absent=0 invalid=0") == std::string::npos ||
+            checked.str().find("selected\t-1\t-1\t-1\tN/A\tN/A\t5\tpages=2") == std::string::npos)
+            throw std::runtime_error("Fusion validation did not preserve the joint plan");
+        f.costs.home_from_calibration = true;
+        f.costs.baseline_home_count = 1;
+        f.costs.baseline_home_ns = 95;
+        const auto zero = opt.SearchPlan(f.targets, f.costs, 2, 2, 8, checked, &window);
+        if (!zero.rules.empty() || zero.estimated_saved_ns != 0)
+            throw std::runtime_error("Fusion validation ignored the Home shift");
+    }
+    {
+        Fixture f, good, bad;
+        f.Page(1, 1, 30);
+        f.Write({1});
+        f.index.Append(0, f.rows);
+        good.Page(1, 1, 100);
+        good.Write({1});
+        good.index.Append(0, good.rows);
+        bad.Page(1, 1, 100);
+        bad.rows.mutable_costs(0)->set_operation("remote_write");
+        bad.Write({1});
+        bad.index.Append(0, bad.rows);
+        const FixedRules none;
+        const WorkloadIndex empty(2);
+        const Optimizer opt(f.index);
+        auto gain = [&](const WorkloadIndex& observed, const FixedRules& sampled) {
+            const Optimizer::FusionWindow check{observed, sampled};
+            std::ostringstream log;
+            return opt.SearchPlan(f.targets, f.costs, 1, 1, 8, log, &check).estimated_saved_ns;
+        };
+        if (gain(empty, none) || gain(bad.index, none) || gain(bad.index, f.targets) != 10 ||
+            gain(good.index, none) != 80)
+            throw std::runtime_error("incorrect handling of missing or sampled Fusion pages");
+        f.costs.home_from_calibration = true;
+        f.costs.baseline_home_count = 1;
+        f.costs.baseline_home_ns = 89;
+        if (gain(good.index, none) != 0)
+            throw std::runtime_error("a validation window must not revive a rejected proposal");
+    }
+    {
+        // The same transaction should switch from profitable to unprofitable
+        // when an incidental 1 ms storage RPC is removed from its Fusion cost.
+        Fixture f;
+        f.Page(1, 0, 1050000);
+        f.Write({1});
+        auto* first = f.rows.mutable_costs(0);
+        first->set_storage_fetch_count(1);
+        first->set_storage_fetch_ns(1000000);
+        first->set_log_wait_ns(10000);
+        f.rows.mutable_transactions(0)->set_protocol("2pc-cornus");
+        f.index.Append(0, f.rows);
+        WorkloadIndex calibration(2);
+        auto sample = [&](int node, const char* op, uint64_t n, uint64_t total, uint64_t storage) {
+            ReadReply rows;
+            auto* c = rows.add_costs();
+            c->set_page_id(1);
+            c->set_operation(op);
+            c->set_count(n);
+            c->set_total_ns(total);
+            c->set_storage_fetch_count(storage != 0);
+            c->set_storage_fetch_ns(storage);
+            calibration.Append(node, rows);
+        };
+        sample(0, "acquire_write", 2, 320000, 200000);
+        sample(1, "remote_write", 1, 800000, 700000);
+        sample(1, "remote_conflict_write", 1, 60000, 0);
+        for (bool exclude : {false, true}) {
+            Optimizer opt(f.index, exclude);
+            std::ostringstream costs, access, commits, search;
+            const auto table = opt.Calibrate(calibration, f.targets, 1, "2pc-cornus", costs, access, commits);
+            const auto price = CostEvaluator(f.index, exclude).EvaluateFixNewPage({0, 1}, 0, {}, table);
+            if (table.access_ns[0][1] != (exclude ? 60000 : 160000) ||
+                table.access_ns[1][1] != (exclude ? 80000 : 430000) ||
+                price.acquire_ns != (exclude ? 50000 : 1050000) ||
+                price.transfer_log_wait_ns != 10000 ||
+                price.execution_saved_ns != (exclude ? -10000 : 890000) ||
+                opt.Search(f.targets, table, 1, 1, 8, search).empty() != exclude)
+                throw std::runtime_error("Hybrid storage exclusion changed demand or mispriced a route");
+        }
+        std::ostringstream report;
+        if (!f.index.WritePageCostReport(report) ||
+            report.str().find("\t1\t1000.000\t50.000\t50.000\n") == std::string::npos)
+            throw std::runtime_error("Hybrid raw and adjusted page times do not reconcile");
+    }
     {
         PhaseStats stats;
         Transaction t;
@@ -89,6 +375,15 @@ int main() {
         observation.Begin(0, 42, 4, "2pc-cornus", 20);
         probe.Close(17);
         probe.Stop(17, {});
+        // Diagnostics belong to the window that admitted this transaction,
+        // even if the collector was closed before the final result arrived.
+        benchmark_stats::ExecutionTiming timer;
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+        timer.diagnose = true;
+#endif
+        timer.ns[benchmark_stats::ExecutionTiming::Other] = 2000;
+        timer.rule_lookup_ns = 220;
+        if (timer.diagnose) observation.RecordExecution(timer);
         observation.Finish(true, 2000, 3000, 0, true, 1000, 7000);
         ReadRequest request;
         request.set_hybrid_collect_epoch_id(17);
@@ -97,6 +392,60 @@ int main() {
         if (!reply.done() || reply.transactions_size() != 1 ||
             reply.transactions(0).begin_ns() != 1000 || reply.transactions(0).end_to_end_ns() != 7000)
             throw std::runtime_error("in-flight success lost at phase boundary");
+        ReadReply wire;
+        if (!wire.ParseFromString(reply.SerializeAsString()) || wire.transactions_size() != 1)
+            throw std::runtime_error("cannot decode observed transaction");
+        const auto& row = wire.transactions(0);
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+        if (row.execution_parts_size() != 44 || row.execution_parts(9) != 1780 ||
+            row.execution_parts(15) != 220 || row.execute_ns() != 2000)
+            throw std::runtime_error("wrong Hybrid diagnostic payload");
+#else
+        if (row.execution_parts_size()) throw std::runtime_error("unexpected Hybrid diagnostics");
+#endif
+        if (!probe.Start(18, 21)) throw std::runtime_error("cannot restart collection");
+        observation.Begin(0, 43, 4, "2pc-cornus", 21);
+        observation.Finish(false, 1000, 0, 300, true, 100, 1500);
+        probe.Close(18);
+        probe.Stop(18, {});
+        request.set_hybrid_collect_epoch_id(18);
+        ReadReply next;
+        probe.Read(request, next);
+        if (!next.done() || next.transactions_size() != 1 || next.transactions(0).transaction_id() != 43 ||
+            next.transactions(0).execution_parts_size())
+            throw std::runtime_error("old diagnostics leaked into new window");
+    }
+    {
+        auto& probe = Local();
+        TransactionObservation order;
+        if (order.ReserveUntil(NowNs() + 1000000) || order.Reserved())
+            throw std::runtime_error("PPS admitted between windows");
+        std::thread opener([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (!probe.Start(19, 22)) std::terminate();
+        });
+        const auto admitted = order.ReserveUntil(NowNs() + 2000000000);
+        opener.join();
+        if (!admitted || !order.Reserved() || order.Active())
+            throw std::runtime_error("PPS reservation lost");
+        // Close before the worker obtains its snapshot. Never count this
+        // transaction in the next window or let the coordinator miss it.
+        probe.Close(19);
+        probe.Stop(19, {});
+        if (probe.Start(20, 23)) throw std::runtime_error("advanced past pending PPS order");
+        order.Begin(1, 99, 4, "2pc-cornus", 22);
+        if (order.Reserved() || order.Id() != 19) throw std::runtime_error("wrong PPS window");
+        order.Finish(true, 1200, 2000, 0, true, 100, 3300);
+        ReadRequest request;
+        request.set_hybrid_collect_epoch_id(19);
+        ReadReply reply;
+        probe.Read(request, reply);
+        if (!reply.done() || reply.transactions_size() != 1 || reply.pending_transactions())
+            throw std::runtime_error("PPS order missing or counted twice");
+        if (!probe.Start(20, 23) || order.ReserveUntil(NowNs()))
+            throw std::runtime_error("PPS admitted past outer deadline");
+        probe.Close(20);
+        probe.Stop(20, {});
     }
     {
         // Rank by distinct transactions, including aborts. Page 1 has four
@@ -236,6 +585,50 @@ int main() {
         f.Check(1, f.targets, 15);
     }
     {
+        // No set of up to eight pages pays the 392 us second-writer cost.
+        // All ten pages also lose 1 us. Dropping page 10 from the full set
+        // keeps the Home writer and saves 9 * 45 - 392 = 13 us.
+        Fixture f;
+        for (int i = 1; i <= 9; ++i) f.Page(i, 1, 45000);
+        const FixedRules nine = f.targets;
+        f.Page(10, 0, 1000);
+        f.costs.access_ns[0][1] = 15000;
+        f.costs.commit_ns[{2, true}] = 392100;
+        f.Write({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+        const auto log = f.Check(8, nine, 13000);
+        if (log.find("forward\t-1\t-1\t-1\t0\t0\t0\tpages=0") == std::string::npos ||
+            log.find("reverse\t-1\t-1\t-1\t405000\t392000\t13000\tpages=9") == std::string::npos)
+            throw std::runtime_error("reverse search failed to escape the empty plan: " + log);
+    }
+    for (int second : {30, 40}) {
+        // Removing just one of pages 1 and 2 cannot eliminate the second
+        // writer. Reverse retains both. Forward must win at 17 vs 7 ns
+        // and keep its original rules when the two scores tie at 17 ns.
+        Fixture f;
+        f.Page(1, 1, 20);
+        f.Page(2, 1, second);
+        f.Page(3, 0, 17);
+        f.Write({1, 2, 3});
+        const auto log = f.Check(1, {{{0, 3}, 0}}, 17);
+        const auto reverse = second == 30 ? "67\t60\t7" : "77\t60\t17";
+        if (log.find("forward\t-1\t-1\t-1\t17\t0\t17\tpages=1") == std::string::npos ||
+            log.find(std::string("reverse\t-1\t-1\t-1\t") + reverse + "\tpages=3") == std::string::npos)
+            throw std::runtime_error("unexpected forward/reverse comparison: " + log);
+    }
+    {
+        // The full placement and all one-page deletions lack a commit
+        // bucket. Missing prices must not be mistaken for free commits.
+        Fixture f;
+        f.Page(1, 1, 500);
+        f.Page(2, 1, 500);
+        f.Page(3, 0, 17);
+        f.Write({1});
+        f.Write({2});
+        f.Write({3});
+        f.costs.commit_ns.erase({1, false});
+        f.Check(1, {{{0, 3}, 0}}, 17);
+    }
+    {
         // Neither single page is priceable. Both together have one remote
         // writer, even with repeated keys on a page and two identical patterns.
         Fixture f;
@@ -256,6 +649,54 @@ int main() {
         f.Write({1, 2});
         f.Write({2, 3});
         f.Check(2, {{{0, 2}, 2}, {{0, 3}, 2}}, 90);
+    }
+    {
+        // Neither page 1 nor 2 covers the second writer's 60 ns alone.
+        // Jointly they save 1 ns. Page 4 has positive execution savings
+        // but its single remote commit costs 20 ns extra.
+        Fixture f;
+        f.Page(1, 1, 31);
+        f.Page(2, 1, 30);
+        f.Page(3, 0, 5);
+        const FixedRules expected = f.targets;
+        f.Page(4, 2, 5);
+        f.Write({1, 2, 3});
+        f.Write({4});
+        f.Check(3, expected, 6);
+    }
+    {
+        // The group is entirely local. Reconsidering it from different seeds
+        // must keep just the two positive gains, without charging a commit.
+        Fixture f;
+        f.Page(1, 0, 11);
+        f.Page(2, 0, 10);
+        f.Page(3, 0, 30);
+        f.costs.access_ns[0][1] = 10.25;
+        f.Write({1, 2, 3});
+        f.Check(3, {{{0, 1}, 0}, {{0, 3}, 0}}, 20.5);
+    }
+    {
+        // No locally profitable page, but a negative Home shift pays for
+        // fixing the least expensive nonempty prefix.
+        Fixture f;
+        f.Page(1, 0, 5);
+        f.Page(2, 0, 7);
+        f.costs.access_ns[0][1] = 10.25;
+        f.costs.home_from_calibration = true;
+        f.costs.baseline_home_count = 1;
+        f.costs.baseline_home_ns = 130;
+        f.Write({1, 2});
+        f.Check(2, {{{0, 2}, 0}}, 26.75);
+    }
+    {
+        // Page 2 saves 2^-28 ns in isolation. Adding it to 2^30 ns in
+        // canonical double order ties the shorter plan, despite its sign.
+        Fixture f;
+        f.Page(1, 0, (1 << 30) + 1);
+        f.Page(2, 0, 1);
+        f.costs.access_ns[0][1] = 1.0 - 0x1p-28;
+        f.Write({1, 2});
+        f.Check(2, {{{0, 1}, 0}}, 1 << 30);
     }
     {
         // With equal scores, {1,2} precedes {2} and its extension {1,2,3}.
@@ -313,5 +754,61 @@ int main() {
             f.Write({i});
         }
         f.Check(1, f.targets, Optimizer::kMaxCandidates);
+    }
+    {
+        // Baseline saw two keys on page 1 and the same numeric key in another
+        // table. Complete rules must also route key 13 without merging tables.
+        Fixture f;
+        f.Write({1, 1});
+        auto* other = f.rows.mutable_transactions(0)->add_accesses();
+        other->set_table_id(1); other->set_page_id(1); other->set_key(11); other->set_reads(1);
+        f.index.Append(0, f.rows);
+        const FixedRules pages{{{0, 1}, 2}, {{1, 1}, 0}};
+        auto lookup = [](const PageKeysRequest& request, PageKeysReply& reply) {
+            for (const auto& page : request.pages()) {
+                auto* row = reply.add_pages();
+                *row->mutable_page() = page;
+                if (page.table_id() == 0) { row->add_keys(13); row->add_keys(12); }
+                row->add_keys(11);
+            }
+        };
+        const auto observed = Optimizer(f.index).Keys(pages, 2, "2pc");
+        const auto full = FullPageRules(f.index, pages, 3, "2pc", lookup);
+        if (observed.keys_size() != 3 || full.keys_size() != 4 || full.version() != 3 ||
+            full.protocol() != "2pc" || full.keys(2).key() != 13 || full.keys(2).target() != 2 ||
+            full.keys(3).table_id() != 1 || full.keys(3).key() != 11 || full.keys(3).target() != 0)
+            throw std::runtime_error("incorrect Hybrid full-page rules");
+        for (int failure = 0; failure < 3; ++failure) {
+            try {
+                FullPageRules(f.index, pages, 3, "2pc", [&](const auto& request, auto& reply) {
+                    lookup(request, reply);
+                    if (failure == 0) reply.mutable_pages()->RemoveLast();
+                    if (failure == 1) reply.mutable_pages(0)->mutable_keys()->RemoveLast();
+                    if (failure == 2) reply.mutable_pages(0)->add_keys(13);
+                });
+            } catch (const std::runtime_error&) { continue; }
+            throw std::runtime_error("accepted malformed Hybrid page index");
+        }
+    }
+    {
+        Fixture f;
+        for (int i = 1; i <= kPageBatchSize + 1; ++i) {
+            f.Page(i, 1, 1);
+            f.Write({i});
+        }
+        f.index.Append(0, f.rows);
+        int calls = 0;
+        auto lookup = [&](const PageKeysRequest& request, PageKeysReply& reply) {
+            ++calls;
+            for (const auto& page : request.pages()) {
+                auto* row = reply.add_pages();
+                *row->mutable_page() = page;
+                row->add_keys(10 * page.page_id() + 1);
+            }
+        };
+        const auto empty = FullPageRules(f.index, {}, 1, "2pc", lookup);
+        const auto full = FullPageRules(f.index, f.targets, 2, "2pc", lookup);
+        if (empty.keys_size() || calls != 2 || full.keys_size() != kPageBatchSize + 1)
+            throw std::runtime_error("incorrect Hybrid page lookup batching");
     }
 }

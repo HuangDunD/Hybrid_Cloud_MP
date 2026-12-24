@@ -30,6 +30,8 @@ message Transaction {
     // relative to observation admission, after snapshot creation.
     uint64 begin_ns = 15;
     uint64 end_to_end_ns = 16;
+    // Optional home execution diagnostics, discarded before optimizer indexing.
+    repeated uint64 execution_parts = 17 [packed = true];
 }
 message PageCost {
     int32 table_id = 1;
@@ -42,8 +44,14 @@ message PageCost {
     uint64 log_wait_count = 8;
     uint64 lock_rejected_count = 9;
     uint64 rejected_after_page_transfer_count = 10;
+    uint64 storage_fetch_count = 11;
+    uint64 storage_fetch_ns = 12; // Included in total_ns.
 }
-message Window { uint64 hybrid_collect_epoch_id = 1; uint64 rule_version = 2; }
+message Window {
+    uint64 hybrid_collect_epoch_id = 1;
+    uint64 rule_version = 2;
+    string phase = 3; // baseline, calibration, optimized for phase diagnostics
+}
 message Ack { bool ok = 1; string error = 2; }
 message ReadRequest {
     uint64 hybrid_collect_epoch_id = 1;
@@ -62,12 +70,32 @@ message ReadReply {
     uint64 transaction_cursor = 9;
     uint64 cost_cursor = 10;
     bool done = 11;
+    // Newline-delimited key=value diagnostics captured at the phase boundary.
+    string phase_diagnostics = 12;
+}
+message PageId { int32 table_id = 1; int32 page_id = 2; }
+message PageKeysRequest { repeated PageId pages = 1; }
+message PageKeys { PageId page = 1; repeated uint64 keys = 2; }
+message PageKeysReply {
+    string error = 1;
+    repeated PageKeys pages = 2; // Same order as in the request.
+}
+message PhaseBoundaryRequest {
+    enum Action {
+        PAUSE_ADMISSIONS = 0;
+        WAIT_IDLE = 1;
+        RESUME_ADMISSIONS = 2;
+        ISOLATE_STORAGE = 3;
+    }
+    Action action = 1;
 }
 service CollectionNode {
     rpc StartCollect(Window) returns (Ack);
     rpc StopCollect(Window) returns (Ack);
     rpc ReadCollected(ReadRequest) returns (ReadReply);
+    rpc GetPageKeys(PageKeysRequest) returns (PageKeysReply);
     rpc InstallRules(RuleSet) returns (Ack);
+    rpc PhaseBoundary(PhaseBoundaryRequest) returns (Ack);
 }
 message KeyRule { int32 table_id = 1; uint64 key = 2; int32 target = 3; }
 message RuleSet { uint64 version = 1; repeated KeyRule keys = 2; string protocol = 3; }
@@ -86,6 +114,12 @@ message OptimizeRequest {
     uint64 min_home_samples = 12;
     uint32 search_pages = 13; // 0 inherits candidate_pages, independently of calibration.
     reserved 14, 15, 16;
+    bool exclude_storage_fetch = 17;
+    bool fix_all_page_keys = 18;
+    bool validate_fusion = 19; // Check the proposal on pages still in Fusion during calibration.
+    bool calibration_grouped_pages = 20; // Select co-written groups first and fill the remaining budget by heat.
+    uint32 calibration_group_percent = 21; // 1..100 for grouped sampling. Zero preserves the 48% default.
+    double min_page_gain_us = 22; // Per-attempt page net gain required before joint search.
 }
 message OptimizeReply {
     bool complete = 1;
@@ -97,7 +131,11 @@ message OptimizeReply {
     double estimated_saved_ns = 7;
     string home_cost_source = 8;
 }
-message CollectRequest { uint32 seconds = 1; uint64 rule_version = 2; }
+message CollectRequest {
+    uint32 seconds = 1;
+    uint64 rule_version = 2;
+    string phase = 3; // Internal Hybrid optimization phase, empty for standalone collection.
+}
 message CollectReply {
     uint64 hybrid_collect_epoch_id = 1;
     bool complete = 2;

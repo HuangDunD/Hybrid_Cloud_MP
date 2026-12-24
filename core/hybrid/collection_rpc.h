@@ -11,17 +11,25 @@
 
 namespace hybrid {
 class CollectionNodeImpl : public CollectionNode {
+    using LookupKeys = std::function<const std::vector<uint64_t>*(int, int)>;
     std::mutex control_;
     std::function<std::vector<PageCost>(uint64_t)> costs_;
     std::function<std::string(const RuleSet&)> install_;
+    LookupKeys lookup_keys_;
+    std::function<std::string(PhaseBoundaryRequest::Action)> phase_boundary_;
 public:
     explicit CollectionNodeImpl(std::function<std::vector<PageCost>(uint64_t)> costs,
-                                std::function<std::string(const RuleSet&)> install = {})
-        : costs_(std::move(costs)), install_(std::move(install)) {}
+                                std::function<std::string(const RuleSet&)> install = {},
+                                LookupKeys lookup_keys = {},
+                                std::function<std::string(PhaseBoundaryRequest::Action)> phase_boundary = {})
+        : costs_(std::move(costs)), install_(std::move(install)), lookup_keys_(std::move(lookup_keys)),
+          phase_boundary_(std::move(phase_boundary)) {}
     void StartCollect(google::protobuf::RpcController*, const Window*, Ack*, google::protobuf::Closure*) override;
     void StopCollect(google::protobuf::RpcController*, const Window*, Ack*, google::protobuf::Closure*) override;
     void ReadCollected(google::protobuf::RpcController*, const ReadRequest*, ReadReply*, google::protobuf::Closure*) override;
+    void GetPageKeys(google::protobuf::RpcController*, const PageKeysRequest*, PageKeysReply*, google::protobuf::Closure*) override;
     void InstallRules(google::protobuf::RpcController*, const RuleSet*, Ack*, google::protobuf::Closure*) override;
+    void PhaseBoundary(google::protobuf::RpcController*, const PhaseBoundaryRequest*, Ack*, google::protobuf::Closure*) override;
 };
 
 // Hosted by remote_node. One window at a time, no workload barrier.
@@ -43,6 +51,7 @@ public:
     void Collect(google::protobuf::RpcController*, const CollectRequest*, CollectReply*, google::protobuf::Closure*) override;
     // Invoked by meta server at its existing workload-start/prewarm barrier.
     void Optimize(const OptimizeRequest&, OptimizeReply&);
+    std::string PhaseBoundary(PhaseBoundaryRequest::Action);
     void WorkloadFinished() {
         workload_finished_.store(true);
         std::lock_guard<bthread::Mutex> wait(control_); // drain RPC collection before nodes leave the barrier

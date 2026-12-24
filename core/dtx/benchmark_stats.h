@@ -8,7 +8,9 @@
 #include <ostream>
 #include <map>
 #include <string>
+#include <sstream>
 #include <stdexcept>
+#include <thread>
 
 // Coordinator-side measurements. Each DTX owns its counters; workers merge them
 // under the existing statistics mutex after execution, never on the hot path.
@@ -34,6 +36,10 @@ struct Runtime {
     std::atomic<uint64_t> start_ns{0}, last_finish_ns{0};
     std::atomic<uint64_t> attempts{0}, commits{0}, aborts{0};
     std::atomic<uint64_t> window_attempts{0}, window_commits{0}, window_aborts{0};
+    // Hybrid pauses admissions while the storage layer checkpoints the end of
+    // calibration. Attempts already in flight are allowed to finish.
+    std::atomic<bool> admissions_paused{false};
+    std::atomic<uint64_t> active_attempts{0};
     uint64_t end_ns = 0; // Written only after all workers have finished.
     void Configure(const std::string& mode, double seconds, double prewarm = 10) {
         if ((mode != "count" && mode != "time") || !(seconds > 0 && seconds <= 86400))
@@ -47,7 +53,13 @@ struct Runtime {
     void Start(uint64_t now = NowNs()) { start_ns.store(now); }
     bool WithinWindow(uint64_t now) const { return (!timed && phase.load() != Prewarm) || now < Deadline(); }
     bool TryStart(uint64_t local_attempts, uint64_t limit, uint64_t now = NowNs()) {
+        if (admissions_paused.load(std::memory_order_acquire)) return false;
         if ((timed || phase.load() == Prewarm) ? !WithinWindow(now) : local_attempts >= limit) return false;
+        active_attempts.fetch_add(1, std::memory_order_acq_rel);
+        if (admissions_paused.load(std::memory_order_acquire)) {
+            active_attempts.fetch_sub(1, std::memory_order_acq_rel);
+            return false;
+        }
         attempts.fetch_add(1, std::memory_order_relaxed);
         window_attempts.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -58,7 +70,13 @@ struct Runtime {
             (success ? window_commits : window_aborts).fetch_add(1, std::memory_order_relaxed);
         auto last = last_finish_ns.load();
         while (last < now && !last_finish_ns.compare_exchange_weak(last, now)) {}
+        active_attempts.fetch_sub(1, std::memory_order_acq_rel);
     }
+    void PauseAdmissions() { admissions_paused.store(true, std::memory_order_release); }
+    void WaitAdmissionsIdle() const {
+        while (active_attempts.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+    }
+    void ResumeAdmissions() { admissions_paused.store(false, std::memory_order_release); }
     void Stop() { end_ns = std::max(last_finish_ns.load(), timed ? Deadline() : start_ns.load()); }
     double MeasuredSeconds() const {
         return timed ? run_seconds : static_cast<double>(end_ns - start_ns.load()) / 1e9;
@@ -179,9 +197,15 @@ struct CommitRow {
 // overlap coordinator phase times and are not a transaction critical path.
 enum LogWait { CommitLog, PrepareLog, DecisionLog, AbortLog, PageLog, LogWaitCount };
 inline constexpr const char* log_wait_names[] = {"commit_log", "prepare_log", "decision_log", "abort_log", "page_log"};
+struct LogWaitRow;
+inline void ObservePhaseNamedTiming(const LogWaitRow*, uint64_t);
 struct LogWaitRow {
     std::atomic<uint64_t> count{0}, total_ns{0};
-    void Add(uint64_t ns) { count.fetch_add(1, std::memory_order_relaxed); total_ns.fetch_add(ns, std::memory_order_relaxed); }
+    void Add(uint64_t ns) {
+        count.fetch_add(1, std::memory_order_relaxed);
+        total_ns.fetch_add(ns, std::memory_order_relaxed);
+        ObservePhaseNamedTiming(this, ns);
+    }
     void Reset() { count = 0; total_ns = 0; }
     void Dump(std::ostream& out, const char* name) const {
         out << name << "_count=" << count.load(std::memory_order_relaxed) << '\n'
@@ -189,15 +213,42 @@ struct LogWaitRow {
     }
 };
 
+// Phase-local instrumentation used by Hybrid's three collection windows.
+// The normal benchmark counters remain lifetime totals.  These counters are
+// reset at a phase boundary and are returned with the final collection cursor,
+// so the optimizer can compare WAL pressure with its per-phase transaction
+// timings without changing the transaction protocol.
+enum class PhaseTimer { None, TsoCommitRpc };
+inline void ObservePhaseTimer(PhaseTimer, uint64_t);
+inline void ObservePhaseCommitWalWait(uint64_t);
+inline void ObservePhaseWalFlush(uint64_t batch_bytes, uint64_t batch_records,
+                                 uint64_t queued_ns);
+inline void ObservePhaseWalFlushResult(uint64_t batch_bytes, uint64_t batch_records,
+                                       uint64_t storage_ns, uint64_t write_ns,
+                                       uint64_t sync_ns);
+inline void ObservePhaseWalBatch(size_t bucket, uint64_t queue_ns, uint64_t rpc_ns,
+                                 uint64_t resume_ns, uint64_t storage_ns,
+                                 uint64_t write_ns, uint64_t sync_ns,
+                                 uint64_t before_dequeue_ns,
+                                 uint64_t previous_rpc_overlap_ns,
+                                 uint64_t batch_bytes, uint64_t batch_records,
+                                 int log_type);
+
 // Elapsed wall time at the caller, including blocking and scheduling.
 class ScopedTimer {
 public:
-    explicit ScopedTimer(LogWaitRow& row) : row_(row), start_(NowNs()) {}
+    explicit ScopedTimer(LogWaitRow& row, PhaseTimer phase = PhaseTimer::None)
+        : row_(row), phase_(phase), start_(NowNs()) {}
     ScopedTimer(const ScopedTimer&) = delete;
     ScopedTimer& operator=(const ScopedTimer&) = delete;
-    ~ScopedTimer() { row_.Add(NowNs() - start_); }
+    ~ScopedTimer() {
+        const auto elapsed = NowNs() - start_;
+        row_.Add(elapsed);
+        ObservePhaseTimer(phase_, elapsed);
+    }
 private:
     LogWaitRow& row_;
+    PhaseTimer phase_;
     uint64_t start_;
 };
 
@@ -307,12 +358,312 @@ struct HomeCommitBatchStats {
 inline constexpr std::array<uint64_t, 5> home_wal_byte_limits{4096, 8192, 12288, 16384, 32768};
 inline std::array<HomeCommitBatchStats, home_wal_byte_limits.size() + 1> home_wal_batches;
 inline std::array<LogWaitRow, 2> remote_fetch; // successful reply, conflict reply
+
+struct PhaseWalBatchStats {
+    std::atomic<uint64_t> count{0}, bytes{0}, records{0};
+    std::atomic<uint64_t> queue_ns{0}, rpc_ns{0}, resume_ns{0};
+    std::atomic<uint64_t> storage_ns{0}, write_ns{0}, fdatasync_ns{0};
+    std::atomic<uint64_t> before_dequeue_ns{0}, previous_rpc_overlap_ns{0};
+    void Reset() {
+        count = 0; bytes = 0; records = 0;
+        queue_ns = 0; rpc_ns = 0; resume_ns = 0;
+        storage_ns = 0; write_ns = 0; fdatasync_ns = 0;
+        before_dequeue_ns = 0; previous_rpc_overlap_ns = 0;
+    }
+};
+
+// One row per actual ComputeServer::LogFlush invocation. The existing
+// PhaseWalBatchStats rows are weighted by every waiter in a batch. These
+// counters describe the actual flush stream and expose batches that cross a
+// phase boundary.
+struct PhaseFlushStats {
+    // Timing returned by the storage ACK. A stream ACK may cover several
+    // producer batches, so these counters describe actual durable writes.
+    static constexpr size_t TimingBucketCount = 6;
+    inline static constexpr const char* timing_bucket_names[TimingBucketCount] = {
+        "le10us", "le20us", "le50us", "le100us", "le200us", "gt200us"};
+    std::atomic<uint64_t> count{0}, bytes{0}, records{0};
+    std::atomic<uint64_t> max_bytes{0}, max_records{0};
+    std::atomic<uint64_t> queue_ns{0};
+    std::atomic<uint64_t> result_count{0}, result_bytes{0}, result_records{0};
+    std::atomic<uint64_t> result_storage_ns{0}, result_write_ns{0}, result_sync_ns{0};
+    std::atomic<uint64_t> result_max_write_ns{0}, result_max_sync_ns{0};
+    std::array<std::atomic<uint64_t>, TimingBucketCount> result_write_buckets{};
+    std::array<std::atomic<uint64_t>, TimingBucketCount> result_sync_buckets{};
+    void Reset() {
+        count = 0; bytes = 0; records = 0;
+        max_bytes = 0; max_records = 0; queue_ns = 0;
+        result_count = 0; result_bytes = 0; result_records = 0;
+        result_storage_ns = 0; result_write_ns = 0; result_sync_ns = 0;
+        result_max_write_ns = 0; result_max_sync_ns = 0;
+        for (auto& bucket : result_write_buckets) bucket = 0;
+        for (auto& bucket : result_sync_buckets) bucket = 0;
+    }
+    void Add(uint64_t batch_bytes, uint64_t batch_records, uint64_t queued_ns) {
+        count.fetch_add(1, std::memory_order_relaxed);
+        bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
+        records.fetch_add(batch_records, std::memory_order_relaxed);
+        queue_ns.fetch_add(queued_ns, std::memory_order_relaxed);
+        auto update_max = [](std::atomic<uint64_t>& target, uint64_t value) {
+            auto previous = target.load(std::memory_order_relaxed);
+            while (previous < value &&
+                   !target.compare_exchange_weak(previous, value,
+                                                 std::memory_order_relaxed,
+                                                 std::memory_order_relaxed)) {}
+        };
+        update_max(max_bytes, batch_bytes);
+        update_max(max_records, batch_records);
+    }
+    static size_t TimingBucket(uint64_t ns) {
+        constexpr uint64_t us = 1000;
+        if (ns <= 10 * us) return 0;
+        if (ns <= 20 * us) return 1;
+        if (ns <= 50 * us) return 2;
+        if (ns <= 100 * us) return 3;
+        if (ns <= 200 * us) return 4;
+        return 5;
+    }
+    void AddResult(uint64_t batch_bytes, uint64_t batch_records,
+                   uint64_t storage_ns, uint64_t write_ns, uint64_t sync_ns) {
+        result_count.fetch_add(1, std::memory_order_relaxed);
+        result_bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
+        result_records.fetch_add(batch_records, std::memory_order_relaxed);
+        result_storage_ns.fetch_add(storage_ns, std::memory_order_relaxed);
+        result_write_ns.fetch_add(write_ns, std::memory_order_relaxed);
+        result_sync_ns.fetch_add(sync_ns, std::memory_order_relaxed);
+        auto update_max = [](std::atomic<uint64_t>& target, uint64_t value) {
+            auto previous = target.load(std::memory_order_relaxed);
+            while (previous < value &&
+                   !target.compare_exchange_weak(previous, value,
+                                                 std::memory_order_relaxed,
+                                                 std::memory_order_relaxed)) {}
+        };
+        update_max(result_max_write_ns, write_ns);
+        update_max(result_max_sync_ns, sync_ns);
+        result_write_buckets[TimingBucket(write_ns)].fetch_add(1, std::memory_order_relaxed);
+        result_sync_buckets[TimingBucket(sync_ns)].fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+struct PhaseDiagnostics {
+    LogWaitRow commit_wal_wait;
+    LogWaitRow tso_commit_rpc;
+    LogWaitRow tit_local_commit, tit_status_rpc, tit_pending_wait;
+    LogWaitRow tit_lock_local, tit_lock_rpc, remote_release_completion;
+    LogWaitRow cornus_notify_ahead, cornus_notify_behind;
+    PhaseFlushStats flushes;
+    std::array<PhaseWalBatchStats, home_wal_byte_limits.size() + 1> batches;
+    std::array<std::array<PhaseWalBatchStats, home_wal_byte_limits.size() + 1>, LogWaitCount> log_batches;
+    void Reset() {
+        commit_wal_wait.Reset(); tso_commit_rpc.Reset();
+        tit_local_commit.Reset(); tit_status_rpc.Reset(); tit_pending_wait.Reset();
+        tit_lock_local.Reset(); tit_lock_rpc.Reset(); remote_release_completion.Reset();
+        cornus_notify_ahead.Reset(); cornus_notify_behind.Reset();
+        flushes.Reset();
+        for (auto& batch : batches) batch.Reset();
+        for (auto& log : log_batches)
+            for (auto& batch : log) batch.Reset();
+    }
+};
+
+inline constexpr const char* phase_diagnostic_names[] = {"baseline", "calibration", "optimized"};
+inline std::array<PhaseDiagnostics, 3> phase_diagnostics;
+inline std::atomic<int> active_phase_diagnostics{-1};
+
+inline void ObservePhaseNamedTiming(const LogWaitRow* row, uint64_t elapsed_ns) {
+    const int index = active_phase_diagnostics.load(std::memory_order_acquire);
+    if (index < 0) return;
+    auto add = [elapsed_ns](LogWaitRow& target) {
+        target.count.fetch_add(1, std::memory_order_relaxed);
+        target.total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    };
+    // commit_wal_wait and tso_commit_rpc have dedicated phase timers below.
+    // Avoid adding them here a second time.
+    if (row == &tit_local_commit) add(phase_diagnostics[index].tit_local_commit);
+    else if (row == &tit_status_rpc) add(phase_diagnostics[index].tit_status_rpc);
+    else if (row == &tit_pending_wait) add(phase_diagnostics[index].tit_pending_wait);
+    else if (row == &tit_lock_local) add(phase_diagnostics[index].tit_lock_local);
+    else if (row == &tit_lock_rpc) add(phase_diagnostics[index].tit_lock_rpc);
+    else if (row == &remote_release_completion) add(phase_diagnostics[index].remote_release_completion);
+    else if (row == &cornus_notify_ahead) add(phase_diagnostics[index].cornus_notify_ahead);
+    else if (row == &cornus_notify_behind) add(phase_diagnostics[index].cornus_notify_behind);
+}
+
+inline int PhaseDiagnosticIndex(const std::string& phase) {
+    for (size_t i = 0; i < std::size(phase_diagnostic_names); ++i)
+        if (phase == phase_diagnostic_names[i]) return static_cast<int>(i);
+    return -1;
+}
+
+inline bool BeginPhaseDiagnostics(const std::string& phase) {
+    const int index = PhaseDiagnosticIndex(phase);
+    if (index < 0) return false;
+    phase_diagnostics[index].Reset();
+    active_phase_diagnostics.store(index, std::memory_order_release);
+    return true;
+}
+
+inline std::string TakePhaseDiagnostics() {
+    const int index = active_phase_diagnostics.exchange(-1, std::memory_order_acq_rel);
+    if (index < 0) return {};
+    const auto& phase = phase_diagnostics[index];
+    auto load = [](const std::atomic<uint64_t>& value) {
+        return value.load(std::memory_order_relaxed);
+    };
+    uint64_t batch_count = 0, batch_bytes = 0, batch_records = 0;
+    uint64_t queue_ns = 0, rpc_ns = 0, resume_ns = 0, storage_ns = 0;
+    uint64_t write_ns = 0, fdatasync_ns = 0, before_dequeue_ns = 0, overlap_ns = 0;
+    std::ostringstream out;
+    out << "phase=" << phase_diagnostic_names[index] << '\n'
+        << "commit_wal_wait_count=" << load(phase.commit_wal_wait.count) << '\n'
+        << "commit_wal_wait_ns=" << load(phase.commit_wal_wait.total_ns) << '\n'
+        << "tso_commit_rpc_count=" << load(phase.tso_commit_rpc.count) << '\n'
+        << "tso_commit_rpc_ns=" << load(phase.tso_commit_rpc.total_ns) << '\n';
+    out << "phase_flush_count=" << load(phase.flushes.count) << '\n'
+        << "phase_flush_bytes=" << load(phase.flushes.bytes) << '\n'
+        << "phase_flush_records=" << load(phase.flushes.records) << '\n'
+        << "phase_flush_max_bytes=" << load(phase.flushes.max_bytes) << '\n'
+        << "phase_flush_max_records=" << load(phase.flushes.max_records) << '\n'
+        << "phase_flush_queue_ns=" << load(phase.flushes.queue_ns) << '\n'
+        << "phase_flush_result_count=" << load(phase.flushes.result_count) << '\n'
+        << "phase_flush_result_bytes=" << load(phase.flushes.result_bytes) << '\n'
+        << "phase_flush_result_records=" << load(phase.flushes.result_records) << '\n'
+        << "phase_flush_result_storage_ns=" << load(phase.flushes.result_storage_ns) << '\n'
+        << "phase_flush_result_write_ns=" << load(phase.flushes.result_write_ns) << '\n'
+        << "phase_flush_result_sync_ns=" << load(phase.flushes.result_sync_ns) << '\n'
+        << "phase_flush_result_max_write_ns=" << load(phase.flushes.result_max_write_ns) << '\n'
+        << "phase_flush_result_max_sync_ns=" << load(phase.flushes.result_max_sync_ns) << '\n';
+    for (size_t i = 0; i < PhaseFlushStats::TimingBucketCount; ++i) {
+        out << "phase_flush_result_write_" << PhaseFlushStats::timing_bucket_names[i]
+            << "=" << load(phase.flushes.result_write_buckets[i]) << '\n'
+            << "phase_flush_result_sync_" << PhaseFlushStats::timing_bucket_names[i]
+            << "=" << load(phase.flushes.result_sync_buckets[i]) << '\n';
+    }
+    auto dump_named = [&out, &load](const char* name, const LogWaitRow& row) {
+        out << name << "_count=" << load(row.count) << '\n'
+            << name << "_ns=" << load(row.total_ns) << '\n';
+    };
+    dump_named("tit_local_commit", phase.tit_local_commit);
+    dump_named("tit_status_rpc", phase.tit_status_rpc);
+    dump_named("tit_pending_wait", phase.tit_pending_wait);
+    dump_named("tit_lock_local", phase.tit_lock_local);
+    dump_named("tit_lock_rpc", phase.tit_lock_rpc);
+    dump_named("remote_release_completion", phase.remote_release_completion);
+    dump_named("cornus_notify_ahead", phase.cornus_notify_ahead);
+    dump_named("cornus_notify_behind", phase.cornus_notify_behind);
+    for (size_t i = 0; i < phase.batches.size(); ++i) {
+        const auto& batch = phase.batches[i];
+        const auto bucket = i < home_wal_byte_limits.size()
+            ? "le" + std::to_string(home_wal_byte_limits[i]) : "larger";
+        out << "wal_batch_" << bucket << "_count=" << load(batch.count) << '\n'
+            << "wal_batch_" << bucket << "_bytes=" << load(batch.bytes) << '\n'
+            << "wal_batch_" << bucket << "_records=" << load(batch.records) << '\n'
+            << "wal_batch_" << bucket << "_fdatasync_ns=" << load(batch.fdatasync_ns) << '\n';
+        batch_count += load(batch.count); batch_bytes += load(batch.bytes);
+        batch_records += load(batch.records); queue_ns += load(batch.queue_ns);
+        rpc_ns += load(batch.rpc_ns); resume_ns += load(batch.resume_ns);
+        storage_ns += load(batch.storage_ns); write_ns += load(batch.write_ns);
+        fdatasync_ns += load(batch.fdatasync_ns);
+        before_dequeue_ns += load(batch.before_dequeue_ns);
+        overlap_ns += load(batch.previous_rpc_overlap_ns);
+    }
+    out << "wal_batch_count=" << batch_count << '\n'
+        << "wal_batch_bytes=" << batch_bytes << '\n'
+        << "wal_batch_records=" << batch_records << '\n'
+        << "wal_batch_queue_ns=" << queue_ns << '\n'
+        << "wal_batch_rpc_ns=" << rpc_ns << '\n'
+        << "wal_batch_resume_ns=" << resume_ns << '\n'
+        << "wal_batch_storage_ns=" << storage_ns << '\n'
+        << "wal_batch_write_ns=" << write_ns << '\n'
+        << "wal_batch_fdatasync_ns=" << fdatasync_ns << '\n'
+        << "wal_batch_before_dequeue_ns=" << before_dequeue_ns << '\n'
+        << "wal_batch_previous_rpc_overlap_ns=" << overlap_ns << '\n';
+    for (size_t log = 0; log < phase.log_batches.size(); ++log) {
+        uint64_t log_count = 0, log_bytes = 0, log_records = 0;
+        uint64_t log_queue = 0, log_rpc = 0, log_resume = 0;
+        uint64_t log_storage = 0, log_write = 0, log_sync = 0;
+        for (const auto& batch : phase.log_batches[log]) {
+            log_count += load(batch.count); log_bytes += load(batch.bytes);
+            log_records += load(batch.records); log_queue += load(batch.queue_ns);
+            log_rpc += load(batch.rpc_ns); log_resume += load(batch.resume_ns);
+            log_storage += load(batch.storage_ns); log_write += load(batch.write_ns);
+            log_sync += load(batch.fdatasync_ns);
+        }
+        const std::string prefix = std::string("wal_log_") + log_wait_names[log] + "_";
+        out << prefix << "batch_count=" << log_count << '\n'
+            << prefix << "batch_bytes=" << log_bytes << '\n'
+            << prefix << "batch_records=" << log_records << '\n'
+            << prefix << "queue_ns=" << log_queue << '\n'
+            << prefix << "rpc_ns=" << log_rpc << '\n'
+            << prefix << "resume_ns=" << log_resume << '\n'
+            << prefix << "storage_ns=" << log_storage << '\n'
+            << prefix << "write_ns=" << log_write << '\n'
+            << prefix << "fdatasync_ns=" << log_sync << '\n';
+    }
+    return out.str();
+}
+
+inline void ObservePhaseTimer(PhaseTimer timer, uint64_t elapsed_ns) {
+    if (timer != PhaseTimer::TsoCommitRpc) return;
+    const int index = active_phase_diagnostics.load(std::memory_order_acquire);
+    if (index >= 0) phase_diagnostics[index].tso_commit_rpc.Add(elapsed_ns);
+}
+
+inline void ObservePhaseCommitWalWait(uint64_t elapsed_ns) {
+    const int index = active_phase_diagnostics.load(std::memory_order_acquire);
+    if (index >= 0) phase_diagnostics[index].commit_wal_wait.Add(elapsed_ns);
+}
+
+inline void ObservePhaseWalFlush(uint64_t batch_bytes, uint64_t batch_records,
+                                 uint64_t queued_ns) {
+    const int index = active_phase_diagnostics.load(std::memory_order_acquire);
+    if (index >= 0)
+        phase_diagnostics[index].flushes.Add(batch_bytes, batch_records, queued_ns);
+}
+
+inline void ObservePhaseWalFlushResult(uint64_t batch_bytes, uint64_t batch_records,
+                                       uint64_t storage_ns, uint64_t write_ns,
+                                       uint64_t sync_ns) {
+    const int index = active_phase_diagnostics.load(std::memory_order_acquire);
+    if (index >= 0)
+        phase_diagnostics[index].flushes.AddResult(batch_bytes, batch_records,
+                                                   storage_ns, write_ns, sync_ns);
+}
+
+inline void ObservePhaseWalBatch(size_t bucket, uint64_t queue_ns, uint64_t rpc_ns,
+                                 uint64_t resume_ns, uint64_t storage_ns,
+                                 uint64_t write_ns, uint64_t sync_ns,
+                                 uint64_t before_dequeue_ns,
+                                 uint64_t previous_rpc_overlap_ns,
+                                 uint64_t batch_bytes, uint64_t batch_records,
+                                 int log_type) {
+    const int index = active_phase_diagnostics.load(std::memory_order_acquire);
+    if (index < 0 || bucket >= phase_diagnostics[index].batches.size()) return;
+    auto add = [&](PhaseWalBatchStats& stats) {
+        stats.count.fetch_add(1, std::memory_order_relaxed);
+        stats.bytes.fetch_add(batch_bytes, std::memory_order_relaxed);
+        stats.records.fetch_add(batch_records, std::memory_order_relaxed);
+        stats.queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
+        stats.rpc_ns.fetch_add(rpc_ns, std::memory_order_relaxed);
+        stats.resume_ns.fetch_add(resume_ns, std::memory_order_relaxed);
+        stats.storage_ns.fetch_add(storage_ns, std::memory_order_relaxed);
+        stats.write_ns.fetch_add(write_ns, std::memory_order_relaxed);
+        stats.fdatasync_ns.fetch_add(sync_ns, std::memory_order_relaxed);
+        stats.before_dequeue_ns.fetch_add(before_dequeue_ns, std::memory_order_relaxed);
+        stats.previous_rpc_overlap_ns.fetch_add(previous_rpc_overlap_ns, std::memory_order_relaxed);
+    };
+    add(phase_diagnostics[index].batches[bucket]);
+    if (log_type >= 0 && log_type < LogWaitCount)
+        add(phase_diagnostics[index].log_batches[log_type][bucket]);
+}
+
 // No active transactions or statistics-producing RPCs at this boundary.
 // Worker readiness/configuration are synchronization state, not measurements.
 inline void ResetBenchmarkStats() {
     runtime.start_ns = 0; runtime.last_finish_ns = 0; runtime.end_ns = 0;
     runtime.attempts = 0; runtime.commits = 0; runtime.aborts = 0;
     runtime.window_attempts = 0; runtime.window_commits = 0; runtime.window_aborts = 0;
+    runtime.admissions_paused = false; runtime.active_attempts = 0;
     for (auto& phase : page_access)
         for (auto& row : phase) {
             row.count = 0; row.total_ns = 0; row.local_lock_ns = 0;
@@ -324,6 +675,8 @@ inline void ResetBenchmarkStats() {
     for (auto& row : remote_fetch) row.Reset();
     for (auto& row : log_details) row.Reset();
     for (auto& row : home_wal_batches) row.Reset();
+    active_phase_diagnostics.store(-1, std::memory_order_release);
+    for (auto& phase : phase_diagnostics) phase.Reset();
 }
 inline void DumpRemoteFetch(std::ostream& out) {
     for (size_t i = 0; i < remote_fetch.size(); ++i) {
@@ -346,6 +699,107 @@ inline void DumpLogWaits(std::ostream& out) {
     }
 }
 
+// Subtotals of the calling DTX's local page fetches. Permission stages are
+// disjoint except log_wait, which is reported by the push path itself.
+struct FetchBreakdown {
+    enum Item { ReadyCount, ReadyNs, PermissionCount, PermissionNs, LockNs,
+                ManagerCount, ManagerNs, RpcCount, RpcNs, PushCount, PushNs,
+                PendingCount, PendingNs, LogWaitNs, Count };
+    static constexpr std::array<const char*, Count> names{
+        "ready_count", "ready_ns", "permission_count", "permission_ns", "local_lock_ns",
+        "manager_local_count", "manager_local_ns", "rpc_count", "rpc_ns", "push_count",
+        "push_ns", "pending_count", "pending_ns", "log_wait_ns"};
+    std::array<uint64_t, Count> values{};
+    // These counters stay on the compute node. Only 'values' is serialized
+    // to execution_parts.tsv. An Await can find the event already signalled.
+    enum Event { Grant, Data, PushData, EventCount };
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+    struct EventStats { uint64_t count = 0, blocked = 0, ns = 0; };
+    std::array<EventStats, EventCount> events{};
+    uint64_t ready_lock_ns = 0, handler_count = 0, handler_ns = 0;
+    uint64_t rpc_pending_count = 0, rpc_pending_ns = 0, handler_pending_ns = 0;
+    void Reply(uint64_t previous_rpc_ns, uint64_t service_ns, bool pending) {
+        if (service_ns) ++handler_count;
+        handler_ns += service_ns;
+        if (pending) {
+            ++rpc_pending_count;
+            rpc_pending_ns += values[RpcNs] - previous_rpc_ns;
+            handler_pending_ns += service_ns;
+        }
+    }
+    void Merge(const FetchBreakdown& src) {
+        for (size_t i = 0; i < Count; ++i) values[i] += src.values[i];
+        for (size_t i = 0; i < EventCount; ++i) {
+            events[i].count += src.events[i].count;
+            events[i].blocked += src.events[i].blocked;
+            events[i].ns += src.events[i].ns;
+        }
+        ready_lock_ns += src.ready_lock_ns;
+        handler_count += src.handler_count;
+        handler_ns += src.handler_ns;
+        rpc_pending_count += src.rpc_pending_count;
+        rpc_pending_ns += src.rpc_pending_ns;
+        handler_pending_ns += src.handler_pending_ns;
+    }
+    void DumpPermissions(std::ostream& out, const char* side) const {
+        for (size_t i = 0; i < Count; ++i) out << ' ' << side << names[i] << '=' << values[i];
+        out << ' ' << side << "local_lock_count=" << values[PermissionCount]
+            << ' ' << side << "ready_lock_ns=" << ready_lock_ns
+            << ' ' << side << "handler_count=" << handler_count
+            << ' ' << side << "handler_ns=" << handler_ns
+            << ' ' << side << "rpc_pending_count=" << rpc_pending_count
+            << ' ' << side << "rpc_pending_ns=" << rpc_pending_ns
+            << ' ' << side << "handler_pending_ns=" << handler_pending_ns;
+        const char* events_names[] = {"grant", "data", "push_data"};
+        for (size_t i = 0; i < EventCount; ++i) {
+            out << ' ' << side << events_names[i] << "_count=" << events[i].count
+                << ' ' << side << events_names[i] << "_blocked_count=" << events[i].blocked
+                << ' ' << side << events_names[i] << "_ns=" << events[i].ns;
+        }
+    }
+#endif
+    template<class F> static void AwaitEvent(FetchBreakdown* stats, Event which, bool ready, F&& run) {
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+        if (stats) {
+            auto& event = stats->events[which];
+            ++event.count;
+            if (ready) return run();
+            ++event.blocked;
+            const auto start = NowNs();
+            run();
+            event.ns += NowNs() - start;
+            return;
+        }
+#endif
+        run();
+    }
+    void Record(bool permission, uint64_t elapsed, uint64_t lock_ns, uint64_t log_ns) {
+        if (!permission) {
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+            ready_lock_ns += lock_ns;
+#endif
+            ++values[ReadyCount];
+            values[ReadyNs] += elapsed;
+            return;
+        }
+        ++values[PermissionCount];
+        values[PermissionNs] += elapsed;
+        values[LockNs] += lock_ns;
+        values[LogWaitNs] += log_ns;
+    }
+    // Each count is followed by its elapsed time in this diagnostic schema.
+    template<class F> static decltype(auto) Measure(FetchBreakdown* stats, Item item, F&& run) {
+        if (!stats) return run();
+        ++stats->values[item];
+        struct Elapsed {
+            uint64_t& value;
+            uint64_t start;
+            ~Elapsed() { value += NowNs() - start; }
+        } timer{stats->values[item + 1], NowNs()};
+        return run();
+    }
+};
+
 // Home-thread elapsed time, partitioned by the innermost operation. No TLS:
 // a coroutine may yield, and participant/parallel worker time must not be added.
 struct ExecutionTiming {
@@ -357,6 +811,23 @@ struct ExecutionTiming {
         "release_page", "remote_access", "local_record_access", "parallel_fetch_wait", "other",
         "row_copy", "read_visibility", "old_writer", "write_lock", "write_conflict_check"};
     std::array<uint64_t, Count> ns{};
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+    bool diagnose = false;
+#else
+    static constexpr bool diagnose = false;
+#endif
+    uint64_t rule_lookup_ns = 0;
+    FetchBreakdown read, write;
+    // Keep the original whole-run counters intact. Rule lookup is a subset
+    // of Other. Fetch subtotals are nested in Acquire and LocalRecord.
+    static constexpr int diagnostic_count = Count + 1 + 2 * FetchBreakdown::Count;
+    template<class F> void ForEachDiagnostic(F emit) const {
+        for (size_t i = 0; i < Count; ++i)
+            emit(i == Other ? ns[i] - rule_lookup_ns : ns[i]);
+        emit(rule_lookup_ns);
+        for (auto v : read.values) emit(v);
+        for (auto v : write.values) emit(v);
+    }
     bool active = false;
     Part current = Other;
     uint64_t last = 0;

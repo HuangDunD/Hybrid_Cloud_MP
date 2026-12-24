@@ -5,7 +5,7 @@
 
 namespace key_partition {
 struct Layout {
-    int nodes = 0; // Page-routed workloads do not configure a key owner.
+    int nodes = 0; // Zero disables physical grouping by key at bulk load.
     int pages = 0;
     bool ByKey() const { return nodes > 0; }
 };

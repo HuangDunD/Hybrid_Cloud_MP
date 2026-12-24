@@ -670,6 +670,9 @@ void Handler::GenThreads(std::string bench_name) {
   auto json_config = JsonConfig::load_file(config_filepath);
   auto client_conf = json_config.get("local_compute_node");
   affinity::workload = client_conf.get("affinity_txn_ratio").exists();
+  const auto workload_seed = client_conf.get("friend_workload_seed").get_int64(0);
+  CHECK(workload_seed >= 0 && workload_seed <= UINT32_MAX);
+  affinity::workload_seed = affinity::workload ? static_cast<uint32_t>(workload_seed) : 0;
   auto number_or = [&](const char* key, double fallback) {
     auto value = client_conf.get(key);
     if (!value.exists()) return fallback;
@@ -755,8 +758,19 @@ void Handler::GenThreads(std::string bench_name) {
     auto reuse_prob = config.get("smallbank").get("id_reuse_prob");
     double id_reuse_prob = reuse_prob.is_int64() ? static_cast<double>(reuse_prob.get_int64()) : reuse_prob.get_double(0.0);
     int id_reuse_window_size = config.get("smallbank").get("id_reuse_window_size").get_int64(64);
-    smallbank_client = new SmallBank(nullptr , hot_rate , use_zipfian, false,
-                                    id_reuse_prob, id_reuse_window_size);
+    const auto bank = config.get("smallbank");
+    const bool payment_only = bank.get("payment_only").get_int64(0) == 1;
+    smallbank_client = new SmallBank(nullptr, hot_rate, use_zipfian, false,
+                                    payment_only ? 0.0 : id_reuse_prob, id_reuse_window_size);
+    if (payment_only) {
+      CHECK(!friend_workload) << "payment_only cannot be combined with SmallBank-Friend";
+      const auto field = bank.get("zipf_theta");
+      const double theta = field.is_int64() ? double(field.get_int64()) : field.get_double();
+      smallbank_client->payments = std::make_shared<smallbank_payment::Plan>(
+          smallbank_client->num_accounts_global, machine_num, global_meta_man->GetRandomGenerate(), theta);
+      std::cout << "SmallBank SendPayment only, payer=local-uniform, payee=global-zipf, theta="
+                << theta << std::endl;
+    }
     total_try_times.resize(SmallBank_TX_TYPES, 0);
     total_commit_times.resize(SmallBank_TX_TYPES, 0);
   } else if(bench_name == "tpcc") {
@@ -795,6 +809,50 @@ void Handler::GenThreads(std::string bench_name) {
     bool random_generate = mm->GetRandomGenerate();
     ycsb_client = new YCSB(nullptr , record_cnt , hot_cnt , use_zipfian , read_cnt , write_cnt , field_len , tx_hot_rate , zipf_theta , random_generate, write_owner_count,
                            id_reuse_prob, id_reuse_window_size);
+    const auto handoff = config.get("ycsb").get("handoff_shared_percent").get_int64(-1);
+    if (config.get("ycsb").get("pps_products").exists()) {
+      CHECK(machine_num == 3 && !friend_workload && handoff == -1 && !use_zipfian);
+      CHECK(!config.get("ycsb").get("chat_session_ms").exists() &&
+            !config.get("ycsb").get("tenant_shared_percent").exists());
+      ycsb_client->EnablePPS(config.get("ycsb"));
+    }
+    if (config.get("ycsb").get("tenant_shared_percent").exists()) {
+      const auto shared = config.get("ycsb").get("tenant_shared_percent").get_int64();
+      const auto seed = config.get("ycsb").get("tenant_seed").get_int64(42);
+      CHECK(!friend_workload && handoff == -1 && !config.get("ycsb").get("chat_session_ms").exists());
+      CHECK(shared >= 0 && shared <= 100 && seed >= 0 && seed <= UINT32_MAX);
+      const auto pattern = config.get("ycsb").get("tenant_write_pattern").get_str("random");
+      const auto local = config.get("ycsb").get("tenant_write_local_percent");
+      const auto percent = local.get_int64(-1);
+      CHECK(!local.exists() || (local.is_int64() && percent >= 0 && percent <= 100));
+      ycsb_client->EnableTenant(machine_num, shared, seed, ycsb_tenant::ParseWritePattern(pattern), percent);
+    }
+    if (config.get("ycsb").get("chat_session_ms").exists()) {
+      const auto length = config.get("ycsb").get("chat_session_ms").get_int64();
+      const auto active = config.get("ycsb").get("chat_active_users");
+      CHECK(benchmark_stats::runtime.timed && friend_workload && use_zipfian && handoff == -1);
+      CHECK(length > 0 && length <= UINT32_MAX && active.size() > 0);
+      CHECK(number_or("friend_anchor_reuse_prob", 0) == 0);
+      std::vector<int> choices;
+      for (size_t i=0; i<active.size(); ++i) {
+        auto n=active.get(i).get_int64();
+        CHECK(n >= 1 && n <= ycsb_chat::kSlots);
+        choices.push_back(int(n));
+      }
+      ycsb_client->EnableChat(machine_num, affinity::local_ratio, number_or("affinity_txn_ratio", 0),
+          client_conf.get("friend_seed").get_int64(42), length, std::move(choices),
+          config.get("ycsb").get("chat_stable").get_int64(0) != 0);
+    }
+    if (handoff != -1) {
+      const auto bank = config.get("ycsb").get("handoff_page_bank").get_int64(0);
+      const auto swap_writes = config.get("ycsb").get("handoff_swap_writes").get_int64(0);
+      CHECK(benchmark_stats::runtime.timed && !friend_workload && !use_zipfian);
+      CHECK(handoff >= 0 && handoff <= 100 && bank >= 0 && bank <= record_cnt);
+      CHECK(swap_writes >= 0 && swap_writes <= 2);
+      ycsb_client->EnableHandoff(machine_num, thread_num_per_machine, handoff, bank,
+          config.get("ycsb").get("handoff_shuffle").get_int64(0) != 0, swap_writes,
+          config.get("ycsb").get("handoff_independent").get_int64(0) != 0);
+    }
     total_try_times.resize(YCSB_TX_TYPES, 0);
     total_commit_times.resize(YCSB_TX_TYPES, 0);
   } else if (oltp::Enabled(bench_name)) {
@@ -804,7 +862,7 @@ void Handler::GenThreads(std::string bench_name) {
     LOG(FATAL) << "Unsupported benchmark name: " << bench_name;
   }
 
-  if (friend_workload) {
+  if (friend_workload && !(ycsb_client && ycsb_client->Chat())) {
     const double affinity_ratio = number_or("affinity_txn_ratio", 0);
     affinity::anchor_reuse_prob = number_or("friend_anchor_reuse_prob", 0);
     const auto window = client_conf.get("friend_anchor_reuse_window_size").get_int64(64);

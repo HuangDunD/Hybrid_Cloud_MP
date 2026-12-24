@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cassert>
+#include <memory>
 #include <cstdint>
 #include <vector>
 #include <fstream>
@@ -22,6 +23,7 @@
 #include "util/zipfan.h"
 #include "id_reuse.h"
 #include "partitioned_heap.h"
+#include "payment.h"
 
 /* STORED PROCEDURE EXECUTION FREQUENCIES (0-100) */
 // #define FREQUENCY_AMALGAMATE 15
@@ -121,6 +123,7 @@ class SmallBank {
 
   double id_reuse_prob;
   int id_reuse_window_size;
+  std::shared_ptr<const smallbank_payment::Plan> payments;
 
   int num_records_per_page;
   int num_pages;

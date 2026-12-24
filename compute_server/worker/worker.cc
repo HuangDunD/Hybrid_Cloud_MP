@@ -29,6 +29,7 @@
 
 #include "smallbank/smallbank_txn.h"
 #include "ycsb/ycsb_db.h"
+#include "workload/pps/orders.h"
 #include "tpcc/tpcc_txn.h"
 #include "oltp/transactions.h"
 #include "workload/friend_graph.h"
@@ -108,7 +109,7 @@ thread_local std::vector<std::vector<ZipFanGen>> zipfan_gens;
 // Fixed streams per worker; neither protocol nor thread count changes the seed.
 static uint64_t WorkerRandomSeed(const thread_params* params, uint32_t stream,
                                  uint32_t node = 0, uint32_t table = 0) {
-  std::seed_seq seeds{0x48434d50u, static_cast<uint32_t>(params->machine_id),
+  std::seed_seq seeds{0x48434d50u ^ affinity::workload_seed, static_cast<uint32_t>(params->machine_id),
                       static_cast<uint32_t>(params->thread_id), stream, node, table};
   std::array<uint32_t, 2> state;
   seeds.generate(state.begin(), state.end());
@@ -747,24 +748,46 @@ void RunInteractiveBench(int sock, const std::string& bench_name) {
 }
 
 // Called only between transactions. Keep the worker, RNG and reuse window alive.
-static bool BeginBenchmarkAttempt(DTX* dtx) {
+static bool BeginBenchmarkAttempt(DTX* dtx, bool wait_for_window = false) {
   auto& runtime = benchmark_stats::runtime;
-  if (runtime.TryStart(stat_attempted_tx_total.load(), ATTEMPTED_NUM)) return true;
-  if (runtime.phase.load() != benchmark_stats::Runtime::Prewarm) return false;
-  runtime.paused.fetch_add(1);
-  while (runtime.phase.load() == benchmark_stats::Runtime::Prewarm) usleep(1000);
-  dtx->ResetBenchmarkStats();
-  affinity::partition_draws = affinity::local_draws = 0;
-  affinity::follow = {};
-  if (affinity::anchor_reuse_prob > 0) affinity::anchors.ResetCounts();
-  stat_attempted_tx_total = 0; stat_committed_tx_total = 0;
-  std::fill_n(thread_local_try_times, total_try_times.size(), 0);
-  std::fill_n(thread_local_commit_times, total_commit_times.size(), 0);
-  // Latency entries are overwritten from index zero; only the new count is read.
-  runtime.reset_done.fetch_add(1);
-  while (runtime.phase.load() != benchmark_stats::Runtime::Measure) usleep(1000);
-  clock_gettime(CLOCK_REALTIME, &msr_start);
-  return runtime.TryStart(0, ATTEMPTED_NUM);
+  auto try_start = [&] {
+    if (runtime.admissions_paused.load(std::memory_order_acquire)) {
+      if (wait_for_window) dtx->hybrid_observation_.CancelReservation();
+      return false;
+    }
+    if (wait_for_window && runtime.phase.load() == benchmark_stats::Runtime::Measure) {
+      // Wait outside the transaction timer. The outer deadline also wakes
+      // workers if optimization fails or the last window is already over.
+      const auto admitted = dtx->hybrid_observation_.ReserveUntil(runtime.Deadline());
+      const auto started = admitted && runtime.TryStart(stat_attempted_tx_total.load(), ATTEMPTED_NUM, admitted);
+      if (admitted && !started) dtx->hybrid_observation_.CancelReservation();
+      return started;
+    }
+    return runtime.TryStart(stat_attempted_tx_total.load(), ATTEMPTED_NUM);
+  };
+  while (true) {
+    if (try_start()) return true;
+    if (runtime.admissions_paused.load(std::memory_order_acquire)) {
+      while (runtime.admissions_paused.load(std::memory_order_acquire) &&
+             runtime.WithinWindow(benchmark_stats::NowNs())) usleep(1000);
+      if (!runtime.WithinWindow(benchmark_stats::NowNs())) return false;
+      continue;
+    }
+    if (runtime.phase.load() != benchmark_stats::Runtime::Prewarm) return false;
+    runtime.paused.fetch_add(1);
+    while (runtime.phase.load() == benchmark_stats::Runtime::Prewarm) usleep(1000);
+    dtx->ResetBenchmarkStats();
+    affinity::partition_draws = affinity::local_draws = 0;
+    affinity::follow = {};
+    if (affinity::anchor_reuse_prob > 0) affinity::anchors.ResetCounts();
+    stat_attempted_tx_total = 0; stat_committed_tx_total = 0;
+    std::fill_n(thread_local_try_times, total_try_times.size(), 0);
+    std::fill_n(thread_local_commit_times, total_commit_times.size(), 0);
+    // Latency entries are overwritten from index zero; only the new count is read.
+    runtime.reset_done.fetch_add(1);
+    while (runtime.phase.load() != benchmark_stats::Runtime::Measure) usleep(1000);
+    clock_gettime(CLOCK_REALTIME, &msr_start);
+  }
 }
 
 // Counts refer to generated transaction attempts in the measurement window.
@@ -797,9 +820,33 @@ static void RunKeyWorkload(coro_id_t coro_id, oltp::Generator* generator){
   IdReuseWindow id_window(seed);
   uint64_t local_attempts = 0, business_misses = 0, checksum = 0;
   std::array<uint64_t,3> writer_counts{};
+  std::unique_ptr<ycsb_handoff::Cursor> handoff;
+  std::unique_ptr<ycsb_chat::Cursor> chat;
+  std::unique_ptr<ycsb_tenant::Cursor> tenant;
+  std::unique_ptr<pps::Orders> orders;
+  if (!generator && ycsb_client->PPSProducts()) {
+    orders = std::make_unique<pps::Orders>(ycsb_client->PPSProducts(), ycsb_client->PPSSeed(),
+                                          compute_server->getNodeID(), thread_local_id);
+  }
+  // Allow deterministic replay of each third of the measured request stream.
+  // Count requested operations even if their transaction subsequently aborts.
+  std::array<uint64_t, 3> tenant_attempts{}, tenant_checksums{};
+  if (!generator && ycsb_client->Tenant()) {
+    tenant = std::make_unique<ycsb_tenant::Cursor>(
+        *ycsb_client->Tenant(), compute_server->getNodeID(), thread_local_id);
+  }
+  if (!generator && ycsb_client->Chat()) {
+    chat = std::make_unique<ycsb_chat::Cursor>(
+        *ycsb_client->Chat(), compute_server->getNodeID(), thread_local_id);
+  }
+  if (!generator && ycsb_client->Handoff()) {
+    handoff = std::make_unique<ycsb_handoff::Cursor>(
+        *ycsb_client->Handoff(), compute_server->getNodeID(), thread_local_id);
+  }
 
+  const bool wait_for_window = orders && compute_server->HybridEnabled() && benchmark_stats::runtime.timed;
   while(true){
-    if (!BeginBenchmarkAttempt(dtx)) {
+    if (!BeginBenchmarkAttempt(dtx, wait_for_window)) {
       break;
     }
     // 每笔事务一个新的全局 id：2PC 身份 (coordinator, incarnation, local_tx_id)
@@ -822,6 +869,34 @@ static void RunKeyWorkload(coro_id_t coro_id, oltp::Generator* generator){
         checksum += generator->Checksum() - before;
         ++writer_counts[std::min(2u,outcome.writers)];
       }
+    } else if (orders) {
+      const bool measured = benchmark_stats::runtime.phase.load() == benchmark_stats::Runtime::Measure;
+      const auto product = orders->Next(measured);
+      tx_committed = ycsb_client->PPSOrder(product, iter, dtx, /*deduct_stock=*/measured);
+    } else if (tenant) {
+      const auto& runtime = benchmark_stats::runtime;
+      const bool measured = runtime.phase.load() == benchmark_stats::Runtime::Measure;
+      const auto keys = tenant->Next(measured);
+      if (measured && runtime.timed && ycsb_client->Tenant()->pattern != ycsb_tenant::WritePattern::Random) {
+        const auto elapsed = benchmark_stats::NowNs() - runtime.start_ns.load();
+        const auto slot = std::min<uint64_t>(2, elapsed * 3 / static_cast<uint64_t>(runtime.run_seconds * 1e9));
+        ++tenant_attempts[slot];
+        for (auto key : keys) tenant_checksums[slot] = tenant_checksums[slot] * 1000003 + key + 1;
+      }
+      tx_committed = ycsb_client->YCSB_Multi_RW(&run_seed, iter, dtx, zipfan_gens, id_window, false, &keys);
+    } else if (chat) {
+      const auto& runtime = benchmark_stats::runtime;
+      const bool measuring = runtime.phase.load() == benchmark_stats::Runtime::Measure;
+      const auto start = runtime.start_ns.load();
+      const auto now = benchmark_stats::NowNs();
+      const auto& keys = chat->Next((now >= start ? now-start : 0) / 1000000, measuring);
+      tx_committed = ycsb_client->YCSB_Multi_RW(&run_seed, iter, dtx, zipfan_gens, id_window, false, &keys);
+      chat->Finish(tx_committed);
+    } else if (handoff) {
+      const auto& keys = handoff->Next(txn_meta.start_time.tv_sec,
+          benchmark_stats::runtime.phase.load() == benchmark_stats::Runtime::Measure);
+      tx_committed = ycsb_client->YCSB_Multi_RW(&run_seed, iter, dtx, zipfan_gens, id_window, false, &keys);
+      handoff->Finish(tx_committed);
     } else {
       const bool is_partitioned = !affinity::workload && FastRand(&run_seed) % 100 > (LOCAL_TRASACTION_RATE * 100);
       tx_committed = ycsb_client->YCSB_Multi_RW(&run_seed, iter, dtx, zipfan_gens, id_window, is_partitioned);
@@ -853,6 +928,43 @@ static void RunKeyWorkload(coro_id_t coro_id, oltp::Generator* generator){
     RecordTpLat(msr_sec,dtx);
   }else {
     assert(false);
+  }
+  if (orders) {
+    std::ofstream sample("pps_sample_" + std::to_string(thread_local_id) + ".tsv");
+    orders->Write(sample, *ycsb_client);
+    sample.close();
+    CHECK(sample.good()) << "Cannot write PPS input sample";
+  }
+  if (tenant) {
+    std::ofstream sample("ycsb_tenant_sample_" + std::to_string(thread_local_id) + ".tsv");
+    tenant->Write(sample);
+    sample.close();
+    CHECK(sample.good()) << "Cannot write YCSB tenant sample";
+    for (int i = 0; i < 3; ++i) {
+      if (tenant_attempts[i])
+        std::fprintf(stderr, "TENANT_WINDOW %d %d %llu %llu\n", int(thread_local_id), i,
+                     (unsigned long long)tenant_attempts[i], (unsigned long long)tenant_checksums[i]);
+    }
+  }
+  if (chat) {
+    const auto suffix = std::to_string(thread_local_id) + ".tsv";
+    std::ofstream counts("ycsb_chat_counts_" + suffix), sample("ycsb_chat_sample_" + suffix);
+    chat->Write(counts,sample);
+    counts.close();
+    sample.close();
+    CHECK(counts.good() && sample.good()) << "Cannot write chat statistics";
+    if (thread_local_id == 0 && compute_server->getNodeID() == 0) {
+      std::ofstream groups("ycsb_chat_groups.tsv");
+      ycsb_client->Chat()->WriteGroups(groups);
+      groups.close();
+      CHECK(groups.good()) << "Cannot write chat memberships";
+    }
+  }
+  if (handoff) {
+    std::ofstream trace("ycsb_handoff_" + std::to_string(thread_local_id) + ".tsv");
+    handoff->Write(trace);
+    trace.close();
+    CHECK(trace.good()) << "Cannot write YCSB handoff counts";
   }
   if (generator) {
     oltp_local += local_attempts;
@@ -897,6 +1009,11 @@ void RunSmallBank(coro_id_t coro_id) {
 
   SmallBankDTX* bench_dtx = new SmallBankDTX();
   bench_dtx->dtx = dtx;
+  std::unique_ptr<smallbank_payment::Cursor> payments;
+  if (smallbank_client->payments) {
+    payments = std::make_unique<smallbank_payment::Cursor>(
+        *smallbank_client->payments, compute_server->getNodeID(), thread_local_id);
+  }
 
   while (true) {
     // 如果本节点已经完成了全部的事务，那就退出
@@ -904,9 +1021,9 @@ void RunSmallBank(coro_id_t coro_id) {
       break;
     }
 
-    const bool is_partitioned = !affinity::workload && FastRand(&run_seed) % 100 > (LOCAL_TRASACTION_RATE * 100);
-    // 随机生成一个事务类型
-    SmallBankTxType tx_type = smallbank_workgen_arr[FastRand(&run_seed) % 100];
+    const bool is_partitioned = !payments && !affinity::workload && FastRand(&run_seed) % 100 > (LOCAL_TRASACTION_RATE * 100);
+    SmallBankTxType tx_type = payments ? SmallBankTxType::kSendPayment
+                                       : smallbank_workgen_arr[FastRand(&run_seed) % 100];
 
     uint64_t iter = ++tx_id_generator;  // Global atomic transaction id
     stat_attempted_tx_total++;
@@ -950,7 +1067,12 @@ void RunSmallBank(coro_id_t coro_id) {
       }
       case SmallBankTxType::kSendPayment: {
           thread_local_try_times[uint64_t(tx_type)]++;
-          if (smallbank_client->use_zipfian == 1){
+          if (payments) {
+            const auto pair = payments->Next(
+                benchmark_stats::runtime.phase.load() == benchmark_stats::Runtime::Measure);
+            tx_committed = bench_dtx->TxSendPayment(smallbank_client, &run_seed, iter, dtx, false,
+                                                    nullptr, nullptr, &pair);
+          } else if (smallbank_client->use_zipfian == 1){
             tx_committed = bench_dtx->TxSendPayment(smallbank_client, &run_seed, iter, dtx,is_partitioned , &zipfan_gens, &id_window);
           }else {
             tx_committed = bench_dtx->TxSendPayment(smallbank_client, &run_seed, iter, dtx,is_partitioned , nullptr, &id_window);
@@ -1005,6 +1127,12 @@ void RunSmallBank(coro_id_t coro_id) {
   // double msr_usec = (msr_end.tv_sec - msr_start.tv_sec) * 1000000 + (double) (msr_end.tv_nsec - msr_start.tv_nsec) / 1000;
   double msr_sec = (msr_end.tv_sec - msr_start.tv_sec) + (double)(msr_end.tv_nsec - msr_start.tv_nsec) / 1000000000;
   RecordTpLat(msr_sec, dtx);
+  if (payments) {
+    std::ofstream sample("smallbank_payment_sample_" + std::to_string(thread_local_id) + ".tsv");
+    payments->Write(sample);
+    sample.close();
+    CHECK(sample.good()) << "Cannot write SmallBank payment samples";
+  }
   delete bench_dtx;
 }
 
@@ -1145,11 +1273,11 @@ void initThread(thread_params* params,
       auto json_config = JsonConfig::load_file(config_filepath);
       auto conf = json_config.get(bench_name);
       ATTEMPTED_NUM = conf.get("attempted_num").get_uint64();
-      smallbank_zipf_theta = conf.get("zipf_theta").get_double(0.50);
+      if (!smallbank_cli->payments) smallbank_zipf_theta = conf.get("zipf_theta").get_double(0.50);
       assert(affinity::FiniteRanks() || smallbank_zipf_theta == -1.0 || (smallbank_zipf_theta >= 0.0 && smallbank_zipf_theta < 1.0) || smallbank_zipf_theta >= 40.0);
       assert(ATTEMPTED_NUM > 0);
       smallbank_client = smallbank_cli;
-      smallbank_workgen_arr = smallbank_client->CreateWorkgenArray(WR_TXN_RATE);
+      smallbank_workgen_arr = smallbank_client->payments ? nullptr : smallbank_client->CreateWorkgenArray(WR_TXN_RATE);
       thread_local_try_times = new uint64_t[SmallBank_TX_TYPES]();
       thread_local_commit_times = new uint64_t[SmallBank_TX_TYPES]();
     } else if(bench_name == "tpcc") { // TPCC benchmark
@@ -1193,9 +1321,9 @@ void initThread(thread_params* params,
         目前的想法是，就用 ZipFian 生成 0~单个分区大小的随机数，然后随机数再根据是否跨分区的策略，得到一个真正要去访问的页面
     */
     if (WORKLOAD_MODE == 0){
-      if (smallbank_client->use_zipfian == 1) InitZipfGenerators(params, 2, smallbank_zipf_theta);
+      if (!smallbank_client->payments && smallbank_client->use_zipfian == 1) InitZipfGenerators(params, 2, smallbank_zipf_theta);
     }else if (WORKLOAD_MODE == 2){
-      if (ycsb_client->usesZipfian()) InitZipfGenerators(params, 1, ycsb_client->getZipfTheta());
+      if (!ycsb_client->Tenant() && ycsb_client->usesZipfian()) InitZipfGenerators(params, 1, ycsb_client->getZipfTheta());
     }else if (WORKLOAD_MODE == 1){
       // TPCC 不走 initThread
       assert(false);
@@ -1252,9 +1380,9 @@ void run_thread(thread_params* params,
   // 根据 bench 类型，生成长度 100 的事务类型概率数组，随机抽事务类型
   if (bench_name == "smallbank") { 
     smallbank_client = smallbank_cli;
-    smallbank_zipf_theta = conf.get("zipf_theta").get_double(0.50);
+    if (!smallbank_cli->payments) smallbank_zipf_theta = conf.get("zipf_theta").get_double(0.50);
     assert(affinity::FiniteRanks() || smallbank_zipf_theta == -1.0 || (smallbank_zipf_theta >= 0.0 && smallbank_zipf_theta < 1.0) || smallbank_zipf_theta >= 40.0);
-    smallbank_workgen_arr = smallbank_client->CreateWorkgenArray(WR_TXN_RATE);
+    smallbank_workgen_arr = smallbank_client->payments ? nullptr : smallbank_client->CreateWorkgenArray(WR_TXN_RATE);
     thread_local_try_times = new uint64_t[SmallBank_TX_TYPES]();
     thread_local_commit_times = new uint64_t[SmallBank_TX_TYPES]();
   } else if(bench_name == "tpcc") { // TPCC benchmark
@@ -1316,11 +1444,11 @@ void run_thread(thread_params* params,
   if (oltp::Enabled(bench_name)) {
     generator = std::make_unique<oltp::Generator>(bench_name, conf, meta_man, compute_server, seed);
   } else if (bench_name == "smallbank"){
-    if (smallbank_client->use_zipfian == 1) InitZipfGenerators(params, 2, smallbank_zipf_theta);
+    if (!smallbank_client->payments && smallbank_client->use_zipfian == 1) InitZipfGenerators(params, 2, smallbank_zipf_theta);
   }else if (bench_name == "tpcc"){
     // TODO
   }else if (bench_name == "ycsb"){
-    if (ycsb_client->usesZipfian()) InitZipfGenerators(params, 1, ycsb_client->getZipfTheta());
+    if (!ycsb_client->Tenant() && ycsb_client->usesZipfian()) InitZipfGenerators(params, 1, ycsb_client->getZipfTheta());
   }else {
     assert(false);
   }

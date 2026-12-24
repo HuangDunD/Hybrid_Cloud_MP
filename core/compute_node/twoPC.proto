@@ -53,6 +53,10 @@ message GetDataItemResponse {
     bool needs_creator_status = 8; // home checks the version on a participant status-cache miss
     sint32 observed_page_id = 9; // Telemetry only; 0 means unresolved. Not a routing RID.
     TxnLockObservation txn_lock = 10;
+    // Time inside the participant's business-page storage RPCs, already
+    // included in the caller's GetDataItem duration. Includes re-fetches.
+    uint64 storage_fetch_count = 11;
+    uint64 storage_fetch_ns = 12;
 };
 
 message WriteDataItemRequest {

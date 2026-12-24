@@ -34,6 +34,15 @@ void LogManager::InitializeStreams(int node_count, uint64_t startup_cache_bytes)
     }
 }
 
+void LogManager::IsolateBenchmarkPhase() {
+    std::lock_guard<std::mutex> streams_guard(streams_mutex_);
+    std::vector<std::unique_lock<bthread::Mutex>> stream_locks;
+    stream_locks.reserve(streams_.size());
+    for (auto& entry : streams_) stream_locks.emplace_back(entry.second->mutex);
+    for (auto& entry : streams_)
+        if (entry.second->segments) entry.second->segments->ReopenForBenchmarkBoundary();
+}
+
 LogManager::Stream& LogManager::GetStream(node_id_t node) {
     std::lock_guard<std::mutex> guard(streams_mutex_);
     auto& stream = streams_[node];

@@ -137,12 +137,17 @@ class DTX {
   benchmark_stats::Totals stats_totals;
   hybrid::TransactionObservation hybrid_observation_;
   std::shared_ptr<const hybrid::Rules> hybrid_rules_;
+  // Captured once at TxBegin.  An empty rule snapshot in an evaluation window
+  // can use the original Lazy path without creating route state per key.
+  bool hybrid_route_enabled_ = false;
   void FinishHybridObservation(bool committed, bool complete = true) {
     if (!hybrid_observation_.Active()) return;
     // Ordinary benchmark paths finish the Attempt first. SQL has its own
     // lifetime and must sample the still-active attempt here.
     const auto elapsed = !complete ? 0 : stats_attempt.active
         ? benchmark_stats::NowNs() - stats_attempt.start_ns : stats_attempt.elapsed_ns;
+    if (complete && stats_attempt.execution.diagnose)
+      hybrid_observation_.RecordExecution(stats_attempt.execution);
     hybrid_observation_.Finish(committed, stats_attempt.stage_ns[benchmark_stats::Execute],
         stats_attempt.stage_ns[benchmark_stats::Commit], stats_attempt.stage_ns[benchmark_stats::Abort],
         complete, complete ? stats_attempt.stage_ns[benchmark_stats::Begin] : 0, elapsed);
@@ -192,6 +197,11 @@ class DTX {
                            Page* page = nullptr, DataItem* disk_item = nullptr);
   void UndoWorkloadUpdates();
   bool ExecuteLazy(bool fail_abort);
+  // Old MIX remains available when Hybrid is disabled.  With Hybrid enabled,
+  // an empty snapshot and no active collector select the pure-Lazy fast path.
+  bool UsesMixRouting() const {
+    return SYSTEM_MODE == 4 && (!compute_server->HybridEnabled() || hybrid_route_enabled_);
+  }
   bool FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid);
   using FetchTasks = std::vector<std::pair<size_t, Rid>>;
   void Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel);
@@ -293,6 +303,9 @@ class DTX {
     undo::Ref installed;
     LLSN install_lsn = 0;
   };
+  // Hybrid route decisions come from the immutable Rules snapshot.  This map
+  // is only the transaction-local write ledger needed by prepare, commit and
+  // rollback to carry Undo/WAL metadata.
   std::unordered_map<LockLedgerKey, MixAccess, LockLedgerKeyHash> mix_access_;
   std::function<bool(table_id_t, itemkey_t, const Rid&, bool)> mix_fetch_policy_;
 
@@ -539,11 +552,16 @@ void DTX::TxBegin(tx_id_t txid) {
     } else start_ts = GetTimestampRemote();
     // 把当前事务时间戳，登记到活跃事务列表里
     compute_server->txn_status()->OnTxnBegin(start_ts);
-    if (compute_server->UsesMvcc() && hybrid::Local().Active())
+    if (compute_server->UsesMvcc() && (hybrid_observation_.Reserved() || hybrid::Local().Active()))
       hybrid_observation_.Begin(compute_server->getNodeID(), tx_id, SYSTEM_MODE,
           SYSTEM_MODE == 1 ? "lazy" : compute_server->IsCornusPrepareCommitEnabled() ? "2pc-cornus-opt"
             : compute_server->UsesCornusCommit() ? "2pc-cornus" : "2pc",
           hybrid_rules_ ? hybrid_rules_->version : 0);
+    hybrid_route_enabled_ = SYSTEM_MODE == 4 && hybrid_rules_ &&
+        (!hybrid_rules_->Empty() || hybrid_observation_.Active());
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+    stats_attempt.execution.diagnose = SYSTEM_MODE == 4 && hybrid_observation_.Active();
+#endif
     clock_gettime(CLOCK_REALTIME, &end_time1);
     tx_get_timestamp_time1 += (end_time1.tv_sec - start_time1.tv_sec) + (double)(end_time1.tv_nsec - start_time1.tv_nsec) / 1000000000;
 
@@ -600,6 +618,7 @@ void DTX::Clean() {
   mvcc_writes_=0;mvcc_tail_={};mvcc_write_conflict=false;mvcc_undo_full=false;mvcc_commit_started_=false;
   mvcc_changed_writers_.clear();
   hybrid_rules_.reset();
+  hybrid_route_enabled_ = false;
   mix_access_.clear();
   mix_fetch_policy_ = {};
   read_only_set.clear();

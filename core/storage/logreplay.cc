@@ -864,10 +864,25 @@ LogReplay::~LogReplay() {
     StopBackgroundReplay();
 }
 
-void LogReplay::StopBackgroundReplay() {
+void LogReplay::StopReplayWorker() {
     replay_stop_.store(true);
     cv_.notify_all();
     if (replay_thread_.joinable()) replay_thread_.join();
+}
+
+void LogReplay::SyncBackgroundPages() {
+    std::vector<int> files(replayed_files_.begin(), replayed_files_.end());
+    if (flusher_) {
+        flusher_->SyncAll(files);
+    } else {
+        for (const int fd : files)
+            if (fdatasync(fd) != 0) ReplayError("cannot sync replayed data file at phase boundary");
+    }
+    undo_store_.Sync();
+}
+
+void LogReplay::StopBackgroundReplay() {
+    StopReplayWorker();
     if (flusher_) flusher_->Stop();
 }
 

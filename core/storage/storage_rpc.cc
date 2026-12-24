@@ -21,6 +21,8 @@ namespace storage_service{
         };
 
     StoragePoolImpl::~StoragePoolImpl(){
+        replay_stop_cancel_.store(true, std::memory_order_release);
+        if (replay_stop_thread_.joinable()) replay_stop_thread_.join();
         std::call_once(shutdown_stats_, [this] {
             prepare_notifier_.Drain();
             DumpStorageStatsToFile();
@@ -33,6 +35,18 @@ namespace storage_service{
         return false;
     }
 
+    // Durable positions include frame headers but exclude preallocated space.
+    // DurableOffsets omits idle streams, including a fully read-only prewarm.
+    static std::vector<uint64_t> BenchmarkWalOffsets(const LogReplay& replay, unsigned members) {
+        const auto offsets = replay.DurableOffsets();
+        std::vector<uint64_t> positions(members, 0);
+        for (unsigned node = 0; node < members; ++node) {
+            const auto it = offsets.find(static_cast<int>(node));
+            if (it != offsets.end()) positions[node] = it->second;
+        }
+        return positions;
+    }
+
     void StoragePoolImpl::ResetBenchmarkStats(::google::protobuf::RpcController*,
             const ResetBenchmarkStatsRequest*, ResetBenchmarkStatsResponse*,
             ::google::protobuf::Closure* done) {
@@ -43,7 +57,9 @@ namespace storage_service{
         // Never change replay offsets, pending predecessors or per-page fences.
         const char* setting = std::getenv("HYBRID_BENCHMARK_OVERLAP_REPLAY");
         overlap_replay_ = sql_writer_count_ == 0 && setting && std::string(setting) == "1";
+        std::vector<uint64_t> wal_offsets;
         if (auto* replay = log_manager_->log_replay_) {
+            if (sql_writer_count_ == 0) wal_offsets = BenchmarkWalOffsets(*replay, benchmark_members_);
             if (!overlap_replay_) {
                 const auto start = std::chrono::steady_clock::now();
                 replay->Drain();
@@ -64,8 +80,52 @@ namespace storage_service{
         logwrite_rpc_total_time_ns_ = 0;
         log_pageid_update_total_time_ns_ = 0;
         std::lock_guard<std::mutex> guard(stat_mtx_);
+        reset_wal_offsets_.swap(wal_offsets);
         fetch_start_tp_ = std::chrono::steady_clock::now();
         fetch_start_inited_ = true;
+        ScheduleReplayStopFromBenchmarkReset();
+    }
+
+    void StoragePoolImpl::IsolateBenchmarkPhase(::google::protobuf::RpcController* controller,
+            const IsolateBenchmarkPhaseRequest*, IsolateBenchmarkPhaseResponse* response,
+            ::google::protobuf::Closure* done) {
+        brpc::ClosureGuard done_guard(done);
+        if (!DatabaseReady(controller)) return;
+        StopReplayForBenchmark();
+        if (log_manager_->log_replay_) log_manager_->log_replay_->SyncBackgroundPages();
+        log_manager_->IsolateBenchmarkPhase();
+        response->set_ok(true);
+    }
+
+    void StoragePoolImpl::StopReplayForBenchmark() {
+        std::lock_guard<std::mutex> guard(replay_control_mutex_);
+        if (log_manager_->log_replay_) log_manager_->log_replay_->StopReplayWorker();
+    }
+
+    void StoragePoolImpl::ScheduleReplayStopFromBenchmarkReset() {
+        const char* setting = std::getenv("HYBRID_BENCHMARK_STOP_REPLAY_AFTER_MS");
+        if (!setting || !*setting) return;
+        char* end = nullptr;
+        const auto delay_ms = std::strtoull(setting, &end, 10);
+        if (!end || *end || delay_ms == 0 || delay_ms > 3600000) {
+            LOG(WARNING) << "Ignoring invalid HYBRID_BENCHMARK_STOP_REPLAY_AFTER_MS=" << setting;
+            return;
+        }
+        replay_stop_cancel_.store(true, std::memory_order_release);
+        replay_stop_cv_.notify_all();
+        if (replay_stop_thread_.joinable()) replay_stop_thread_.join();
+        replay_stop_cancel_.store(false, std::memory_order_release);
+        replay_stop_thread_ = std::thread([this, delay_ms] {
+            std::unique_lock<std::mutex> wait_lock(replay_stop_wait_mutex_);
+            const bool cancelled = replay_stop_cv_.wait_for(
+                wait_lock, std::chrono::milliseconds(delay_ms), [this] {
+                    return replay_stop_cancel_.load(std::memory_order_acquire);
+                });
+            wait_lock.unlock();
+            if (cancelled) return;
+            StopReplayForBenchmark();
+            LOG(INFO) << "Benchmark WAL replay stopped after " << delay_ms << " ms";
+        });
     }
 
     void StoragePoolImpl::MarkFetchStartIfNeeded() {
@@ -165,6 +225,15 @@ namespace storage_service{
             dump_flush("storage_undo_flush_", storage::PageKind::Undo);
             dump_flush("storage_data_flush_", storage::PageKind::Data);
             out << "storage_wal_durable_bytes=" << replay->DurableBytes() << std::endl;
+            if (sql_writer_count_ == 0) {
+                const auto end = BenchmarkWalOffsets(*replay, benchmark_members_);
+                std::lock_guard<std::mutex> guard(stat_mtx_);
+                out << "storage_wal_start_count=" << reset_wal_offsets_.size() << '\n';
+                for (size_t i = 0; i < reset_wal_offsets_.size(); ++i)
+                    out << "storage_wal_start_offset_node" << i << '=' << reset_wal_offsets_[i] << '\n';
+                for (size_t i = 0; i < end.size(); ++i)
+                    out << "storage_wal_end_offset_node" << i << '=' << end[i] << '\n';
+            }
             out << "storage_replay_read_bytes=" << replay->ReadBytes() << std::endl;
             out << "storage_replay_records_read=" << replay->RecordsRead() << std::endl;
             out << "storage_replay_records_applied=" << replay->RecordsReplayed() << std::endl;
@@ -663,6 +732,7 @@ namespace storage_service{
             const char* setting = std::getenv("HYBRID_BENCHMARK_SKIP_FINAL_REPLAY");
             const bool snapshot = sql_writer_count_ == 0 && setting && std::string(setting) == "1";
             const auto start = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> replay_guard(replay_control_mutex_);
             if (auto* replay = log_manager_->log_replay_) {
                 if (snapshot) replay->StopBackgroundReplay();
                 else replay->Drain(true);

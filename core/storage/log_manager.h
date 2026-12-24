@@ -21,6 +21,9 @@ public:
     // Prepare current + next segments, optionally more capacity per stream,
     // before storage accepts benchmark RPCs.
     void InitializeStreams(int node_count, uint64_t startup_cache_bytes = 0);
+    // Quiesce all append streams at a benchmark phase boundary. This preserves
+    // each stream offset and closes its active descriptor without deleting WAL.
+    void IsolateBenchmarkPhase();
     void ResetBenchmarkStats();
     struct WriteTiming { uint64_t write_ns = 0, sync_ns = 0; };
     void write_batch_log_to_disk(const std::string& batch_log, WriteTiming* timing = nullptr);

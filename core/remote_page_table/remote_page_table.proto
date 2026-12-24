@@ -11,6 +11,7 @@ message PageID{
 message PXLockRequest {
     PageID page_id = 1;
     sint32 node_id = 2;
+    bool measure_permission = 3;
 };
 
 message PXLockResponse{
@@ -19,6 +20,7 @@ message PXLockResponse{
     bool wait_lock_release = 3; // 如果返回为true，则加锁不成功
     bool need_storage_fetch = 4;   // 是否需要去存储层获取数据
     uint64 lsn = 5;
+    uint64 permission_handler_ns = 6; // LRPXLock body, excludes simulated latency
 }
 
 message PXUnlockRequest {
@@ -31,6 +33,7 @@ message PXUnlockResponse{}
 message PSLockRequest {
     PageID page_id = 1;
     sint32 node_id = 2;
+    bool measure_permission = 3;
 };
 
 message PSLockResponse{
@@ -39,6 +42,7 @@ message PSLockResponse{
     bool wait_lock_release = 3; //  如果返回为true，则加锁不成功
     bool need_storage_fetch = 4; // 返回 true 代表需要向 storage 拉取数据
     uint64 lsn = 5;
+    uint64 permission_handler_ns = 6; // LRPSLock body, excludes simulated latency
 }
 
 message PSUnlockRequest {

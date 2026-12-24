@@ -85,7 +85,10 @@ void LoadData(node_id_t machine_id,
   }
 
   const auto config = JsonConfig::load_file("../../config/" + workload + "_config.json").get(workload);
-  const bool by_key = compute_config.get("local_compute_node").get("txn_system").get_int64() == 2;
+  const bool pps = workload == "ycsb" && config.get("pps_products").exists();
+  // PPS compares all protocols on the same physical pages. Execution routing
+  // remains a compute-side decision.
+  const bool by_key = pps || compute_config.get("local_compute_node").get("txn_system").get_int64() == 2;
   key_partition::Layout layout;
   std::string signature = by_key ? "key-modulo-v1 " : "page-v1 ";
   std::vector<std::string> tables;
@@ -94,6 +97,16 @@ void LoadData(node_id_t machine_id,
     tables = {"ycsb_user_table"};
     widths = {sizeof(DataItem) + sizeof(ycsb_user_table_val)};
     signature += std::to_string(config.get("num_record").get_int64());
+    if (pps) {
+      CHECK(compute_config.get("remote_compute_nodes").get("remote_compute_node_ips").size() == 3);
+      CHECK(config.get("pps_catalog").is_array());
+      signature += " pps-v1 " + std::to_string(config.get("pps_seed").get_uint64());
+      const auto items = config.get("pps_items").get_uint64(6);
+      const auto external = config.get("pps_external").get_int64(-1);
+      if (items != 6 || external != -1) {
+        signature += " items=" + std::to_string(items) + " external=" + std::to_string(external);
+      }
+    }
   } else if (workload == "smallbank") {
     tables = {"smallbank_savings", "smallbank_checking"};
     widths = {sizeof(DataItem) + sizeof(smallbank_savings_val_t), sizeof(DataItem) + sizeof(smallbank_checking_val_t)};
@@ -121,9 +134,16 @@ void LoadData(node_id_t machine_id,
   }
   const auto manifest = tables.front() + ".layout";
   std::string previous;
-  std::getline(std::ifstream(manifest), previous);
+  std::ifstream signature_file(manifest);
+  std::getline(signature_file, previous);
+  if (pps && previous == signature) {
+    std::string stored_catalog;
+    std::getline(signature_file, stored_catalog);
+    CHECK(stored_catalog == config.get("pps_catalog").dump()) << "PPS catalog differs from persisted data";
+  }
+  signature_file.close();
   if (recovering) {
-    CHECK(previous == signature || (!by_key && !std::filesystem::exists(manifest)))
+    CHECK(previous == signature || (!pps && !by_key && !std::filesystem::exists(manifest)))
         << workload << " WAL layout mismatch: stored " << previous << ", requested " << signature;
     return;
   }
@@ -155,6 +175,7 @@ void LoadData(node_id_t machine_id,
     tpcc.LoadTable(machine_id, machine_num);
   } else if (workload == "ycsb") {
     YCSB ycsb(rm_manager, config.get("num_record").get_int64(), -1, 0, 10, 90, 100, 60, 0.70, random_generate);
+    if (pps) ycsb.EnablePPS(config);
     ycsb.LoadTable(layout);
   } else {
     oltp::Load(workload, rm_manager, random_generate, layout);
@@ -162,6 +183,7 @@ void LoadData(node_id_t machine_id,
   rm_manager->get_bufferPoolManager()->flush_all_pages();
   std::ofstream output(manifest);
   output << signature << std::endl;
+  if (pps) output << config.get("pps_catalog").dump() << std::endl;
   CHECK(output.good());
   std::cout << "[" << workload << "] loaded " << signature << std::endl;
 }

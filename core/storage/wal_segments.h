@@ -44,6 +44,10 @@ public:
         uint64_t first_sync_ns = 0, last_sync_ns = 0;
     };
     Timing Append(const char* data, size_t size);
+    // Close the active descriptor at a phase barrier while preserving the
+    // physical offset and LSN allocation. The next append reopens the same
+    // segment, so no WAL history is discarded.
+    void ReopenForBenchmarkBoundary();
     uint64_t end() const { return end_; }
     void ResetBenchmarkStats() {
         std::lock_guard<std::mutex> guard(prepare_mutex_);

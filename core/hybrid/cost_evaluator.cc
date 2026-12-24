@@ -3,6 +3,12 @@
 #include <stdexcept>
 
 namespace hybrid {
+uint64_t PricedAccessNs(const PageCost& sample, bool exclude_storage_fetch) {
+    if (sample.storage_fetch_ns() > sample.total_ns())
+        throw std::runtime_error("Hybrid storage time exceeds enclosing page access");
+    return sample.total_ns() - (exclude_storage_fetch ? sample.storage_fetch_ns() : 0);
+}
+
 namespace {
 std::set<int> Writers(const Transaction& transaction, const FixedRules& rules,
                       std::optional<WorkloadIndex::PageKey> candidate = {}, int target = -1) {
@@ -59,9 +65,10 @@ FixEstimate CostEvaluator::EvaluateFixNewPage(WorkloadIndex::PageKey page, int t
         const bool acquire = op == "acquire_read" || op == "acquire_write" || op == "acquire_upgrade";
         if (!acquire && op != "local_read" && op != "local_write") continue;
         sampled_nodes.insert(sample.node);
-        observed += c.total_ns();
+        const auto ns = PricedAccessNs(c, exclude_storage_fetch_);
+        observed += ns;
         if (acquire) {
-            result.acquire_ns += c.total_ns();
+            result.acquire_ns += ns;
             result.transfer_log_wait_ns += c.log_wait_ns();
         }
     }
@@ -146,8 +153,7 @@ FixEstimate CostEvaluator::EvaluateFixNewPage(WorkloadIndex::PageKey page, int t
 }
 FixEstimate CostEvaluator::EvaluateFixedPages(const FixedRules& rules, const FixCostTable& costs) const {
     FixEstimate result;
-    double execution = 0, commit = rules.empty() ? 0 : costs.HomeShiftNs();
-    std::set<size_t> affected;
+    double execution = 0;
     for (const auto& [page, target] : rules) {
         // Only reuse the execution term here: a single-page commit bucket may be
         // missing even when the joint configuration has a measured bucket.
@@ -157,11 +163,25 @@ FixEstimate CostEvaluator::EvaluateFixedPages(const FixedRules& rules, const Fix
             result.error = "missing page-access calibration"; return result;
         }
         execution += *one.execution_saved_ns;
-        const auto& txns = index_.Pages().at(page).transactions;
-        affected.insert(txns.begin(), txns.end());
     }
-    result.affected_transactions = affected.size();
-    for (size_t number : affected) {
+    return ReplayCommits(rules, costs, execution);
+}
+
+FixEstimate CostEvaluator::ReplayCommits(const FixedRules& rules, const FixCostTable& costs,
+                                         double execution) const {
+    FixEstimate result;
+    double commit = rules.empty() ? 0 : costs.HomeShiftNs();
+    // Transaction numbers are dense offsets. Preserve the original ascending
+    // replay order, including when multiple selected pages hit the same txn.
+    std::vector<unsigned char> affected(rules.empty() ? 0 : index_.Transactions().size());
+    for (const auto& rule : rules) {
+        for (size_t number : index_.Pages().at(rule.first).transactions) {
+            if (!affected[number]) ++result.affected_transactions;
+            affected[number] = 1;
+        }
+    }
+    for (size_t number = 0; number < affected.size(); ++number) {
+        if (!affected[number]) continue;
         const auto& t = index_.Transactions()[number].record;
         if (!t.committed()) { ++result.aborted_transactions; continue; }
         ++result.committed_transactions;

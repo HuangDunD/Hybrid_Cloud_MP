@@ -26,6 +26,14 @@ Lazy 页锁在发生冲突时按页排队。释放写锁只唤醒队首写者，
 
 五种负载都可以通过 `--workloads` 选择 `*-friend` 版本，详见[好友图负载和对照实验](doc/FRIEND_GRAPH.md)。
 
+[YCSB-Friend-Chat 群聊负载](doc/YCSB_FRIEND_CHAT.md) 可单独调整发言人数、会话时长和联合写入概率，使用 `--workloads ycsb-friend-chat` 选择。
+
+三节点 YCSB 还提供[按秒交接和频繁共享对照](doc/YCSB_HANDOFF.md)，用于区分访问顺序、节点偏好和同一事务写入组合的影响。
+
+[多租户 YCSB](doc/YCSB_TENANT.md) 用 `--workloads ycsb-tenant` 启用。每笔事务在一个租户内随机读写 10 条不同记录，可调节跨节点共享的租户占比。
+
+[PPS 下单事务](doc/PPS_ORDERPRODUCT.md) 用 `--workloads pps --pps-products 300 1500 6000` 启用。每笔订单先读产品清单，再扣减 6 种零件的库存。改变产品种类数可以考察不同节点共用库存页的程度。
+
 ```bash
 # 只生成计划，确认参数后再执行
 python3 test_multi_node.py --plan-only --run-mode time --run-seconds 60 --result-dir result/my_plan

@@ -5,13 +5,45 @@
 #include "atomic"
 #include <iomanip>
 
-// static std::vector<int> page_cnt(10000 , 0);
+namespace {
+using Stages = benchmark_stats::FetchBreakdown;
 
+// Only the network path requests handler time. Both durations come from the
+// same synchronous call, each measured locally on its own monotonic clock.
+template<class Request, class Response, class Call>
+void MeasurePermissionRpc(Stages* stages, Request& request, Response* response, Call&& call) {
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+    const auto previous = stages ? stages->values[Stages::RpcNs] : 0;
+    if (stages) request.set_measure_permission(true);
+#endif
+    Stages::Measure(stages, Stages::RpcCount, call);
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+    if (stages) stages->Reply(previous, response->permission_handler_ns(), response->wait_lock_release());
+#endif
+}
 
+// Time only the synchronous storage RPC (including any required-LSN wait).
+// The lock grant, peer handoff and buffer installation stay in the page cost.
+std::string FetchLazyStorage(ComputeServer& server, table_id_t table, page_id_t page, LLSN lsn,
+                             page_cost::StorageFetch& storage, page_cost::StorageFetch* request_storage) {
+    const bool wal = PageUsesWal(table);
+    assert(!wal || lsn != (LLSN)-1);
+    const bool measure = table < 10000 && (request_storage || hybrid::Local().Active());
+    const auto start = measure ? benchmark_stats::NowNs() : 0;
+    auto data = wal ? server.rpc_fetch_page_from_storage_with_lsn(table, page, lsn)
+                    : server.rpc_fetch_page_from_storage(table, page);
+    if (measure) {
+        storage = {1, benchmark_stats::NowNs() - start};
+        if (request_storage) request_storage->Merge(storage);
+    }
+    return data;
+}
+} // namespace
 
 // BLink 的多节点索引同步走的也是 lazy ，不需要统计，这个 need_to_record 就是用来隔离 BLink 的
 // delegated = true 表示是我在帮2pc的home节点去获取页面，在这个mode下不用统计，因为2pc的home节点会统计
-Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase, bool delegated) {
+Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase,
+                                           bool delegated, page_cost::StorageFetch* request_storage, Stages* stages) {
     assert(node_->lazy_local_page_lock_tables[table_id] != nullptr);
     bool need_to_record = (table_id < 10000);
     const bool cost_sample = need_to_record && CostModelActive();
@@ -28,6 +60,7 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
     const auto access_start = need_to_record ? benchmark_stats::NowNs() : 0;
     auto access_path = benchmark_stats::LocalReady;
     LRLocalPageLock::PushStats push_stats;
+    page_cost::StorageFetch storage;
     bool lock_remote = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockShared();
     const auto local_lock_done = need_to_record ? benchmark_stats::NowNs() : 0;
     // 如果本地加锁成功，说明页面所有权在我身上，页面也一定在缓冲区里，直接去拿即可
@@ -62,7 +95,9 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
             if (table_id < 10000){
               // LOG(INFO) << "LRPSLock , LocalCall " << "table_id = " << table_id << " page_id = " << page_id;
             }
-            this->page_table_service_impl_->LRPSLock_Localcall(&request, response);
+            Stages::Measure(stages, Stages::ManagerCount, [&] {
+                this->page_table_service_impl_->LRPSLock_Localcall(&request, response);
+            });
         } else {
             brpc::Controller cntl;
             brpc::Channel* page_table_channel =  this->nodes_channel + page_belong_node;
@@ -71,7 +106,9 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
             if (table_id < 10000){
               // LOG(INFO) << "LRPSLock , RemoteCall " << "table_id = " << table_id << " page_id = " << page_id << " node_id = " << page_belong_node;
             }
-            pagetable_stub.LRPSLock(&cntl, &request, response, NULL);
+            MeasurePermissionRpc(stages, request, response, [&] {
+                pagetable_stub.LRPSLock(&cntl, &request, response, NULL);
+            });
             if(cntl.Failed()){
                 LOG(ERROR) << "RPC Error: " << cntl.ErrorText();
                 LOG(ERROR) << "Fail to lock page " << page_id << " in remote page table";
@@ -96,17 +133,12 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
             node_id_t valid_node = response->newest_node();
             // 如果需要去存储里面拿
             if (need_storage){
-                std::string data;
-                if (PageUsesWal(table_id)){
-                    LLSN lsn = response->lsn();
-                    assert(lsn != (LLSN)-1);
-                    data = rpc_fetch_page_from_storage_with_lsn(table_id , page_id , lsn);
-                }else {
-                    data = rpc_fetch_page_from_storage(table_id , page_id);
-                }
+                auto data = FetchLazyStorage(*this, table_id, page_id, response->lsn(), storage, request_storage);
                 page = put_page_into_buffer(table_id , page_id , data.c_str() , 1);
             } else if(valid_node != -1){    
-                double wait_time = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->TryGetPushData(table_id, &push_stats);
+                double wait_time = Stages::Measure(stages, Stages::PushCount, [&] {
+                    return node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->TryGetPushData(table_id, &push_stats, stages);
+                });
 
                 if (need_to_record){
                     global_wait_log_flush_push_page_time_ns.fetch_add((int64_t)(wait_time * 1000000000.0));
@@ -121,7 +153,9 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
         } else{
             // 等待加锁成功, 远程节点会主动把最新的页面数据推送过来
             double wait_push_time = 0.0;
-            bool need_wait = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->TryRemoteLockSuccess(table_id, &wait_push_time, &push_stats);
+            bool need_wait = Stages::Measure(stages, Stages::PendingCount, [&] {
+                return node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->TryRemoteLockSuccess(table_id, &wait_push_time, &push_stats, stages);
+            });
             // Pending acquisitions are classified after the actual sender is known.
             access_path = !need_wait ? benchmark_stats::LocalUpgrade
                 : page_belong_node == node_->node_id ? benchmark_stats::LocalManager
@@ -169,11 +203,12 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
     // Reuse counts ordinary fetches; optional commit cleanup is not demand.
     if (need_to_record) {
         const auto elapsed = benchmark_stats::NowNs() - access_start;
+        if (stages) stages->Record(lock_remote, elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
         benchmark_stats::page_access[phase][access_path].Add(
             elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
         if (phase != benchmark_stats::Commit)
             node_->page_cost_stats_.RecordLazy(table_id, page_id, page_cost::Kind::Read, lock_remote,
-                elapsed, local_lock_done - access_start, push_stats.log_wait_ns, delegated);
+                elapsed, local_lock_done - access_start, push_stats.log_wait_ns, delegated, storage);
     }
     if (cost_sample && (!cost_state.usable || lock_remote)) {
         page_cost_model_.Observe({table_id, page_id, page_cost::Kind::Read},
@@ -182,7 +217,9 @@ Page* ComputeServer::rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_i
     return page;
 }
 
-Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase, bool create_undo, bool delegated, page_cost::TxnLockSample* lock_sample) {
+Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase,
+                                           bool create_undo, bool delegated, page_cost::TxnLockSample* lock_sample,
+                                           page_cost::StorageFetch* request_storage, Stages* stages) {
 #ifdef MVCC_CLUSTER_TEST
     if (table_id < 10000) RunMvccGate({}, getNodeID(), "main_fetch_x");
 #endif
@@ -243,6 +280,7 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
     const auto access_start = need_to_record ? benchmark_stats::NowNs() : 0;
     auto access_path = benchmark_stats::LocalReady;
     LRLocalPageLock::PushStats push_stats;
+    page_cost::StorageFetch storage;
     bool lock_remote = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->LockExclusive();
     const auto local_lock_done = need_to_record ? benchmark_stats::NowNs() : 0;
     
@@ -276,7 +314,9 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
             if (table_id < 10000){
               // LOG(INFO) << "LRPXLock , LocalCall " << "table_id = " << table_id << " page_id = " << page_id;
             }
-            this->page_table_service_impl_->LRPXLock_Localcall(&request, response);
+            Stages::Measure(stages, Stages::ManagerCount, [&] {
+                this->page_table_service_impl_->LRPXLock_Localcall(&request, response);
+            });
         } else{
             // 如果是远程节点, 则通过RPC调用
             brpc::Channel* page_table_channel =  this->nodes_channel + page_belong_node;
@@ -284,7 +324,9 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
             if (table_id < 10000){
               // LOG(INFO) << "LRPXLock , RemoteCall " << "table_id = " << table_id << " page_id = " << page_id << " node_id = " << page_belong_node;
             }
-            pagetable_stub.LRPXLock(&cntl, &request, response, NULL);
+            MeasurePermissionRpc(stages, request, response, [&] {
+                pagetable_stub.LRPXLock(&cntl, &request, response, NULL);
+            });
             if(cntl.Failed()){
                 LOG(ERROR) << "RPC Error: " << cntl.ErrorText();
                 LOG(ERROR) << "Fail to lock page " << page_id << " in remote page table";
@@ -309,19 +351,14 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
             node_id_t valid_node = response->newest_node();
             // 如果valid是false, 则需要去远程取这个数据页
             if (need_fetch_from_storage){
-                LLSN lsn = response->lsn();
-                assert(lsn != (LLSN)-1);
-                std::string data;
-                if (PageUsesWal(table_id)) {
-                    data = rpc_fetch_page_from_storage_with_lsn(table_id, page_id, lsn);
-                } else {
-                    data = rpc_fetch_page_from_storage(table_id, page_id);
-                }
-
+                assert(response->lsn() != (LLSN)-1);
+                auto data = FetchLazyStorage(*this, table_id, page_id, response->lsn(), storage, request_storage);
                 page = put_page_into_buffer(table_id , page_id , data.c_str() , 1);
             } else if(valid_node != -1){
                 // 等待持有锁的节点把数据给推送过来
-                double wait_time = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->TryGetPushData(table_id, &push_stats);
+                double wait_time = Stages::Measure(stages, Stages::PushCount, [&] {
+                    return node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->TryGetPushData(table_id, &push_stats, stages);
+                });
                 if (need_to_record) {
                     global_wait_log_flush_push_page_time_ns.fetch_add((int64_t)(wait_time * 1000000000.0));
                 }
@@ -347,7 +384,9 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
             }
             // 等待加锁成功, 远程节点会主动把最新的页面数据推送过来
             double wait_push_time = 0.0;
-            bool need_wait = node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->TryRemoteLockSuccess(table_id, &wait_push_time, &push_stats);
+            bool need_wait = Stages::Measure(stages, Stages::PendingCount, [&] {
+                return node_->lazy_local_page_lock_tables[table_id]->GetLock(page_id)->TryRemoteLockSuccess(table_id, &wait_push_time, &push_stats, stages);
+            });
             // Pending acquisitions are classified after the actual sender is known.
             access_path = !need_wait ? benchmark_stats::LocalUpgrade
                 : page_belong_node == node_->node_id ? benchmark_stats::LocalManager
@@ -401,11 +440,12 @@ Page* ComputeServer::rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_i
     // Reuse counts ordinary fetches; optional commit cleanup is not demand.
     if (need_to_record) {
         const auto elapsed = benchmark_stats::NowNs() - access_start;
+        if (stages) stages->Record(lock_remote, elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
         benchmark_stats::page_access[phase][access_path].Add(
             elapsed, local_lock_done - access_start, push_stats.log_wait_ns);
         if (phase != benchmark_stats::Commit)
             node_->page_cost_stats_.RecordLazy(table_id, page_id, cost_state.upgrade ? page_cost::Kind::Upgrade : page_cost::Kind::Write, lock_remote,
-                elapsed, local_lock_done - access_start, push_stats.log_wait_ns, delegated);
+                elapsed, local_lock_done - access_start, push_stats.log_wait_ns, delegated, storage);
     }
     if (cost_sample && (!cost_state.usable || lock_remote)) {
         page_cost_model_.Observe({table_id, page_id, cost_state.upgrade ? page_cost::Kind::Upgrade

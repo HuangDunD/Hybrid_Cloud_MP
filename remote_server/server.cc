@@ -54,9 +54,14 @@ public:
             hybrid_request_.set_baseline_seconds(options.get("baseline_seconds").get_uint64(5));
             hybrid_request_.set_calibration_seconds(options.get("calibration_seconds").get_uint64(5));
             hybrid_request_.set_evaluation_seconds(options.get("evaluation_seconds").get_uint64(5));
+            hybrid_request_.set_exclude_storage_fetch(options.get("exclude_storage_fetch").get_bool(true));
+            hybrid_request_.set_fix_all_page_keys(options.get("fix_all_page_keys").get_bool(true));
+            hybrid_request_.set_validate_fusion(options.get("validate_fusion").get_bool(false));
             const auto fraction = options.get("random_fraction");
             hybrid_request_.set_random_fraction(fraction.is_int64() ? double(fraction.get_int64()) : fraction.get_double(0.5));
             hybrid_request_.set_calibration_hot_pages(options.get("calibration_hot_pages").get_bool(false));
+            hybrid_request_.set_calibration_grouped_pages(options.get("calibration_grouped_pages").get_bool(false));
+            hybrid_request_.set_calibration_group_percent(options.get("calibration_group_percent").get_uint64(0));
             hybrid_request_.set_calibration_home(options.get("calibration_home").get_bool(false));
             hybrid_request_.set_min_home_samples(options.get("min_home_samples").get_uint64(100));
             hybrid_request_.set_seed(options.get("seed").get_uint64(1));
@@ -64,6 +69,9 @@ public:
             hybrid_request_.set_search_pages(options.get("search_pages").get_uint64(0));
             hybrid_request_.set_group_size(options.get("group_size").get_uint64(8));
             hybrid_request_.set_beam_width(options.get("beam_width").get_uint64(8));
+            const auto min_page_gain = options.get("min_page_gain_us");
+            hybrid_request_.set_min_page_gain_us(min_page_gain.is_int64() ? double(min_page_gain.get_int64())
+                                                                         : min_page_gain.get_double(0));
         }
 
         // Start rpc server

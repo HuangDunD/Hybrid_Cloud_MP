@@ -9,6 +9,9 @@
 namespace hybrid {
 using FixedRules = std::map<WorkloadIndex::PageKey, int>;
 
+// Storage RPCs are a subset of the measured access, never a separate visit.
+uint64_t PricedAccessNs(const PageCost& sample, bool exclude_storage_fetch);
+
 struct FixCostTable {
     // Phase-two request-weighted mean by [remote][write]. No samples means no price.
     std::optional<double> access_ns[2][2];
@@ -36,7 +39,7 @@ struct FixEstimate {
     size_t added_distributed_transactions = 0; // newly requires a remote writer
     size_t removed_distributed_transactions = 0;
     uint64_t reads = 0, writes = 0;
-    double acquire_ns = 0; // Subset of observed_access_ns, including upgrades/storage fetch.
+    double acquire_ns = 0; // Subset of observed_access_ns after the same storage adjustment.
     double transfer_log_wait_ns = 0; // Already included in acquire_ns; never added again.
     std::optional<double> observed_access_ns;
     std::optional<double> fixed_access_ns;
@@ -52,8 +55,14 @@ struct FixEstimate {
 // Other pages' execution costs and transaction outcomes are assumed unchanged.
 class CostEvaluator {
     const WorkloadIndex& index_;
+    const bool exclude_storage_fetch_;
+    // SearchPlan alone has already validated these exact (page, target)
+    // prices against this window. Always replay the joint commit cost.
+    friend class Optimizer;
+    FixEstimate ReplayCommits(const FixedRules&, const FixCostTable&, double execution) const;
 public:
-    explicit CostEvaluator(const WorkloadIndex& index) : index_(index) {}
+    explicit CostEvaluator(const WorkloadIndex& index, bool exclude_storage_fetch = true)
+        : index_(index), exclude_storage_fetch_(exclude_storage_fetch) {}
     FixEstimate EvaluateFixNewPage(WorkloadIndex::PageKey page, int target_node,
                                   const FixedRules& current_rules,
                                   const FixCostTable& costs) const;

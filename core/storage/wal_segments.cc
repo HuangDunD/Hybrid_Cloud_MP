@@ -246,4 +246,20 @@ Writer::Timing Writer::Append(const char* data, size_t size) {
     }
     return timing;
 }
+
+void Writer::ReopenForBenchmarkBoundary() {
+    std::lock_guard<std::mutex> lock(prepare_mutex_);
+    if (fd_ < 0) return;
+    CheckIO(fdatasync(fd_) == 0, "WAL boundary fdatasync");
+#if defined(__linux__)
+    const auto used = end_ % kSegmentSize;
+    if (used) {
+        const int rc = posix_fadvise(fd_, 0, used, POSIX_FADV_DONTNEED);
+        if (rc) LOG(WARNING) << "WAL boundary cache hint failed, errno=" << rc;
+    }
+#endif
+    close(fd_);
+    fd_ = -1;
+    open_segment_ = UINT64_MAX;
+}
 }

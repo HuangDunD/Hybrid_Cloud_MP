@@ -510,7 +510,7 @@ void ComputeServer::TryUnlockAbortedRow(const undo::RowId& id, uint64_t start) {
 
 bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_id_t tx_id,
         uint64_t start_ts, node_id_t home, Page*& page, benchmark_stats::ExecutionTiming* timing,
-        page_cost::TxnLockSample* sample) {
+        page_cost::TxnLockSample* sample, page_cost::StorageFetch* request_storage) {
     // Lazy and MIX home grants may outlive commit or abort.
     if (SYSTEM_MODE != 1 && SYSTEM_MODE != 4) return true;
     const auto hdr = get_file_hdr_cached(table);
@@ -540,7 +540,8 @@ bool ComputeServer::ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_i
         if (sample) sample->Pause();
         benchmark_stats::ExecutionTiming::Scope acquire(timing, benchmark_stats::ExecutionTiming::Acquire);
         page = FetchXPage(table, rid.page_no_, -1, benchmark_stats::Execute,
-                          sample, home != getNodeID());
+                          sample, home != getNodeID(), request_storage,
+                          timing && timing->diagnose ? &timing->write : nullptr);
         if (sample) sample->Resume();
     };
     if (remote) release_page();
@@ -1416,6 +1417,10 @@ int ComputeServer::on_received_messages(brpc::StreamId, butil::IOBuf* const msgs
         CHECK_EQ(last, ack.durable_lsn());
         CHECK_EQ(bytes, ack.bytes());
         CHECK_EQ(records, ack.records());
+        benchmark_stats::ObservePhaseWalFlushResult(ack.bytes(), ack.records(),
+                                                     ack.timing().storage_ns(),
+                                                     ack.timing().write_ns(),
+                                                     ack.timing().sync_ns());
         PublishWalBatch(durable, last);
         global_log_flush_update_persist_lsn_time_ns += benchmark_stats::NowNs() - end;
         wal_pending_bytes_ -= bytes;

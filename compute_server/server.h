@@ -444,7 +444,8 @@ public:
                 return mvcc::GetSnapshotTs(node_->page_table_channel, floor);
             };
             tso.commit = [this](mvcc::Timestamp floor) {
-                benchmark_stats::ScopedTimer timer(benchmark_stats::tso_commit_rpc);
+                benchmark_stats::ScopedTimer timer(
+                    benchmark_stats::tso_commit_rpc, benchmark_stats::PhaseTimer::TsoCommitRpc);
                 return mvcc::GetCommitTs(node_->page_table_channel, floor);
             };
             mvcc_runtime_ = std::make_unique<mvcc::LazyRuntime>(epoch, node_->getNodeID(),
@@ -469,6 +470,31 @@ public:
                         return std::string("invalid key target");
                 hybrid_rules_.Install(rules);
                 return std::string{};
+            }, [this](int table, int page) {
+                return HybridEnabled() ? node_->getMetaManager()->GetPageKeys(table, page) : nullptr;
+            }, [this](hybrid::PhaseBoundaryRequest::Action action) -> std::string {
+                switch (action) {
+                    case hybrid::PhaseBoundaryRequest::PAUSE_ADMISSIONS:
+                        benchmark_stats::runtime.PauseAdmissions();
+                        return {};
+                    case hybrid::PhaseBoundaryRequest::WAIT_IDLE:
+                        benchmark_stats::runtime.WaitAdmissionsIdle();
+                        return {};
+                    case hybrid::PhaseBoundaryRequest::RESUME_ADMISSIONS:
+                        benchmark_stats::runtime.ResumeAdmissions();
+                        return {};
+                    case hybrid::PhaseBoundaryRequest::ISOLATE_STORAGE:
+                        if (getNodeID() != 0) return {};
+                        storage_service::IsolateBenchmarkPhaseRequest request;
+                        storage_service::IsolateBenchmarkPhaseResponse response;
+                        brpc::Controller controller;
+                        storage_service::StorageService_Stub stub(get_storage_channel());
+                        stub.IsolateBenchmarkPhase(&controller, &request, &response, nullptr);
+                        if (controller.Failed()) return controller.ErrorText();
+                        if (!response.ok()) return response.error();
+                        return {};
+                }
+                return "unknown Hybrid phase boundary action";
             });
             CHECK_EQ(server.AddService(&hybrid_collection, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
             twopc_service::TwoPCServiceImpl twoPC_service_impl(this);
@@ -769,14 +795,17 @@ public:
         return page->get_data();
     }
 
-    Page *FetchXPage(table_id_t table_id , page_id_t page_id , int type = -1, benchmark_stats::Stage phase = benchmark_stats::StageCount, page_cost::TxnLockSample* lock_sample = nullptr, bool delegated = false){
+    Page *FetchXPage(table_id_t table_id , page_id_t page_id , int type = -1, benchmark_stats::Stage phase = benchmark_stats::StageCount,
+                     page_cost::TxnLockSample* lock_sample = nullptr, bool delegated = false,
+                     page_cost::StorageFetch* request_storage = nullptr,
+                     benchmark_stats::FetchBreakdown* stages = nullptr){
         assert(table_id >= 0 && table_id < 30000);
         assert(page_id >= 0);
         Page *page = nullptr;
         if(SYSTEM_MODE == 0) {
             page = rpc_fetch_x_page(table_id,page_id);
         } else if(SYSTEM_MODE == 1 || SYSTEM_MODE == 4){
-            page = rpc_lazy_fetch_x_page(table_id,page_id,phase,false,delegated,lock_sample);
+            page = rpc_lazy_fetch_x_page(table_id,page_id,phase,false,delegated,lock_sample,request_storage,stages);
         } else if(SYSTEM_MODE == 2){
             page = local_fetch_x_page(table_id,page_id);
         } else if(SYSTEM_MODE == 3){
@@ -1284,8 +1313,13 @@ public:
     // ****************** eager release end *********************
 
     // ****************** for lazy release *********************
-    Page* rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount, bool delegated = false);
-    Page* rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount, bool create_undo = false, bool delegated = false, page_cost::TxnLockSample* lock_sample = nullptr);
+    Page* rpc_lazy_fetch_s_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount,
+                                bool delegated = false, page_cost::StorageFetch* request_storage = nullptr,
+                                benchmark_stats::FetchBreakdown* stages = nullptr);
+    Page* rpc_lazy_fetch_x_page(table_id_t table_id, page_id_t page_id, benchmark_stats::Stage phase = benchmark_stats::StageCount,
+                                bool create_undo = false, bool delegated = false, page_cost::TxnLockSample* lock_sample = nullptr,
+                                page_cost::StorageFetch* request_storage = nullptr,
+                                benchmark_stats::FetchBreakdown* stages = nullptr);
     void CompleteLazyRecall(table_id_t table, page_id_t page, LRLocalPageLock* local,
                             bool use_push_scheduler);
     void rpc_lazy_release_s_page(table_id_t table_id, page_id_t page_id);
@@ -1505,14 +1539,17 @@ public:
     // Participant-side MVCC row access shared by the RPC handlers and the
     // home-local fetch shortcut. Reads return the version visible at the fixed
     // Context; writes return the locked current row for the home SI check.
-    undo::RowImage Read2pcVisibleRow(table_id_t table, const Rid& rid, const mvcc::Snapshot& snapshot);
+    undo::RowImage Read2pcVisibleRow(table_id_t table, const Rid& rid, const mvcc::Snapshot& snapshot,
+                                    page_cost::StorageFetch* request_storage = nullptr,
+                                    benchmark_stats::ExecutionTiming* timing = nullptr);
     char* Fetch2pcReadRow(table_id_t table_id, const Rid& rid,
-                          const mvcc::Context& context, bool* not_found);
+                          const mvcc::Context& context, bool* not_found, page_cost::StorageFetch* request_storage = nullptr);
     char* Fetch2pcWriteRow(table_id_t table_id, const Rid& rid,
                            const mvcc::Context& context, tx_id_t tx_id, tx_id_t start_ts,
                            node_id_t requester, uint64_t* holder_ts, node_id_t* holder_home,
                            bool* conflict, itemkey_t* out_key = nullptr, bool* full = nullptr, const itemkey_t* locked_key = nullptr,
-                           mvcc::WriteCheck* keyed_check = nullptr, page_cost::TxnLockSample* sample = nullptr);
+                           mvcc::WriteCheck* keyed_check = nullptr, page_cost::TxnLockSample* sample = nullptr,
+                           page_cost::StorageFetch* request_storage = nullptr);
     // RPC handlers split out of twopc_server.cc so both the coordinator-local
     // shortcut and the remote wire path run the identical participant code.
     void HandleMvccGetDataItem(const twopc_service::GetDataItemRequest* request,
@@ -1765,7 +1802,8 @@ public:
     bool ResolveFinishedWriter(table_id_t table, const Rid& rid, tx_id_t tx_id,
                                uint64_t start_ts, node_id_t home, Page*& page,
                                benchmark_stats::ExecutionTiming* timing = nullptr,
-                               page_cost::TxnLockSample* sample = nullptr);
+                               page_cost::TxnLockSample* sample = nullptr,
+                               page_cost::StorageFetch* request_storage = nullptr);
     void TryCleanCommittedRecord(table_id_t table, const Rid& rid, itemkey_t key,
                                  tx_id_t tx_id, uint64_t start_ts, uint64_t commit_ts,
                                  std::optional<node_id_t> participant_txn_home = std::nullopt);
@@ -1911,6 +1949,10 @@ public:
         
         for (auto* log : batch_logs) {
             total_size += log->log_tot_len_;
+            if (log->flush_timing_ && log->flush_timing_->enqueued_ns &&
+                (!first_enqueued || log->flush_timing_->enqueued_ns < first_enqueued)) {
+                first_enqueued = log->flush_timing_->enqueued_ns;
+            }
             if (log->log_type_ == LogType::PREPARED) prepared_bytes += log->log_tot_len_;
 
             if (log->lsn_ > max_lsn) {
@@ -1940,6 +1982,9 @@ public:
 
         batch_timing.batch_bytes = total_size;
         batch_timing.batch_records = batch_logs.size();
+        const auto queued_ns = first_enqueued && batch_timing.dequeued_ns > first_enqueued
+            ? batch_timing.dequeued_ns - first_enqueued : 0;
+        benchmark_stats::ObservePhaseWalFlush(total_size, batch_logs.size(), queued_ns);
         if (wal_stream_enabled_) {
             SendWalChunk(serialized_logs, std::move(batch_logs), batch_timing, first_enqueued, max_lsn);
             if (drain) DrainWalStream();
@@ -1964,6 +2009,10 @@ public:
             batch_timing.storage_ns = response.storage_ns();
             batch_timing.write_ns = response.write_ns();
             batch_timing.sync_ns = response.sync_ns();
+            benchmark_stats::ObservePhaseWalFlushResult(total_size, batch_logs.size(),
+                                                         batch_timing.storage_ns,
+                                                         batch_timing.write_ns,
+                                                         batch_timing.sync_ns);
             
             // No protocol may acknowledge a failed batch as durable.
             if (cntl.Failed()) {
@@ -2041,23 +2090,46 @@ public:
         const auto elapsed_ns = wait_log_flush(lsn, log_type, timing, stamped);
         if (observed_batch && timing) *observed_batch = *timing;
         if (stamped) benchmark_stats::commit_wal_wait.Add(elapsed_ns);
+        if (stamped) benchmark_stats::ObservePhaseCommitWalWait(elapsed_ns);
+        if (timing) {
+            const auto& t = *timing;
+            const auto& limits = benchmark_stats::home_wal_byte_limits;
+            const auto bucket = static_cast<size_t>(std::lower_bound(limits.begin(), limits.end(),
+                                                                      t.batch_bytes) - limits.begin());
+            const auto overlap_start = std::max(t.enqueued_ns, t.previous_rpc_start_ns);
+            const auto overlap_end = std::min(t.dequeued_ns, t.previous_rpc_end_ns);
+            const auto previous_rpc_overlap_ns = overlap_end > overlap_start ? overlap_end - overlap_start : 0;
+            const auto before_dequeue_ns = t.dequeued_ns - t.enqueued_ns;
+            const auto queue_ns = t.rpc_start_ns - t.enqueued_ns;
+            const auto rpc_ns = t.rpc_end_ns - t.rpc_start_ns;
+            const auto resume_ns = elapsed_ns - (t.rpc_end_ns - t.enqueued_ns);
+            benchmark_stats::ObservePhaseWalBatch(bucket, queue_ns, rpc_ns, resume_ns,
+                                                  t.storage_ns, t.write_ns, t.sync_ns,
+                                                  before_dequeue_ns, previous_rpc_overlap_ns,
+                                                  t.batch_bytes, t.batch_records, log_type);
+        }
         if (committing_writer) {
             // Readers may trust COMMITTED in the writer's TIT immediately.
             // This wait covers the stamped commit record and its earlier row/undo records.
             Mvcc().CertifyRemoteCommit(*committing_writer, commit_ts);
             const auto& t = *timing;
             const auto& limits = benchmark_stats::home_wal_byte_limits;
-            auto& stats = benchmark_stats::home_wal_batches[std::lower_bound(limits.begin(), limits.end(),
-                                                                            t.batch_bytes) - limits.begin()];
+            const auto bucket = static_cast<size_t>(std::lower_bound(limits.begin(), limits.end(),
+                                                                      t.batch_bytes) - limits.begin());
+            auto& stats = benchmark_stats::home_wal_batches[bucket];
             const auto overlap_start = std::max(t.enqueued_ns, t.previous_rpc_start_ns);
             const auto overlap_end = std::min(t.dequeued_ns, t.previous_rpc_end_ns);
-            if (overlap_end > overlap_start)
-                stats.previous_rpc_overlap_ns.fetch_add(overlap_end - overlap_start, std::memory_order_relaxed);
-            stats.before_dequeue_ns.fetch_add(t.dequeued_ns - t.enqueued_ns, std::memory_order_relaxed);
+            const auto previous_rpc_overlap_ns = overlap_end > overlap_start ? overlap_end - overlap_start : 0;
+            const auto before_dequeue_ns = t.dequeued_ns - t.enqueued_ns;
+            if (previous_rpc_overlap_ns)
+                stats.previous_rpc_overlap_ns.fetch_add(previous_rpc_overlap_ns, std::memory_order_relaxed);
+            stats.before_dequeue_ns.fetch_add(before_dequeue_ns, std::memory_order_relaxed);
             stats.bytes.fetch_add(t.batch_bytes, std::memory_order_relaxed);
             stats.records.fetch_add(t.batch_records, std::memory_order_relaxed);
-            stats.wait.Add(t.rpc_start_ns - t.enqueued_ns, t.rpc_end_ns - t.rpc_start_ns,
-                           elapsed_ns - (t.rpc_end_ns - t.enqueued_ns), t.storage_ns, t.write_ns, t.sync_ns);
+            const auto queue_ns = t.rpc_start_ns - t.enqueued_ns;
+            const auto rpc_ns = t.rpc_end_ns - t.rpc_start_ns;
+            const auto resume_ns = elapsed_ns - (t.rpc_end_ns - t.enqueued_ns);
+            stats.wait.Add(queue_ns, rpc_ns, resume_ns, t.storage_ns, t.write_ns, t.sync_ns);
         }
         return lsn;
     }

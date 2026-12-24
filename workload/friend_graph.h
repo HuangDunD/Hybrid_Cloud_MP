@@ -80,6 +80,8 @@ public:
 
 // Initialized once before starting workers, shared read-only throughout all three phases.
 inline bool workload = false;
+// Zero preserves the original worker streams. The graph's seed is separate.
+inline uint32_t workload_seed = 0;
 // Every non-edge draw independently chooses a partition. A missing ratio keeps
 // historical global sampling. An explicit zero excludes Home on multiple nodes.
 inline double local_ratio = -1;

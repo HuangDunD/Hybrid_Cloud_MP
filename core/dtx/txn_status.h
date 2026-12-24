@@ -1,9 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
-#include <unordered_map>
 #include <unordered_set>
 
 #include "common.h"
@@ -65,29 +66,47 @@ public:
 
     TxnStatus QueryTxnStatus(uint64_t start_ts) {
         std::lock_guard<std::mutex> lk(mtx_);
-        auto it = txn_outcomes_.find(start_ts);
-        if (it != txn_outcomes_.end()) return it->second;
+        const auto block = outcomes_.find(BlockKey(start_ts));
+        if (block != outcomes_.end()) {
+            const auto& outcome = block->second[Slot(start_ts)];
+            if (outcome) return *outcome;
+        }
         return {active_txs_.count(start_ts) ? compute_node_service::TXN_ACTIVE
                                            : compute_node_service::TXN_UNKNOWN, 0};
     }
 
     void PublishTxnStatus(uint64_t start_ts, TxnStatus outcome) {
         std::lock_guard<std::mutex> lk(mtx_);
-        txn_outcomes_[start_ts] = outcome;
+        StoreOutcome(start_ts, outcome);
     }
 
     // 事务收尾：先发布结果（可选），再注销活跃身份。
     // 发布必须发生在提交日志持久化屏障之后；否则别的节点可能读到尚未落盘的提交。
     void FinishTx(uint64_t start_ts, std::optional<TxnStatus> outcome = std::nullopt) {
         std::lock_guard<std::mutex> lk(mtx_);
-        if (outcome) txn_outcomes_[start_ts] = *outcome;
+        if (outcome) StoreOutcome(start_ts, *outcome);
         active_txs_.erase(start_ts);
     }
 
 private:
+    // MVCC 的 start_ts = (local_id << 8) | home。同一节点连续的 128 个
+    // local_id 共用一个块。只取出槽号所在的位，其余位全保留，因此普通
+    // 时间戳、恢复后很大的起始编号和不同节点的同号事务也能独立寻址。
+    static constexpr uint64_t kBlockSize = 128;
+    static constexpr uint64_t kSlotMask = kBlockSize - 1;
+    static uint64_t BlockKey(uint64_t ts) { return ts & ~(kSlotMask << 8); }
+    static uint64_t Slot(uint64_t ts) { return (ts >> 8) & kSlotMask; }
+    using OutcomeBlock = std::array<std::optional<TxnStatus>, kBlockSize>;
+
+    // 调用者持有 mtx_。有序目录按需分配固定大小的块，增长时不再
+    // 持锁重排全部历史结果。空槽和已发布但 commit_ts 为 0 的结果不同。
+    void StoreOutcome(uint64_t ts, TxnStatus outcome) {
+        outcomes_[BlockKey(ts)][Slot(ts)] = outcome;
+    }
+
     std::mutex mtx_;
     // 本节点活跃事务（TxBegin 登记，FinishTx 注销）。查询时用它判断 holder 是否还活着。
     std::unordered_set<uint64_t> active_txs_;
     // 已结束事务的结果。COMMITTED 需要 commit_ts，ABORTED 也允许带 0。
-    std::unordered_map<uint64_t, TxnStatus> txn_outcomes_;
+    std::map<uint64_t, OutcomeBlock> outcomes_;
 };

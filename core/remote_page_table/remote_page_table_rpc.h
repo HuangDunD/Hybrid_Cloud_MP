@@ -15,6 +15,9 @@
 #include <unistd.h>
 
 #include "remote_page_table.pb.h"
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+#include "dtx/benchmark_stats.h"
+#endif
 
 static int agree_cnt = 0;
 static int reject_cnt = 0;
@@ -191,6 +194,9 @@ class PageTableServiceImpl : public PageTableService {
                     ::page_table_service::PXLockResponse* response,
                     ::google::protobuf::Closure* done){
         brpc::ClosureGuard done_guard(done);
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+        const auto handler_start = request->measure_permission() ? benchmark_stats::NowNs() : 0;
+#endif
         page_id_t page_id = request->page_id().page_no();
         table_id_t table_id = request->page_id().table_id();
         node_id_t node_id = request->node_id();
@@ -231,8 +237,9 @@ class PageTableServiceImpl : public PageTableService {
         if (table_id < 10000){
             // LOG(INFO) << "LRPXLock Remote Call Over, table_id = " << table_id << " page_id = " << page_id << " node_id = " << node_id;
         }
-
-
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+        if (handler_start) response->set_permission_handler_ns(benchmark_stats::NowNs() - handler_start);
+#endif
         // 添加模拟延迟
         if (NetworkLatency != 0)  usleep(NetworkLatency); 
         return;
@@ -285,6 +292,9 @@ class PageTableServiceImpl : public PageTableService {
                         ::page_table_service::PSLockResponse* response,
                         ::google::protobuf::Closure* done){
             brpc::ClosureGuard done_guard(done);
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+            const auto handler_start = request->measure_permission() ? benchmark_stats::NowNs() : 0;
+#endif
             page_id_t page_id = request->page_id().page_no();
             table_id_t table_id = request->page_id().table_id();
             node_id_t node_id = request->node_id();
@@ -327,7 +337,9 @@ class PageTableServiceImpl : public PageTableService {
             if (table_id < 10000){
                 // LOG(INFO) << "LRPSLock RemoteCall Over , node_id = " << node_id << " table_id = " << table_id << " page_id = " << page_id;
             }
-            
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+            if (handler_start) response->set_permission_handler_ns(benchmark_stats::NowNs() - handler_start);
+#endif
             // 添加模拟延迟
             if (NetworkLatency != 0)  usleep(NetworkLatency);
             return;

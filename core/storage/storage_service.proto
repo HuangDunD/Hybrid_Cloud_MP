@@ -184,11 +184,14 @@ message GetUndoPageResponse { bytes data = 1; }
 
 message ResetBenchmarkStatsRequest {}
 message ResetBenchmarkStatsResponse {}
+message IsolateBenchmarkPhaseRequest {}
+message IsolateBenchmarkPhaseResponse { bool ok = 1; string error = 2; }
 
 service StorageService {
     rpc OpenWalStream(WalStreamRequest) returns (WalStreamOpened);
     rpc GetUndoPage(GetUndoPageRequest) returns (GetUndoPageResponse);
     rpc ResetBenchmarkStats(ResetBenchmarkStatsRequest) returns (ResetBenchmarkStatsResponse);
+    rpc IsolateBenchmarkPhase(IsolateBenchmarkPhaseRequest) returns (IsolateBenchmarkPhaseResponse);
     rpc LogWrite(LogWriteRequest) returns (LogWriteResponse);
     rpc RaftLogWrite(RaftLogWriteRequest) returns (LogWriteResponse);
     rpc GetPage(GetPageRequest) returns (GetPageResponse);

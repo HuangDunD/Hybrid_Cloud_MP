@@ -58,7 +58,8 @@ public:
     /* Add $1.3 to acct_id's checking account */
     bool TxDepositChecking(SmallBank* smallbank_client, uint64_t* seed, tx_id_t tx_id, DTX* dtx, bool is_partitioned , std::vector<std::vector<ZipFanGen>> *zip_fan, IdReuseWindow* id_window = nullptr);
     /* Send $5 from acct_id_0's checking account to acct_id_1's checking account */
-    bool TxSendPayment(SmallBank* smallbank_client, uint64_t* seed, tx_id_t tx_id, DTX* dtx, bool is_partitioned , std::vector<std::vector<ZipFanGen>> *zip_fan, IdReuseWindow* id_window = nullptr);
+    bool TxSendPayment(SmallBank* smallbank_client, uint64_t* seed, tx_id_t tx_id, DTX* dtx, bool is_partitioned , std::vector<std::vector<ZipFanGen>> *zip_fan, IdReuseWindow* id_window = nullptr,
+                       const smallbank_payment::Payment* payment = nullptr);
     /* Add $20 to acct_id's saving's account */
     bool TxTransactSaving(SmallBank* smallbank_client, uint64_t* seed, tx_id_t tx_id, DTX* dtx, bool is_partitioned , std::vector<std::vector<ZipFanGen>> *zip_fan, IdReuseWindow* id_window = nullptr);
     /* Read saving and checking kBalance + update checking kBalance unconditionally */

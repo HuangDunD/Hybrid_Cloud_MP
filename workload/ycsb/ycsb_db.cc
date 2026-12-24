@@ -4,7 +4,47 @@
 #include <numeric>
 #include <random>
 
+void YCSB::EnablePPS(const JsonConfig& ycsb_config) {
+    CHECK(!handoff_ && !chat_ && !tenant_ && pps_catalog_.empty());
+    CHECK(!random_generate && !write_owner_count && id_reuse_prob == 0);
+    CHECK(num_records_per_page == 3) << "PPS requires three records per page";
+    const auto count = ycsb_config.get("pps_products");
+    const auto seed = ycsb_config.get("pps_seed");
+    const auto length = ycsb_config.get("pps_items");
+    CHECK(!length.exists() || length.is_uint64());
+    const auto items = length.get_uint64(6);
+    CHECK(items >= 1 && items <= kMaxPPSItems);
+    const auto updates = ycsb_config.get("point_updates");
+    if (updates.exists()) {
+        CHECK(updates.is_uint64() && updates.get_uint64() <= items);
+        point_updates_ = static_cast<int>(updates.get_uint64());
+    }
+    const auto catalog = ycsb_config.get("pps_catalog");
+    CHECK(count.is_uint64() && catalog.is_array());
+    CHECK(seed.is_uint64() && seed.get_uint64() <= UINT32_MAX);
+    pps_seed_ = static_cast<uint32_t>(seed.get_uint64());
+    CHECK(catalog.size() > 0 && catalog.size() == count.get_uint64());
+    CHECK(catalog.size() % 3 == 0 && kPPSParts + catalog.size() == size_t(record_count));
+    pps_catalog_.resize(catalog.size());
+    for (size_t product = 0; product < catalog.size(); ++product) {
+        const auto list = catalog.get(product);
+        auto& parts = pps_catalog_[product];
+        CHECK(list.is_array() && list.size() == items);
+        parts.resize(items);
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const auto part = list.get(i);
+            CHECK(part.is_uint64() && part.get_uint64() < kPPSParts);
+            parts[i] = static_cast<uint32_t>(part.get_uint64());
+            CHECK(std::find(parts.begin(), parts.begin() + i, parts[i]) == parts.begin() + i)
+                << "Duplicate PPS part in product " << product;
+        }
+    }
+}
+
 void YCSB::LoadTable(const key_partition::Layout& layout) {
+    if (PPSProducts()) {
+        CHECK(layout.nodes == 3 && layout.pages > 0) << "PPS requires the three-node key layout";
+    }
     std::string table_name = bench_name + "_user_table";
 
     // 单个元组的大小 = DataItem 各个数据结构的空间 + 实际数据的大小
@@ -26,6 +66,30 @@ void YCSB::LoadTable(const key_partition::Layout& layout) {
     table_file->file_hdr_.bitmap_size_ = (num_records_per_page + BITMAP_WIDTH - 1) / BITMAP_WIDTH;
 
     auto insert_key = [&](itemkey_t key) {
+        if (PPSProducts()) {
+            ycsb_user_table_val val{};
+            const auto id = static_cast<uint32_t>(key);
+            if (id < kPPSParts) {
+                const PPSPart part{ycsb_user_table_magic, id, 1'000'000'000};
+                std::memcpy(&val, &part, sizeof(part));
+            } else {
+                const auto& parts = PPSParts(id - kPPSParts);
+                PPSProduct product{ycsb_user_table_magic, id, {}};
+                std::copy(parts.begin(), parts.end(), product.parts.begin());
+                std::memcpy(&val, &product, sizeof(product));
+            }
+            const auto rid = LoadRecord(table_file.get(), key, &val, sizeof(val), 0, indexfile);
+            // PPS keys are dense and sorted within each owner's sequence.
+            // Account for interleaved blocks, including unused tail pages.
+            const int owner = key_partition::KeyOwner(id, layout.nodes);
+            const int ordinal = id / layout.nodes;
+            const int local_page = ordinal / num_records_per_page;
+            const int64_t block = int64_t(local_page / layout.pages) * layout.nodes + owner;
+            const auto expected_page = 1 + block * layout.pages + local_page % layout.pages;
+            CHECK_EQ(rid.page_no_, expected_page) << "PPS key " << key;
+            CHECK_EQ(rid.slot_no_, ordinal % num_records_per_page) << "PPS key " << key;
+            return rid;
+        }
         ycsb_user_table_val val;
         val.magic = ycsb_user_table_magic;
         std::string f0 = ramdom_string(field_len);
@@ -53,8 +117,8 @@ void YCSB::LoadTable(const key_partition::Layout& layout) {
         return LoadRecord(table_file.get(), key, &val, sizeof(val), 0, indexfile);
     };
 
-    std::mt19937_64 rng(0xC0FFEEULL);
     if (layout.ByKey()) {
+        std::mt19937_64 rng(0xC0FFEEULL);
         CHECK(layout.pages > 0 && record_count > 0);
         std::vector<std::vector<itemkey_t>> groups(layout.nodes);
         for (int key = 0; key < record_count; ++key)
@@ -90,10 +154,7 @@ void YCSB::LoadTable(const key_partition::Layout& layout) {
             if (free_slots[page])
                 fsm_trees[0]->update_page_space(page, free_slots[page] * (tuple_size + sizeof(itemkey_t)));
     } else {
-        std::vector<itemkey_t> keys(record_count);
-        std::iota(keys.begin(), keys.end(), 0);
-        if (random_generate) std::shuffle(keys.begin(), keys.end(), rng);
-        for (auto key : keys) insert_key(key);
+        for (auto key : ycsb_handoff::PageOrder(record_count, random_generate)) insert_key(key);
         CHECK(fsm_trees[0]->initialize(20000, num_pages * 3));
         const int last_rows = record_count % num_records_per_page;
         fsm_trees[0]->update_page_space(num_pages, (num_records_per_page - last_rows) * (tuple_size + sizeof(itemkey_t)));

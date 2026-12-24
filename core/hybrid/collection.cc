@@ -1,6 +1,7 @@
 #include "hybrid/collection.h"
 #include <algorithm>
 #include <set>
+#include <stdexcept>
 
 namespace hybrid {
 Collector& Local() { static Collector collector; return collector; }
@@ -11,9 +12,14 @@ bool Collector::Start(uint64_t id, uint64_t rule_version) {
     if (id == id_) return Active() == id && rule_version_ == rule_version;
     if (Active() || pending_ || (id_ && !stopped_)) return false;
     transactions_.clear(); costs_.clear();
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+    permissions_ = {};
+    permissions_logged_ = false;
+#endif
     id_ = id; start_ns_ = NowNs(); stop_ns_ = 0; stopped_ = false;
     rule_version_ = rule_version;
     active_.store(id, std::memory_order_relaxed);
+    opened_.notify_all();
     return true;
 }
 bool Collector::Close(uint64_t id) {
@@ -41,12 +47,46 @@ uint64_t Collector::Begin(uint64_t rule_version) {
     if (id) ++pending_;
     return id;
 }
-void Collector::Finish(Transaction row) {
+Collector::Admission Collector::WaitBegin(uint64_t deadline_ns) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::time_point(std::chrono::duration_cast<Clock::duration>(
+        std::chrono::nanoseconds(deadline_ns)));
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!opened_.wait_until(lock, deadline, [this] { return Active() != 0; })) return {};
+    const auto now = NowNs();
+    if (now >= deadline_ns) return {};
+    ++pending_;
+    return {id_, rule_version_, now};
+}
+uint64_t TransactionObservation::ReserveUntil(uint64_t deadline_ns) {
+    if (Active() || Reserved()) throw std::logic_error("transaction already admitted");
+    admission_ = Local().WaitBegin(deadline_ns);
+    return admission_.time_ns;
+}
+void Collector::Finish(Transaction row, const PermissionWindow* sample) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (row.hybrid_collect_epoch_id() != id_) return;
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+    // Reuse the existing finish lock. Only the per-attempt counters travel
+    // through this call, with no extra protobuf payload retained in memory.
+    if (sample && row.execution_parts_size()) {
+        ++permissions_.rows;
+        permissions_.read.Merge(sample->read);
+        permissions_.write.Merge(sample->write);
+    }
+#endif
     transactions_.push_back(std::move(row));
     --pending_;
 }
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+bool Collector::TakePermissions(uint64_t id, PermissionWindow& out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (id != id_ || !stopped_ || pending_ || permissions_logged_) return false;
+    permissions_logged_ = true;
+    out = permissions_;
+    return true;
+}
+#endif
 void Collector::Read(const ReadRequest& request, ReadReply& reply) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!request.hybrid_collect_epoch_id() || request.hybrid_collect_epoch_id() != id_) {
@@ -68,7 +108,10 @@ void Collector::Read(const ReadRequest& request, ReadReply& reply) {
 }
 
 void TransactionObservation::Begin(int home, uint64_t txn, int mode, const std::string& protocol, uint64_t rule_version) {
-    const auto id = Local().Begin(rule_version);
+    if (Reserved() && admission_.version && admission_.version != rule_version)
+        throw std::logic_error("Hybrid rules changed after admission");
+    const auto id = Reserved() ? admission_.epoch : Local().Begin(rule_version);
+    admission_ = {};
     if (!id) return;
     row_.Clear(); keys_.clear(); began_ = NowNs();
     row_.set_hybrid_collect_epoch_id(id); row_.set_home(home); row_.set_transaction_id(txn);
@@ -109,7 +152,11 @@ void TransactionObservation::Finish(bool committed, uint64_t execute, uint64_t c
     std::set<int> writers;
     if (committed) for (const auto& access : row_.accesses()) if (access.changed()) writers.insert(access.executor());
     for (int node : writers) row_.add_writers(node);
+#ifdef HYBRID_EXECUTION_DIAGNOSTICS
+    Local().Finish(std::move(row_), &permissions_);
+#else
     Local().Finish(std::move(row_));
+#endif
     row_.Clear(); keys_.clear();
 }
 } // namespace hybrid

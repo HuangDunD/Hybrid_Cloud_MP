@@ -35,16 +35,26 @@ add_executable(page_cost_model_test test_cases/page_cost_model_test.cc)
 target_link_libraries(page_cost_model_test core global ${BRPC_LIB} ${DYNAMIC_LIB})
 
 add_executable(friend_graph_test test_cases/friend_graph_test.cc)
+add_executable(ycsb_handoff_test test_cases/ycsb_handoff_test.cc)
+add_executable(ycsb_chat_test test_cases/ycsb_chat_test.cc)
+add_executable(ycsb_tenant_test test_cases/ycsb_tenant_test.cc)
+add_executable(pps_order_test test_cases/pps_order_test.cc)
+add_executable(smallbank_payment_test test_cases/smallbank_payment_test.cc)
 add_executable(benchmark_tail_test test_cases/benchmark_tail_test.cc)
 
 add_executable(hybrid_optimizer_test test_cases/hybrid_optimizer_test.cc)
 target_link_libraries(hybrid_optimizer_test hybrid_collection)
+add_executable(hybrid_group_calibration_test test_cases/hybrid_group_calibration_test.cc)
+target_link_libraries(hybrid_group_calibration_test hybrid_collection)
 
 add_executable(online_commit_cost_test test_cases/online_commit_cost_test.cc)
 target_link_libraries(online_commit_cost_test core global ${BRPC_LIB} ${DYNAMIC_LIB})
 
 add_executable(remote_tso_test test_cases/remote_tso_test.cc)
 target_link_libraries(remote_tso_test core ${BRPC_LIB} ${DYNAMIC_LIB})
+
+add_executable(txn_status_test test_cases/txn_status_test.cc)
+target_link_libraries(txn_status_test Threads::Threads ${PROTOBUF_LIBRARIES})
 
 add_executable(mvcc_protocol_test test_cases/mvcc_protocol_test.cc)
 target_link_libraries(mvcc_protocol_test mvcc_protocol)

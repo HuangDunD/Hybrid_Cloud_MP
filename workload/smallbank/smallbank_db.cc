@@ -125,7 +125,7 @@ void SmallBank::PopulateSavingsTable() {
 
     smallbank_savings_val_t savings_val;
     savings_val.magic = smallbank_savings_magic;
-    savings_val.bal = 1000000000ull;
+    savings_val.bal = 10000.0f;
 
     LoadRecord(table_file.get(), savings_key.item_key,
                (void*)&savings_val, sizeof(smallbank_savings_val_t),
@@ -168,12 +168,8 @@ void SmallBank::PopulateCheckingTable( ) {
   table_file->file_hdr_.bitmap_size_ = (num_records_per_page + BITMAP_WIDTH - 1) / BITMAP_WIDTH;
   rm_manager->get_diskmanager()->update_value(table_file->GetFd(), RM_FILE_HDR_PAGE, sizeof(RmPageHdr), (char *)&table_file->file_hdr_, sizeof(table_file->file_hdr_));
   /* Populate the tables */
-  std::vector<uint32_t> acct_seq(num_accounts_global);
-  std::iota(acct_seq.begin(), acct_seq.end(), 0u);
+  const auto acct_seq = smallbank_payment::CheckingOrder(num_accounts_global, random_generate);
   if (random_generate) {
-      // 使用与 savings 不同的种子，使两张表的 key->page 映射各自独立
-      std::mt19937_64 rng(0xC0FFEE02ULL);
-      std::shuffle(acct_seq.begin(), acct_seq.end(), rng);
       std::cout << "[SmallBank] Random key generation enabled (checking).\n";
   }
   for (uint32_t idx = 0; idx < num_accounts_global; idx++) {
@@ -184,7 +180,7 @@ void SmallBank::PopulateCheckingTable( ) {
 
     smallbank_checking_val_t checking_val;
     checking_val.magic = smallbank_checking_magic;
-    checking_val.bal = 1000000000ull;
+    checking_val.bal = 10000.0f;
 
     LoadRecord(table_file.get(), checking_key.item_key,
                (void*)&checking_val, sizeof(smallbank_checking_val_t),

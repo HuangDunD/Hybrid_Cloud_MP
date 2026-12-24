@@ -220,11 +220,15 @@ bool SmallBankDTX::TxDepositChecking(SmallBank* smallbank_client, uint64_t* seed
 }
 
 /* Send $5 from acct_id_0's checking account to acct_id_1's checking account */
-bool SmallBankDTX::TxSendPayment(SmallBank* smallbank_client, uint64_t* seed, tx_id_t tx_id, DTX* dtx, bool is_partitioned , std::vector<std::vector<ZipFanGen>> *zip_fans, IdReuseWindow* id_window) {
+bool SmallBankDTX::TxSendPayment(SmallBank* smallbank_client, uint64_t* seed, tx_id_t tx_id, DTX* dtx, bool is_partitioned , std::vector<std::vector<ZipFanGen>> *zip_fans, IdReuseWindow* id_window,
+                                const smallbank_payment::Payment* payment) {
   dtx->TxBegin(tx_id);
   /* Transaction parameters: send money from acct_id_0 to acct_id_1 */
   uint64_t acct_id_0, acct_id_1;
-  if (affinity::workload) {
+  if (payment) {
+    acct_id_0 = payment->payer;
+    acct_id_1 = payment->payee;
+  } else if (affinity::workload) {
     acct_id_0 = PickAccount(smallbank_client, seed, affinity::checking);
     acct_id_1 = PickAccount(smallbank_client, seed, affinity::checking, acct_id_0);
   } else if (zip_fans == nullptr){
