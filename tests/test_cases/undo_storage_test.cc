@@ -196,10 +196,8 @@ void CheckDeltaChain() {
     }
     Death([&] {
         undo::Inspect(page);
-        // Even with a matching checksum, a changed non-tail slot must be revalidated.
+        // A changed non-tail slot must invalidate the parsed header cache.
         page[undo::kPageHeaderBytes + 12] ^= 1;
-        auto hash = undo::Checksum({page.data(), PAGE_SIZE - 8});
-        for (size_t j = 0; j < 8; ++j) page[PAGE_SIZE - 8 + j] = char(hash >> (8 * j));
         undo::Inspect(page);
     });
     auto top = undo::Read(page, next.previous, rid);
@@ -234,31 +232,21 @@ void CheckFormats() {
     CHECK(undo::BufferSize(JsonConfig::load("{\"undo_buffer_pool_size_pages\":1}", "test")) == 1);
     undo::Record full{1, {}, Old(undo::kMaxValueBytes)};
     auto page = undo::Initialize(key, txn, 1);
-    // The scalar on-disk checksum remains authoritative for sparse, dense and
-    // noncanonical padding. Move a nonzero byte through every tail alignment.
-    auto sparse = page;
-    for (size_t i = undo::kPageHeaderBytes; i < PAGE_SIZE - 8; ++i) {
-        sparse[i] = char(0x81);
-        const auto expected = undo::Checksum({sparse.data(), PAGE_SIZE - 8});
-        for (size_t j = 0; j < 8; ++j) sparse[PAGE_SIZE - 8 + j] = char(expected >> (8 * j));
-        CHECK(undo::Inspect(sparse).count == 0);
-        sparse[i] = 0;
-    }
-    Death([&] {
-        undo::Inspect(page);
-        page[PAGE_SIZE - 9] ^= 1;
-        undo::Inspect(page);
-    });
-    Death([&] {
-        undo::Inspect(page);
-        page.back() ^= 1;
-        undo::Inspect(page);
-    });
+    // The reserved tail is untouched on new pages and ignored on historical pages.
+    CHECK(std::all_of(page.end() - undo::kReservedTailBytes, page.end(), [](char c) { return c == 0; }));
+    auto legacy = page;
+    legacy.back() = 'x';
+    CHECK(undo::Inspect(legacy).count == 0);
     CHECK(undo::Fits(page, full));
     undo::Append(page, 0, full, 1, 2);
     CHECK(!undo::Fits(page, full));
+    CHECK(std::all_of(page.end() - undo::kReservedTailBytes, page.end(), [](char c) { return c == 0; }));
     const undo::Ref ref{key, 0, 1, 2};
     CHECK(undo::Read(page, ref, rid).old.value.size() == undo::kMaxValueBytes);
+    // A changed value no longer trips a page hash. Entry structure and WAL are still checked.
+    auto changed = page;
+    changed[undo::Inspect(page).used - 1] ^= 1;
+    CHECK(undo::Read(changed, ref, rid).old.value != full.old.value);
     undo::Seal(page, 2, 3);
     CHECK(undo::Read(page, ref, rid).old.value == full.old.value);
     undo::Redo original(undo::Operation::Append, key, txn, 1, 0, full);
@@ -313,16 +301,12 @@ void CheckFormats() {
     Death([&] {
         auto bad = page;
         bad[undo::kPageHeaderBytes + 4] = 0;
-        const auto checksum = undo::Checksum({bad.data(), PAGE_SIZE - 8});
-        for (size_t i = 0; i < 8; ++i) bad[PAGE_SIZE - 8 + i] = char(checksum >> (8 * i));
         undo::Inspect(bad);
     });
     Death([&] {
         auto bad = page;
         bad[undo::kPageHeaderBytes] = char(0xff);
         bad[undo::kPageHeaderBytes + 1] = char(0xff);
-        const auto checksum = undo::Checksum({bad.data(), PAGE_SIZE - 8});
-        for (size_t i = 0; i < 8; ++i) bad[PAGE_SIZE - 8 + i] = char(checksum >> (8 * i));
         undo::Inspect(bad);
     });
     Death([&] { undo::BufferSize(JsonConfig::load("{\"undo_buffer_pool_size_pages\":0}", "test")); });
@@ -787,7 +771,7 @@ void CheckSharedAppend() {
     // A locally retained permission must not hide a changed resident image.
     Death([&] {
         auto* frame = pages.FetchUndoPage(first.page, true, false);
-        frame->get_data()[PAGE_SIZE - undo::kChecksumBytes - 1] ^= 1;
+        frame->get_data()[PAGE_SIZE - undo::kReservedTailBytes - 1] ^= 1;
         pages.ReleaseUndoPage(first.page, true);
         manager.Append(txn, Old(32));
     });
@@ -881,7 +865,7 @@ void CheckSharedValueChange() {
         CHECK(undo::EncodeRecord(record) == undo::EncodeRecord(expected));
         if (length == 1004 && count == 1) {
             const auto entry = undo::kEntryBytes + undo::kTxnBytes + undo::EncodedRecordSize(record);
-            CHECK(undo::kPageHeaderBytes + entry + undo::kChecksumBytes == 248);
+            CHECK(undo::kPageHeaderBytes + entry == 240);
         }
         CHECK(undo::EncodeRow(record.RestorePrevious(after, after.previous)) == undo::EncodeRow(before));
         RowUpdateLogRecord shared(0, txn.local, "t", false, before, after, change);

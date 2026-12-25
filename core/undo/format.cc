@@ -130,49 +130,7 @@ Ref GetRef(Decoder& d) {
     Validate(r);
     return r;
 }
-// Replay validates the same image in Load, Apply, and Append. Reuse the
-// parsed header only after every payload byte and the stored checksum match.
-struct LastImage {
-    std::array<char, PAGE_SIZE - kChecksumBytes> payload;
-    uint64_t checksum;
-    bool valid;
-    std::optional<Header> verified_header;
-    // Offset only: identical images may live in different scratch buffers.
-    size_t tail_offset = 0;
-};
-// FNV-1a over a verified zero suffix is multiplication by a power of its prime.
-uint64_t ChecksumWithZeroSuffix(const PageBytes& bytes, size_t used) {
-    constexpr size_t payload_size = PAGE_SIZE - kChecksumBytes;
-    CHECK(used <= payload_size);
-    static constexpr auto suffix_factor = [] {
-        std::array<uint64_t, (PAGE_SIZE - kChecksumBytes) / 64 + 1> powers{};
-        uint64_t block = 1;
-        for (size_t i = 0; i < 64; ++i) block *= kFnvPrime;
-        powers[0] = 1;
-        for (size_t i = 1; i < powers.size(); ++i) powers[i] = powers[i - 1] * block;
-        return powers;
-    }();
-    const auto blocks = (payload_size - used) / 64;
-    return Checksum({bytes.data(), payload_size - blocks * 64}) * suffix_factor[blocks];
-}
-LastImage& InspectPayload(const PageBytes& bytes) {
-    static thread_local LastImage last{};
-    if (last.valid && std::memcmp(last.payload.data(), bytes.data(), last.payload.size()) == 0)
-        return last;
-    last.verified_header.reset();
-    // A zero byte in FNV-1a only multiplies by the prime modulo 2^64.
-    // Verify the actual suffix, including bytes outside the declared used region.
-    static constexpr std::array<char, 64> zeros{};
-    size_t end = last.payload.size();
-    while (end >= zeros.size() &&
-           std::memcmp(bytes.data() + end - zeros.size(), zeros.data(), zeros.size()) == 0)
-        end -= zeros.size();
-    last.checksum = ChecksumWithZeroSuffix(bytes, end);
-    std::memcpy(last.payload.data(), bytes.data(), last.payload.size());
-    last.valid = true;
-    return last;
-}
-void SetHeader(PageBytes& bytes, const Header& h, bool known_zero_tail = false) {
+void SetHeader(PageBytes& bytes, const Header& h) {
     PageEncoder e{bytes.data(), kPageHeaderBytes};
     e.U(kPageMagic, 4);
     e.U(h.shared ? kSharedPageFormat : kFormat, 4);
@@ -187,8 +145,6 @@ void SetHeader(PageBytes& bytes, const Header& h, bool known_zero_tail = false) 
     e.U(h.used, 4);
     e.U(h.count, 4);
     std::memset(bytes.data() + e.size, 0, kPageHeaderBytes - e.size);
-    PageEncoder checksum{bytes.data() + PAGE_SIZE - kChecksumBytes, kChecksumBytes};
-    checksum.U(known_zero_tail ? ChecksumWithZeroSuffix(bytes, h.used) : InspectPayload(bytes).checksum, 8);
 }
 struct Entry {
     uint64_t lsn, previous;
@@ -497,12 +453,17 @@ std::string SpaceFile(const PageKey& k) {
     return "UNDO_" + hex + "_" + std::to_string(k.writer) + ".pages";
 }
 static Header InspectWithTail(const PageBytes& bytes, size_t* tail_offset) {
-    Decoder checksum({bytes.data() + PAGE_SIZE - kChecksumBytes, kChecksumBytes});
-    auto& image = InspectPayload(bytes);
-    CHECK(checksum.U(8) == image.checksum) << "undo page checksum mismatch";
-    if (image.verified_header) {
+    // Load, Apply and Append can inspect the same image consecutively.
+    // Cache only the structurally validated prefix, never trust a header alone.
+    struct LastImage {
+        PageBytes bytes;
+        std::optional<Header> header;
+        size_t tail_offset = 0;
+    };
+    static thread_local LastImage image{};
+    if (image.header && std::memcmp(image.bytes.data(), bytes.data(), image.header->used) == 0) {
         if (tail_offset) *tail_offset = image.tail_offset;
-        return *image.verified_header;
+        return *image.header;
     }
     Decoder d({bytes.data(), kPageHeaderBytes});
     Header h;
@@ -521,7 +482,7 @@ static Header InspectWithTail(const PageBytes& bytes, size_t* tail_offset) {
     h.used = d.U(4);
     h.count = d.U(4);
     CHECK(h.init_lsn > 0 && h.lsn >= h.init_lsn && h.used >= kPageHeaderBytes &&
-          h.used <= PAGE_SIZE - kChecksumBytes);
+          h.used <= PAGE_SIZE - kReservedTailBytes);
     CHECK(h.count <= (PAGE_SIZE - kPageHeaderBytes) / (kEntryBytes + kMinRecordBytes));
     CHECK(h.seal_lsn ? (h.seal_lsn == h.lsn && h.seal_previous >= h.init_lsn && h.seal_previous < h.seal_lsn)
                      : h.seal_previous == 0);
@@ -534,7 +495,8 @@ static Header InspectWithTail(const PageBytes& bytes, size_t* tail_offset) {
         CHECK(h.used == kPageHeaderBytes);
     }
     if (tail_offset) *tail_offset = image.tail_offset;
-    image.verified_header = h;
+    std::memcpy(image.bytes.data(), bytes.data(), h.used);
+    image.header = h;
     return h;
 }
 Header Inspect(const PageBytes& bytes) { return InspectWithTail(bytes, nullptr); }
@@ -550,17 +512,17 @@ PageBytes Initialize(const PageKey& k, const mvcc::TxnId& segment, uint64_t lsn,
 static bool FitsHeader(const Header& h, const Record& record) {
     const auto size = EncodedRecordSize(record);
     const size_t owner_bytes = h.shared && h.count ? kTxnBytes : 0;
-    return !h.seal_lsn && size + kEntryBytes + owner_bytes <= PAGE_SIZE - kChecksumBytes - h.used;
+    return !h.seal_lsn && size + kEntryBytes + owner_bytes <= PAGE_SIZE - kReservedTailBytes - h.used;
 }
 bool Fits(const PageBytes& bytes, const Record& record) {
     return FitsHeader(Inspect(bytes), record);
 }
 
 static void WriteEntry(PageBytes& bytes, Header& h, uint32_t slot, const Record& record,
-                       uint64_t previous, uint64_t lsn, const mvcc::TxnId* owner, bool known_zero_tail) {
+                       uint64_t previous, uint64_t lsn, const mvcc::TxnId* owner) {
     const bool first_append = !h.count && previous == 0 && h.init_lsn == lsn && h.lsn == lsn;
     CHECK(!h.seal_lsn && slot == h.count && (first_append || h.lsn == previous) && lsn > previous);
-    CHECK(kEntryBytes <= PAGE_SIZE - kChecksumBytes - h.used);
+    CHECK(kEntryBytes <= PAGE_SIZE - kReservedTailBytes - h.used);
     CHECK(record.old.previous.empty() || record.old.previous.page.epoch == h.key.epoch);
     CHECK(h.shared == (owner != nullptr));
     if (h.shared && !slot) CHECK(*owner == h.segment);
@@ -568,7 +530,7 @@ static void WriteEntry(PageBytes& bytes, Header& h, uint32_t slot, const Record&
         CHECK(record.previous_txn.page.epoch == h.key.epoch &&
               record.previous_txn.page.writer == h.key.writer && record.previous_txn.lsn < lsn);
     PageEncoder payload{bytes.data() + h.used + kEntryBytes,
-                        PAGE_SIZE - kChecksumBytes - h.used - kEntryBytes};
+                        PAGE_SIZE - kReservedTailBytes - h.used - kEntryBytes};
     if (h.shared && slot) payload.Txn(*owner);
     PutRecord(payload, record);
     PageEncoder entry{bytes.data() + h.used, kEntryBytes};
@@ -582,7 +544,7 @@ static void WriteEntry(PageBytes& bytes, Header& h, uint32_t slot, const Record&
     h.used += entry.size + payload.size;
     ++h.count;
     h.lsn = lsn;
-    SetHeader(bytes, h, known_zero_tail);
+    SetHeader(bytes, h);
 }
 
 AppendPage::AppendPage(PageKey key) {
@@ -606,7 +568,7 @@ void AppendPage::Apply(const mvcc::TxnId& txn, const Record& record, uint32_t sl
         const auto& prior = slots_[ref.slot];
         CHECK(prior.owner == txn && prior.lsn == ref.lsn && prior.sequence + 1 == record.sequence);
     }
-    WriteEntry(image_, header_, slot, record, previous, lsn, &txn, true);
+    WriteEntry(image_, header_, slot, record, previous, lsn, &txn);
     slots_.push_back({txn, lsn, record.sequence});
 }
 
@@ -626,7 +588,7 @@ void Append(PageBytes& bytes, uint32_t slot, const Record& record, uint64_t prev
         CHECK(record.previous_txn == expected &&
               record.sequence == DecodeRecord(tail).sequence + 1);
     }
-    WriteEntry(bytes, h, slot, record, previous, lsn, owner, false);
+    WriteEntry(bytes, h, slot, record, previous, lsn, owner);
 }
 void Seal(PageBytes& bytes, uint64_t previous, uint64_t lsn) {
     auto h = Inspect(bytes);

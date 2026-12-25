@@ -148,11 +148,9 @@ uint64_t Manager::Apply(Redo redo, AppendPage& page, Page* frame, AppendTimer* t
         memcpy(dest, src, PAGE_SIZE);
     } else {
         // Append verified the entire previous image under local X permission.
-        // WriteEntry only changes the header, the new entry and the checksum.
+        // WriteEntry only changes the header and the new entry.
         memcpy(dest, src, kPageHeaderBytes);
         memcpy(dest + old_used, src + old_used, page.header().used - old_used);
-        constexpr auto tail = PAGE_SIZE - kChecksumBytes;
-        memcpy(dest + tail, src + tail, kChecksumBytes);
     }
     frame->set_dirty(true);  // normal Lazy eviction/push waits for this page's WAL
     const auto applied = benchmark_stats::NowNs();
@@ -219,7 +217,7 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
         const auto slot = page->header().count;
         if (!create) {
             // Only the cursor holder can append, and local X pins this frame.
-            // Check even the unused bytes and checksum before reusing metadata.
+            // Check even the unused bytes before reusing metadata.
             CHECK(memcmp(frame->get_data(), page->image().data(), PAGE_SIZE) == 0)
                 << "resident undo page changed since the last writer append";
             if (!page->Fits(record)) {

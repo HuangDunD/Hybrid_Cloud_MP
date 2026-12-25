@@ -67,7 +67,7 @@ struct Record {
     Ref previous_txn;
     RowImage old;  // With a delta, value contains the original bytes of the changed span.
     std::optional<ValueDelta> delta;
-    // Replaying an old append must reproduce its exact page bytes and checksum.
+    // Replaying an old append must reproduce its exact record bytes.
     bool fixed_refs_on_disk = false;
     std::optional<ValueChange> CompactFor(std::string_view successor);
     void CheckSuccessor(std::string_view successor) const;
@@ -81,9 +81,10 @@ constexpr size_t kRowFixedBytes = 4 + 20 + 2 + kTxnBytes + kRefBytes + 4;
 constexpr size_t kRecordFixedBytes = 8 + kRefBytes + kRowFixedBytes;
 constexpr size_t kPageHeaderBytes = 128;
 constexpr size_t kEntryBytes = 32;
-constexpr size_t kChecksumBytes = 8;
+// Preserve the existing page layout and maximum row size. Old page checksums are ignored.
+constexpr size_t kReservedTailBytes = 8;
 constexpr size_t kMaxValueBytes =
-    PAGE_SIZE - kPageHeaderBytes - kChecksumBytes - kEntryBytes - kRecordFixedBytes;
+    PAGE_SIZE - kPageHeaderBytes - kReservedTailBytes - kEntryBytes - kRecordFixedBytes;
 using PageBytes = std::array<char, PAGE_SIZE>;
 
 void Validate(const PageKey& key);
