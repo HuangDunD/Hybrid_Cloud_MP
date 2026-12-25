@@ -59,7 +59,7 @@ inline std::vector<std::vector<WorkloadIndex::PageKey>> BuildSearchGroups(
         }
         if (pattern.size() < 2) continue;
         auto [it, first] = counts.try_emplace(pattern, 0);
-        ++it->second;
+        it->second += transactions[i].count;
         // The first transaction occurs in every member's posting list.
         // Pointers to unordered_map elements remain valid across rehashes.
         if (first) representative[i] = &*it;

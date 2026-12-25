@@ -105,6 +105,7 @@ void CheckSearchGroups() {
             *rows.add_transactions() = pattern;
     }
     WorkloadIndex index(1);
+    const auto raw = rows;
     index.Append(0, rows);
     // Rank order differs from the page-key order used to break ties.
     for (size_t limit : {30, 13, 2}) {
@@ -112,9 +113,9 @@ void CheckSearchGroups() {
         std::set<Page> usable;
         for (const auto& seed : seeds) usable.insert(seed.second);
         std::map<Page, std::map<Page, int>> counts;
-        for (const auto& txn : index.Transactions()) {
+        for (const auto& txn : raw.transactions()) {
             std::set<Page> visited;
-            for (const auto& a : txn.record.accesses()) {
+            for (const auto& a : txn.accesses()) {
                 const Page page{a.table_id(), a.page_id()};
                 if (usable.count(page)) visited.insert(page);
             }
@@ -138,6 +139,160 @@ void CheckSearchGroups() {
                 throw std::runtime_error("Hybrid grouping changed seed order, neighbors or ties");
         }
     }
+}
+
+void CheckTemplateTransport() {
+    Fixture f;
+    f.Write({1, 2});
+    auto row = f.rows.transactions(0);
+    row.set_hybrid_collect_epoch_id(1);
+    Collector node;
+    if (!node.Start(1)) throw std::runtime_error("cannot start collection");
+    for (int i = 1; i <= 129; ++i) {
+        if (node.Begin() != 1) throw std::runtime_error("missed admission");
+        row.set_transaction_id(i);
+        row.set_commit_ns(i);
+        node.Finish(row);
+    }
+    node.Close(1);
+    node.Stop(1, {});
+    auto read = [&](int epoch, int cursor, bool compact) {
+        ReadRequest q;
+        q.set_hybrid_collect_epoch_id(epoch);
+        q.set_transaction_cursor(cursor);
+        q.set_accept_templates(compact);
+        ReadReply rows;
+        node.Read(q, rows);
+        if (!rows.ok() || rows.pending_transactions()) throw std::runtime_error("invalid collection");
+        return rows;
+    };
+    auto first = read(1, 0, true);
+    auto last = read(1, first.transaction_cursor(), true);
+    auto full = read(1, 128, false);
+    if (first.transactions_size() != 128 || first.transactions(0).accesses_size() != 2 ||
+        last.transactions_size() != 1 || !last.done() || last.transactions(0).access_template() != 1 ||
+        last.transactions(0).accesses_size() || last.transactions(0).commit_ns() != 129 ||
+        read(1, 128, true).SerializeAsString() != last.SerializeAsString() ||
+        full.transactions(0).SerializeAsString() != row.SerializeAsString())
+        throw std::runtime_error("compact read lost a template, ID or individual time");
+    f.index.Append(0, first);
+    f.index.Append(0, last);
+    auto other = row;
+    other.set_home(1);
+    other.set_access_template(1);
+    f.index.AppendTransaction(1, other);
+    if (f.index.Attempts() != 130 || f.index.Transactions().size() != 2 ||
+        f.index.Transactions()[0].count != 129 || f.index.TransactionPageCount() != 4)
+        throw std::runtime_error("template scope crossed a node or RPC boundary");
+    auto reject = [&](Transaction t) {
+        try { f.index.AppendTransaction(0, t); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted inconsistent template reference");
+    };
+    row.set_access_template(3);
+    reject(row);
+    row.set_access_template(1);
+    reject(row); // a reference must not redefine accesses
+    row.clear_accesses();
+    row.set_committed(false);
+    reject(row);
+    if (!node.Start(2) || node.Begin() != 2) throw std::runtime_error("failed to restart");
+    row = full.transactions(0);
+    row.set_hybrid_collect_epoch_id(2);
+    node.Finish(row);
+    node.Close(2);
+    node.Stop(2, {});
+    auto next = read(2, 0, true);
+    if (next.transactions(0).access_template() != 1 || next.transactions(0).accesses_size() != 2)
+        throw std::runtime_error("template dictionary survived a window change");
+}
+
+void CheckTemplateWeights() {
+    Fixture f;
+    f.Page(1, 1, 1000);
+    f.Page(2, 1, 1000);
+    f.Write({1, 2});
+    auto tx = f.rows.transactions(0);
+    f.rows.clear_transactions();
+    PhaseStats stats;
+    auto add = [&](int latency, bool success) {
+        auto& t = *f.rows.add_transactions();
+        t = tx;
+        t.set_transaction_id(f.rows.transactions_size());
+        t.set_execute_ns(latency);
+        t.set_end_to_end_ns(2 * latency);
+        t.set_committed(success);
+        if (success) t.set_commit_ns(latency);
+        else {
+            t.clear_writers();
+            t.mutable_accesses()->RemoveLast(); // never reached page 2
+            t.mutable_accesses(0)->set_changed(false);
+        }
+        stats.Add(t);
+    };
+    add(100, true);
+    add(50, false);
+    add(300, true);
+    add(70, false);
+    auto raw = f.rows;
+    f.index.Append(0, f.rows);
+    f.index.Seal();
+    if (f.index.Attempts() != 4 || f.index.Transactions().size() != 2 ||
+        f.index.PageAttempts({0, 1}) != 4 || f.index.PageAttempts({0, 2}) != 2 ||
+        f.index.TransactionPageCount() != 3 || stats.success.size() != 2 ||
+        stats.attempt_execute != 520 || stats.execute != 400 || stats.failed != 240)
+        throw std::runtime_error("incorrect attempt weights or failure prefix");
+    const CostEvaluator evaluator(f.index);
+    const auto one = evaluator.EvaluateFixNewPage({0, 1}, 1, {}, f.costs);
+    const auto both = evaluator.EvaluateFixedPages(f.targets, f.costs);
+    if (one.affected_transactions != 4 || one.aborted_transactions != 2 || one.writes != 4 ||
+        one.added_distributed_transactions != 2 || one.net_saved_ns != 880 ||
+        both.affected_transactions != 4 || both.aborted_transactions != 2 ||
+        both.committed_transactions != 2 || both.participant_sets_changed != 2 ||
+        both.commit_added_ns != 40 || both.net_saved_ns != 1960)
+        throw std::runtime_error("weighted page or joint commit price is wrong");
+    Optimizer opt(f.index);
+    std::ostringstream log;
+    if (opt.SearchPlan(f.targets, f.costs, 2, 2, 8, log).estimated_saved_ns != 1960 ||
+        !opt.SearchPlan(f.targets, f.costs, 2, 2, 8, log, nullptr, 0.3).rules.empty())
+        throw std::runtime_error("minimum gain must use attempts");
+    WorkloadIndex prices(1, WorkloadIndex::Purpose::PricesOnly);
+    prices.Append(0, raw);
+    prices.Seal();
+    std::ostringstream before, after, access, commits;
+    f.index.WritePageCostReport(before);
+    prices.WritePageCostReport(after);
+    auto table = opt.Calibrate(prices, f.targets, 0, "", log, access, commits, true, 2);
+    if (!prices.Transactions().empty() || prices.TransactionPageCount() || prices.Attempts() != 4 ||
+        before.str() != after.str() || !table.home_from_calibration || table.baseline_home_count != 2 ||
+        table.commit_ns.at({1, true}) != 200 || table.baseline_home_ns != 200)
+        throw std::runtime_error("calibration lost individual commit samples or page totals");
+}
+
+void CheckTemplateIdentity() {
+    Fixture f;
+    f.Write({1, 2});
+    auto original = f.rows.transactions(0);
+    auto variant = [&]() {
+        auto* t = f.rows.add_transactions();
+        *t = original;
+        return t;
+    };
+    variant()->set_home(1);
+    variant()->set_rule_version(2);
+    variant()->set_complete(false);
+    variant()->add_writers(1);
+    variant()->mutable_accesses(0)->set_changed(false);
+    variant()->mutable_accesses(0)->set_reads(1);
+    variant()->mutable_accesses(0)->set_executor(1);
+    variant()->mutable_accesses(0)->set_key(33);
+    variant()->mutable_accesses(0)->set_page_id(-1);
+    variant()->mutable_accesses()->SwapElements(0, 1);
+    const auto distinct = f.rows.transactions_size();
+    variant()->mutable_accesses(0)->set_page_id(-1);
+    f.index.Append(0, f.rows);
+    if (f.index.Transactions().size() != size_t(distinct) || f.index.UnresolvedAccessCount() != 2)
+        throw std::runtime_error("different observed access paths shared a template");
 }
 
 void CheckMinimumPageGain() {
@@ -217,6 +372,9 @@ void CheckSavedRules() {
 } // namespace
 
 int main() {
+    CheckTemplateTransport();
+    CheckTemplateWeights();
+    CheckTemplateIdentity();
     CheckSavedRules();
     CheckSearchGroups();
     CheckMinimumPageGain();

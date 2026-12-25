@@ -177,12 +177,13 @@ void CollectionCoordinatorImpl::Collect(google::protobuf::RpcController* control
 }
 
 void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* controller,
-        const CollectRequest& input, CollectReply& output, const std::string& output_directory) {
+        const CollectRequest& input, CollectReply& output, const std::string& output_directory,
+        PhaseStats* stats, WorkloadIndex::Purpose purpose) {
     const auto* request = &input;
     auto* reply = &output;
     const auto id = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
-    auto index = std::make_shared<WorkloadIndex>(id);
+    auto index = std::make_shared<WorkloadIndex>(id, purpose);
     reply->set_hybrid_collect_epoch_id(id);
     Window window; window.set_hybrid_collect_epoch_id(id);
     window.set_rule_version(request->rule_version());
@@ -246,7 +247,10 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
     std::vector<std::string> phase_diagnostics(nodes_.size());
     size_t remaining = nodes_.size();
     bool incomplete_transaction = false;
-    for (auto& cursor : cursors) cursor.set_hybrid_collect_epoch_id(id);
+    for (auto& cursor : cursors) {
+        cursor.set_hybrid_collect_epoch_id(id);
+        cursor.set_accept_templates(true);
+    }
     while (remaining) {
         bool progress = false;
         for (size_t n = 0; n < nodes_.size(); ++n) {
@@ -294,11 +298,24 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
                    << '\t' << t.execute_ns() << '\t' << t.commit_ns() << '\t' << t.abort_ns() << '\t' << t.total_ns() << '\t';
                 for (int i = 0; i < t.writers_size(); ++i) tx << (i ? "," : "") << t.writers(i);
                 tx << '\t' << t.rule_version() << '\t' << t.begin_ns() << '\t' << t.end_to_end_ns() << '\n';
-                for (const auto& a : t.accesses()) access << id << '\t' << t.home() << '\t' << t.transaction_id()
+                if (stats) {
+                    if (t.rule_version() != request->rule_version())
+                        throw std::runtime_error("collection crossed transaction rule versions");
+                    stats->Add(t); // raw durations, including repeated templates and failures
+                }
+                const auto txn = t.transaction_id();
+                const Transaction* pattern;
+                try {
+                    pattern = &index->AppendTransaction(n, t);
+                } catch (const std::runtime_error& e) {
+                    reply->set_error(e.what());
+                    return;
+                }
+                for (const auto& a : pattern->accesses()) access << id << '\t' << pattern->home() << '\t' << txn
                     << '\t' << a.table_id() << '\t' << a.key() << '\t' << a.page_id() << '\t' << a.executor()
                     << '\t' << a.reads() << '\t' << a.writes() << '\t' << a.changed() << '\n';
             }
-            index->Append(n, rows);
+            index->AppendCosts(n, rows);
             progress |= rows.transactions_size() || rows.costs_size();
             cursors[n].set_transaction_cursor(rows.transaction_cursor());
             cursors[n].set_cost_cursor(rows.cost_cursor());
@@ -314,6 +331,8 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
         }
         if (!progress && remaining) bthread_usleep(200000);
     }
+    const auto template_count = index->Transactions().size();
+    index->Seal();
     if (!index->WritePageCostReport(costs)) { reply->set_error("cannot export page cost report"); return; }
     tx.close(); access.close(); costs.close(); status.close();
     if (parts.is_open()) {
@@ -354,7 +373,7 @@ void CollectionCoordinatorImpl::CollectWindow(google::protobuf::RpcController* c
             snapshot_ = index;
         }
         LOG(INFO) << "Hybrid workload index: epoch=" << id
-                  << " transactions=" << index->Transactions().size()
+                  << " transactions=" << index->Attempts() << " templates=" << template_count
                   << " pages=" << index->Pages().size()
                   << " transaction_pages=" << index->TransactionPageCount()
                   << " unresolved_accesses=" << index->UnresolvedAccessCount();

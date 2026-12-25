@@ -32,6 +32,9 @@ message Transaction {
     uint64 end_to_end_ns = 16;
     // Optional home execution diagnostics, discarded before optimizer indexing.
     repeated uint64 execution_parts = 17 [packed = true];
+    // One-based per node and window. The first occurrence defines the accesses.
+    // Later rows retain their own ID, outcome and timings but omit the list.
+    uint64 access_template = 18;
 }
 message PageCost {
     int32 table_id = 1;
@@ -57,6 +60,7 @@ message ReadRequest {
     uint64 hybrid_collect_epoch_id = 1;
     uint64 transaction_cursor = 2;
     uint64 cost_cursor = 3;
+    bool accept_templates = 4; // false keeps the original self-contained rows
 }
 message ReadReply {
     bool ok = 1;

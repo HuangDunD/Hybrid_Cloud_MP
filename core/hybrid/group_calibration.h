@@ -50,7 +50,7 @@ inline FixedRules GroupCalibrationPages(const WorkloadIndex& baseline,
             auto& node = nodes[slot->second];
             // Rank by observed demand including failed attempts. Only actual
             // writes in complete successful transactions connect two pages.
-            if (txn.record.home() != node.target) node.remote_writes += visit.writes;
+            if (txn.record.home() != node.target) node.remote_writes += txn.count * visit.writes;
             if (!txn.record.complete() || !txn.record.committed() || !visit.changed) continue;
             auto [it, inserted] = first.emplace(node.target, slot->second);
             if (inserted) continue;

@@ -12,6 +12,7 @@ bool Collector::Start(uint64_t id, uint64_t rule_version) {
     if (id == id_) return Active() == id && rule_version_ == rule_version;
     if (Active() || pending_ || (id_ && !stopped_)) return false;
     transactions_.clear(); costs_.clear();
+    templates_ = {}; first_attempt_.clear();
 #ifdef HYBRID_EXECUTION_DIAGNOSTICS
     permissions_ = {};
     permissions_logged_ = false;
@@ -70,6 +71,9 @@ uint64_t TransactionObservation::ReserveUntil(uint64_t deadline_ns) {
     return admission_.time_ns;
 }
 void Collector::Finish(Transaction row, const PermissionWindow* sample) {
+    const auto hash = TransactionTemplates::Hash(row);
+    // Destroy redundant protobuf messages outside the collector lock.
+    google::protobuf::RepeatedPtrField<Access> redundant;
     std::lock_guard<std::mutex> lock(mutex_);
     if (row.hybrid_collect_epoch_id() != id_) return;
 #ifdef HYBRID_EXECUTION_DIAGNOSTICS
@@ -81,6 +85,11 @@ void Collector::Finish(Transaction row, const PermissionWindow* sample) {
         permissions_.write.Merge(sample->write);
     }
 #endif
+    const size_t slot = templates_.Intern(row, hash, first_attempt_.size(),
+        [&](size_t i) -> const Transaction& { return transactions_[first_attempt_[i]]; });
+    if (slot == first_attempt_.size()) first_attempt_.push_back(transactions_.size());
+    else redundant.Swap(row.mutable_accesses());
+    row.set_access_template(slot + 1);
     transactions_.push_back(std::move(row));
     --pending_;
 }
@@ -108,6 +117,15 @@ void Collector::Read(const ReadRequest& request, ReadReply& reply) {
         return end;
     };
     reply.set_transaction_cursor(append(transactions_, request.transaction_cursor(), reply.mutable_transactions()));
+    if (!request.accept_templates()) {
+        for (auto& row : *reply.mutable_transactions()) {
+            if (!row.accesses_size()) {
+                const auto& first = transactions_[first_attempt_.at(row.access_template() - 1)];
+                row.mutable_accesses()->CopyFrom(first.accesses());
+            }
+            row.clear_access_template();
+        }
+    }
     reply.set_cost_cursor(append(costs_, request.cost_cursor(), reply.mutable_costs()));
     reply.set_done(stopped_ && !pending_ && reply.transaction_cursor() == transactions_.size() &&
                    reply.cost_cursor() == costs_.size());

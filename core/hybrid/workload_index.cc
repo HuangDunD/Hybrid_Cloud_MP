@@ -3,32 +3,88 @@
 #include <iomanip>
 #include <ostream>
 #include <string_view>
+#include <stdexcept>
 
 namespace hybrid {
-void WorkloadIndex::Append(int node, ReadReply& rows) {
-    for (auto& record : *rows.mutable_transactions()) {
-        const size_t transaction = transactions_.size();
+const Transaction& WorkloadIndex::AppendTransaction(int node, Transaction& record) {
+    size_t number = transactions_.size();
+    if (const auto id = record.access_template()) {
+        auto& slots = wire_templates_[node];
+        if (record.hybrid_collect_epoch_id() != epoch_ || id > slots.size() + 1)
+            throw std::runtime_error("unknown Hybrid transaction template");
+        if (id == slots.size() + 1) {
+            slots.push_back(number);
+        } else {
+            number = slots[id - 1];
+            if (record.accesses_size() || !SameTransactionKind(record, transactions_[number].record))
+                throw std::runtime_error("inconsistent Hybrid transaction template");
+        }
+    } else {
+        // Self-contained rows from older nodes or an offline recording.
+        number = legacy_.Intern(record, TransactionTemplates::Hash(record), number,
+            [&](size_t i) -> const Transaction& { return transactions_[i].record; });
+    }
+    if (record.complete() && record.committed()) {
+        auto& sample = commits_[{record.protocol(), record.rule_version(), record.home(),
+            std::set<int>(record.writers().begin(), record.writers().end())}];
+        ++sample.count;
+        sample.ns += record.commit_ns();
+    }
+    if (number == transactions_.size()) {
         transactions_.emplace_back();
         auto& entry = transactions_.back();
         entry.record.Swap(&record);
         std::map<PageKey, PageAccess> visits;
         for (const auto& access : entry.record.accesses()) {
-            // Unresolved accesses remain in the original transaction, but must
-            // not create a shared fictitious page in the inverted index.
-            if (access.page_id() < 0) { ++unresolved_access_count_; continue; }
+            if (access.page_id() < 0) { ++entry.unresolved; continue; }
             const PageKey page{access.table_id(), access.page_id()};
+            if (purpose_ == Purpose::PricesOnly) {
+                // Preserve zero-cost rows in the page report without grouping
+                // keys into page visits or keeping any replay postings.
+                pages_[page].homes.insert(entry.record.home());
+                continue;
+            }
             auto& visit = visits[page];
             visit.page = page;
             visit.reads += access.reads();
             visit.writes += access.writes();
             visit.changed |= access.changed();
         }
+        entry.pages.reserve(visits.size());
         for (const auto& [page, visit] : visits) {
+            auto& dest = pages_[page];
+            dest.homes.insert(entry.record.home());
             entry.pages.push_back(visit);
-            pages_[page].transactions.push_back(transaction);
+            dest.transactions.push_back(number);
+            ++transaction_page_count_;
         }
-        transaction_page_count_ += entry.pages.size();
     }
+    auto& entry = transactions_[number];
+    ++entry.count;
+    ++attempts_;
+    unresolved_access_count_ += entry.unresolved;
+    return entry.record;
+}
+
+size_t WorkloadIndex::PageAttempts(PageKey page) const {
+    size_t attempts = 0;
+    for (auto id : pages_.at(page).transactions) attempts += transactions_[id].count;
+    return attempts;
+}
+
+void WorkloadIndex::Seal() {
+    legacy_ = TransactionTemplates{};
+    wire_templates_.clear();
+    // All attempts have been exported. Calibration needs only commit and page costs.
+    if (purpose_ == Purpose::PricesOnly) std::vector<TransactionEntry>().swap(transactions_);
+}
+
+void WorkloadIndex::Append(int node, ReadReply& rows) {
+    for (auto& row : *rows.mutable_transactions()) AppendTransaction(node, row);
+    AppendCosts(node, rows);
+}
+
+void WorkloadIndex::AppendCosts(int node, ReadReply& rows) {
     for (auto& record : *rows.mutable_costs()) {
         auto& costs = pages_[{record.table_id(), record.page_id()}].costs;
         costs.push_back({node, {}});
@@ -59,7 +115,7 @@ bool WorkloadIndex::WritePageCostReport(std::ostream& out) const {
         << std::fixed << std::setprecision(3);
     for (const auto& [page, entry] : pages_) {
         std::map<int, std::array<Totals, RouteCount>> by_home;
-        for (const auto txn : entry.transactions) by_home.try_emplace(transactions_[txn].record.home());
+        for (auto home : entry.homes) by_home.try_emplace(home);
         for (const auto& [node, cost] : entry.costs) {
             const auto route = routes.find(cost.operation());
             if (route == routes.end()) return false;

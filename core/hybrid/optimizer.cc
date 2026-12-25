@@ -93,7 +93,7 @@ public:
             if (movable.empty()) continue;
             std::sort(movable.begin(), movable.end());
             movable.erase(std::unique(movable.begin(), movable.end()), movable.end());
-            ++counts[{home, std::move(movable)}];
+            counts[{home, std::move(movable)}] += entry.count;
         }
         for (const auto& [key, count] : counts) {
             for (auto slot : key.second) affected_[slot].push_back(writes_.size());
@@ -119,7 +119,7 @@ public:
         // its new charge. This bounds the sums even during cancellation. Use
         // separate error budgets for a canonical double sum and the longer
         // incremental path. Both use the same double-valued terms.
-        long double magnitude = static_cast<long double>(max_delta) * baseline.Transactions().size();
+        long double magnitude = static_cast<long double>(max_delta) * baseline.Attempts();
         for (double value : saved_) {
             magnitude += std::abs(value);
             integral &= std::trunc(value) == value;
@@ -272,7 +272,7 @@ FixedRules Optimizer::Candidates() const {
         for (size_t number : entry.transactions) {
             const auto& t = baseline_.Transactions()[number];
             for (const auto& visit : t.pages) if (visit.page == page)
-                demand[t.record.home()] += visit.reads + visit.writes;
+                demand[t.record.home()] += t.count * (visit.reads + visit.writes);
         }
         int target = -1; uint64_t visits = 0;
         for (const auto& [node, count] : demand)
@@ -289,7 +289,7 @@ FixedRules Optimizer::RandomPages(const FixedRules& candidates, size_t limit, do
     std::vector<std::pair<double, Page>> draw;
     for (const auto& [page, target] : candidates) {
         const double u = (1 + (random() >> 11)) / double(uint64_t(1) << 53);
-        draw.emplace_back(-std::log(u) / baseline_.Pages().at(page).transactions.size(), page);
+        draw.emplace_back(-std::log(u) / baseline_.PageAttempts(page), page);
     }
     const auto n = std::min(limit, draw.size());
     std::partial_sort(draw.begin(), draw.begin() + n, draw.end());
@@ -308,7 +308,7 @@ FixedRules Optimizer::HotPages(const FixedRules& candidates, size_t limit) const
     std::vector<std::pair<size_t, Page>> ranked;
     ranked.reserve(candidates.size());
     for (const auto& entry : candidates)
-        ranked.emplace_back(baseline_.Pages().at(entry.first).transactions.size(), entry.first);
+        ranked.emplace_back(baseline_.PageAttempts(entry.first), entry.first);
     const auto n = std::min(limit, ranked.size());
     std::partial_sort(ranked.begin(), ranked.begin() + n, ranked.end(), [](const auto& a, const auto& b) {
         return a.first != b.first ? a.first > b.first : a.second < b.second;
@@ -393,13 +393,11 @@ FixCostTable Optimizer::Calibrate(const WorkloadIndex& calibration, const FixedR
         if (previous && !fixed) continue; // Fusion totals are unchanged.
         const auto& index = fixed ? calibration : baseline_;
         std::map<FixCostTable::CommitKey, Sample> commits;
-        for (const auto& entry : index.Transactions()) {
-            const auto& t = entry.record;
-            if (!t.complete() || !t.committed()) continue;
-            if (t.protocol() != protocol || (fixed && t.rule_version() != version))
+        for (const auto& [key, sample] : index.Commits()) {
+            const auto& [observed_protocol, rule, home, writers] = key;
+            if (observed_protocol != protocol || (fixed && rule != version))
                 throw std::runtime_error("unexpected protocol or rule version in calibration");
-            const std::set<int> writers(t.writers().begin(), t.writers().end());
-            commits[{writers.size(), writers.count(t.home()) != 0}].Add(1, t.commit_ns());
+            commits[{writers.size(), writers.count(home) != 0}].Add(sample.count, sample.ns);
         }
         for (const auto& [path, sample] : commits) {
             if (!fixed && path.first == 1 && path.second) {
@@ -442,7 +440,7 @@ Optimizer::Plan Optimizer::SearchPlan(const FixedRules& candidates, const FixCos
         const FusionWindow* check, double min_page_gain_us) const {
     CostEvaluator evaluator(baseline_, exclude_storage_fetch_);
     FixedRules usable;
-    const auto attempts = std::max<size_t>(1, baseline_.Transactions().size());
+    const auto attempts = std::max<size_t>(1, baseline_.Attempts());
     const double min_page_gain_ns = min_page_gain_us * 1000.0 * attempts;
     // The pilot's Home offset is common to the entire plan. Keep it in the
     // final replay, but do not charge every candidate for all Home commits.
@@ -576,7 +574,7 @@ Optimizer::Plan Optimizer::SearchPlan(const FixedRules& candidates, const FixCos
         // the joint writer replay and the single Home shift stay on the baseline.
         const auto& window = check->calibration;
         const CostEvaluator second(window, exclude_storage_fetch_);
-        const size_t n1 = baseline_.Transactions().size(), n2 = window.Transactions().size();
+        const size_t n1 = baseline_.Attempts(), n2 = window.Attempts();
         size_t sampled = 0, checked = 0, absent = 0, invalid = 0;
         double retained_ns = 0, second_ns = 0;
         for (const auto& [page, target] : best) {

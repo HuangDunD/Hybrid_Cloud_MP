@@ -12,10 +12,13 @@ struct PhaseStats {
     std::vector<uint64_t> success;
     uint64_t begin = 0, execute = 0, commit = 0, total = 0;
     uint64_t aborts = 0, failed = 0;
+    uint64_t attempt_execute = 0, attempt_commit = 0;
 
     void Add(const Transaction& t) {
         if (!t.complete() || !t.end_to_end_ns())
             throw std::runtime_error("incomplete Hybrid attempt or missing end-to-end timing");
+        attempt_execute += t.execute_ns();
+        attempt_commit += t.commit_ns();
         if (t.committed()) {
             success.push_back(t.end_to_end_ns());
             total += t.end_to_end_ns();

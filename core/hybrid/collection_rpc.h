@@ -7,6 +7,7 @@
 #include <brpc/channel.h>
 #include <bthread/mutex.h>
 #include "hybrid/collection.h"
+#include "hybrid/phase_stats.h"
 #include "hybrid/workload_index.h"
 
 namespace hybrid {
@@ -42,7 +43,8 @@ class CollectionCoordinatorImpl : public CollectionCoordinator {
     std::atomic<bool> workload_finished_{false};
     // Internal optimization has no incoming RPC controller.
     void CollectWindow(google::protobuf::RpcController*, const CollectRequest&, CollectReply&,
-                       const std::string& directory = {});
+                       const std::string& directory = {}, PhaseStats* stats = nullptr,
+                       WorkloadIndex::Purpose purpose = WorkloadIndex::Purpose::Replay);
     std::string Publish(const RuleSet&);
 public:
     CollectionCoordinatorImpl(const std::vector<std::string>& hosts, const std::vector<int>& ports);

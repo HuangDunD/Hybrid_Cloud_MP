@@ -106,29 +106,22 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
                << "\tsuccess_begin_us\tsuccess_execute_us\tsuccess_commit_us\tsuccess_total_us"
                   "\tabort_total_us\tabort_per_success_us\tsuccess_p50_us\tsuccess_p95_us\tsuccess_p99_us\n"
                << std::setprecision(12);
-        auto collect = [&](const char* phase, uint32_t seconds, uint64_t rules) {
+        auto collect = [&](const char* phase, uint32_t seconds, uint64_t rules, WorkloadIndex::Purpose purpose) {
             CollectRequest input;
             input.set_seconds(seconds);
             input.set_rule_version(rules);
             input.set_phase(phase);
             CollectReply output;
-            CollectWindow(nullptr, input, output, (directory / phase).string());
+            PhaseStats stats;
+            CollectWindow(nullptr, input, output, (directory / phase).string(), &stats, purpose);
             if (!output.complete()) throw std::runtime_error(output.error());
             auto index = Snapshot();
-            PhaseStats stats;
-            uint64_t execute = 0, commit = 0;
-            for (const auto& entry : index->Transactions()) {
-                const auto& t = entry.record;
-                if (t.rule_version() != rules) throw std::runtime_error("collection crossed transaction rule versions");
-                stats.Add(t);
-                execute += t.execute_ns(); commit += t.commit_ns();
-            }
             const auto commits = stats.success.size();
-            const auto attempts = index->Transactions().size();
+            const auto attempts = index->Attempts();
             phases << phase << '\t' << rules << '\t' << seconds << '\t' << attempts << '\t' << commits
                 << '\t' << attempts - commits << '\t' << double(commits) / seconds
-                << '\t' << (attempts ? double(execute) / attempts / 1e6 : 0)
-                << '\t' << (attempts ? double(commit) / attempts / 1e6 : 0);
+                << '\t' << (attempts ? double(stats.attempt_execute) / attempts / 1e6 : 0)
+                << '\t' << (attempts ? double(stats.attempt_commit) / attempts / 1e6 : 0);
             stats.Write(phases);
             phases << '\n';
             phases.flush();
@@ -136,7 +129,7 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
             return index;
         };
         publish(fusion, "baseline");
-        auto baseline = collect("baseline", request->baseline_seconds(), version);
+        auto baseline = collect("baseline", request->baseline_seconds(), version, WorkloadIndex::Purpose::Replay);
         Optimizer optimizer(*baseline, request->exclude_storage_fetch());
         // Every compute node prefetched the same static index. Resolve at node
         // zero once so every node and the TSV receive identical key rules.
@@ -164,7 +157,8 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
         const auto sampling_end = Clock::now();
         const auto calibration_version = ++version;
         publish(rules_for(sampled, version), "calibration");
-        auto calibration = collect("calibration", request->calibration_seconds(), version);
+        auto calibration = collect("calibration", request->calibration_seconds(), version,
+            request->validate_fusion() ? WorkloadIndex::Purpose::Replay : WorkloadIndex::Purpose::PricesOnly);
         std::ofstream costs(directory / "calibrated_costs.tsv");
         std::ofstream access(directory / "cost_model_access.tsv"), commits(directory / "cost_model_commit.tsv");
         auto table = optimizer.Calibrate(*calibration, sampled, calibration_version, request->protocol(),
@@ -201,7 +195,7 @@ void CollectionCoordinatorImpl::Optimize(const OptimizeRequest& input, OptimizeR
             const auto error = PhaseBoundary(PhaseBoundaryRequest::RESUME_ADMISSIONS);
             if (!error.empty()) throw std::runtime_error(error);
             admissions_paused = false;
-            return collect(phase, seconds, version);
+            return collect(phase, seconds, version, WorkloadIndex::Purpose::PricesOnly);
         };
         double first = 0, second = 0, feedback_elapsed = 0;
         auto plan = search(feedback ? "initial_search.tsv" : "search.tsv", first);

@@ -6,7 +6,7 @@
 #include <map>
 #include <mutex>
 #include <vector>
-#include "hybrid/collection.pb.h"
+#include "hybrid/transaction_templates.h"
 #ifdef HYBRID_EXECUTION_DIAGNOSTICS
 #include "dtx/benchmark_stats.h"
 #endif
@@ -32,6 +32,8 @@ class Collector {
     uint64_t rule_version_ = 0;
     bool stopped_ = false;
     bool training_finished_ = false;
+    TransactionTemplates templates_;
+    std::vector<size_t> first_attempt_;
     std::vector<Transaction> transactions_;
     std::vector<PageCost> costs_;
 #ifdef HYBRID_EXECUTION_DIAGNOSTICS

@@ -81,15 +81,16 @@ FixEstimate CostEvaluator::EvaluateFixNewPage(WorkloadIndex::PageKey page, int t
     for (size_t number : found->second.transactions) {
         const auto& entry = index_.Transactions()[number];
         const auto& t = entry.record;
+        const auto weight = entry.count;
         if (!t.complete()) { result.error = "incomplete transaction in observation"; return result; }
-        ++result.affected_transactions;
+        result.affected_transactions += weight;
         for (const auto& visit : entry.pages) if (visit.page == page) {
-            demand[t.home()].first += visit.reads;
-            demand[t.home()].second += visit.writes;
-            result.reads += visit.reads; result.writes += visit.writes;
+            demand[t.home()].first += weight * visit.reads;
+            demand[t.home()].second += weight * visit.writes;
+            result.reads += weight * visit.reads; result.writes += weight * visit.writes;
         }
-        if (!t.committed()) { ++result.aborted_transactions; continue; }
-        ++result.committed_transactions;
+        if (!t.committed()) { result.aborted_transactions += weight; continue; }
+        result.committed_transactions += weight;
         const auto original = Writers(t, {});
         const std::set<int> recorded(t.writers().begin(), t.writers().end());
         if (original != recorded) {
@@ -98,14 +99,14 @@ FixEstimate CostEvaluator::EvaluateFixNewPage(WorkloadIndex::PageKey page, int t
         const auto before = Writers(t, current_rules);
         const auto after = Writers(t, current_rules, page, target_node);
         if (before == after) continue;
-        ++result.participant_sets_changed;
+        result.participant_sets_changed += weight;
         const bool was_distributed = Distributed(before, t.home());
         const bool now_distributed = Distributed(after, t.home());
-        result.added_distributed_transactions += !was_distributed && now_distributed;
-        result.removed_distributed_transactions += was_distributed && !now_distributed;
+        result.added_distributed_transactions += weight * (!was_distributed && now_distributed);
+        result.removed_distributed_transactions += weight * (was_distributed && !now_distributed);
         const FixCostTable::CommitKey from{before.size(), before.count(t.home()) != 0};
         const FixCostTable::CommitKey to{after.size(), after.count(t.home()) != 0};
-        if (from != to) ++transitions[{from, to}];
+        if (from != to) transitions[{from, to}] += weight;
     }
 
     double fixed = 0;
@@ -171,23 +172,24 @@ FixEstimate CostEvaluator::ReplayCommits(const FixedRules& rules, const FixCostT
                                          double execution) const {
     FixEstimate result;
     double commit = rules.empty() ? 0 : costs.HomeShiftNs();
-    // Transaction numbers are dense offsets. Preserve the original ascending
-    // replay order, including when multiple selected pages hit the same txn.
+    // Visit each affected template once, even when several selected pages hit it.
     std::vector<unsigned char> affected(rules.empty() ? 0 : index_.Transactions().size());
     for (const auto& rule : rules) {
         for (size_t number : index_.Pages().at(rule.first).transactions) {
-            if (!affected[number]) ++result.affected_transactions;
+            if (!affected[number]) result.affected_transactions += index_.Transactions()[number].count;
             affected[number] = 1;
         }
     }
     for (size_t number = 0; number < affected.size(); ++number) {
         if (!affected[number]) continue;
-        const auto& t = index_.Transactions()[number].record;
-        if (!t.committed()) { ++result.aborted_transactions; continue; }
-        ++result.committed_transactions;
+        const auto& entry = index_.Transactions()[number];
+        const auto& t = entry.record;
+        const auto weight = entry.count;
+        if (!t.committed()) { result.aborted_transactions += weight; continue; }
+        result.committed_transactions += weight;
         const auto before = Writers(t, {}), after = Writers(t, rules);
         if (before == after) continue;
-        ++result.participant_sets_changed;
+        result.participant_sets_changed += weight;
         const FixCostTable::CommitKey from{before.size(), before.count(t.home()) != 0};
         const FixCostTable::CommitKey to{after.size(), after.count(t.home()) != 0};
         if (from == to) continue;
@@ -196,7 +198,7 @@ FixEstimate CostEvaluator::ReplayCommits(const FixedRules& rules, const FixCostT
             !ValidCost(a->second) || !ValidCost(b->second)) {
             result.error = "missing commit-path calibration"; return result;
         }
-        commit += b->second - a->second;
+        commit += weight * (b->second - a->second);
     }
     result.execution_saved_ns = execution;
     result.commit_added_ns = commit;
