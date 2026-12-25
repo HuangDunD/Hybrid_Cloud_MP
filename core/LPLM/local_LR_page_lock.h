@@ -5,6 +5,7 @@
 #include "dtx/benchmark_stats.h"
 
 #include <mutex>
+#include <array>
 #include <map>
 #include <memory>
 #include <algorithm>
@@ -25,6 +26,7 @@
 
 // 这里是想要使用LRLocalPageLock来实现Lazy Release的功能
 class LRLocalPageLock{
+    friend class LRLocalPageLockTable;
 public:
     struct PushStats {
         node_id_t source_node = INVALID_NODE_ID;
@@ -37,7 +39,7 @@ private:
         if (cost_stats_) cost_stats_->EndHold(stats_table_id_, page_id);
     }
 
-    page_id_t page_id;          // 数据页id
+    const page_id_t page_id;
     lock_t lock;                // 读写锁, 记录当前数据页的ref
     LockMode remote_mode;       // 这个计算节点申请的远程节点的锁模式
     bool is_pending = false;    // 是否正在pending
@@ -193,8 +195,7 @@ public:
     }
 
     LRLocalPageLock(page_id_t pid, page_cost::PageCostStats* stats = nullptr, int table = -1)
-        : cost_stats_(stats), stats_table_id_(table) {
-        page_id = pid;
+        : cost_stats_(stats), stats_table_id_(table), page_id(pid) {
         lock = 0;
         remote_mode = LockMode::NONE;
         is_evicting = false;
@@ -592,6 +593,7 @@ public:
     explicit LRLocalPageLockTable(size_t capacity = ComputeNodeBufferPageSize,
                                   page_cost::PageCostStats* stats = nullptr, int table = -1)
         : capacity_(capacity), stats_(stats), table_(table) {
+        for (auto& slot : recent_) slot.store(nullptr, std::memory_order_relaxed);
         page_table = new LRLocalPageLock*[capacity_];
         for(size_t i = 0; i < capacity_; i++){
             page_table[i] = new LRLocalPageLock(i, stats, table);
@@ -612,9 +614,15 @@ public:
         CHECK(page_id >= 0);
         // 预分配范围内不获取 entries_mutex_。
         if (size_t(page_id) < capacity_) return page_table[page_id];
+        // Dynamic entries live until table destruction. Cache only their addresses,
+        // never page permissions. A collision must still resolve the exact page.
+        auto& slot = recent_[size_t(page_id) % recent_.size()];
+        auto* cached = slot.load(std::memory_order_acquire);
+        if (cached && cached->page_id == page_id) return cached;
         std::lock_guard<std::mutex> guard(entries_mutex_);
         auto& entry = entries_[page_id];
         if (!entry) entry = std::make_unique<LRLocalPageLock>(page_id, stats_, table_);
+        slot.store(entry.get(), std::memory_order_release);
         return entry.get();
     }
 
@@ -629,4 +637,6 @@ private:
     std::mutex entries_mutex_;
     // 只保存预分配范围以外的页锁。
     std::map<page_id_t, std::unique_ptr<LRLocalPageLock>> entries_;
+    // Coprime with the sparse undo page stride (MAX_REMOTE_NODE_NUM).
+    std::array<std::atomic<LRLocalPageLock*>, 127> recent_;
 };

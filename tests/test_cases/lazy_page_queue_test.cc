@@ -3,6 +3,7 @@
 #include "LPLM/local_LR_page_lock.h"
 
 #include <future>
+#include <thread>
 
 namespace {
 using namespace std::chrono_literals;
@@ -56,6 +57,37 @@ void LocalAppendPermission() {
     page.LockRemoteOK(0);
     CHECK(!Release(page, false));
     CHECK(!page.TryLockExclusiveLocal());
+}
+
+void SparseLockLookup() {
+    LRLocalPageLockTable locks(2);
+    auto* initial = locks.GetLock(1);
+    // Different sparse undo pages collide in the address cache. Creation and
+    // replacement must always return the unique lock belonging to each page.
+    constexpr page_id_t a = 10001, b = a + 127 * MAX_REMOTE_NODE_NUM;
+    std::array<LRLocalPageLock*, 8> first{}, second{};
+    std::vector<std::thread> workers;
+    for (size_t i = 0; i < first.size(); ++i) {
+        workers.emplace_back([&, i] {
+            first[i] = locks.GetLock(a);
+            second[i] = locks.GetLock(b);
+            for (int j = 0; j < 1000; ++j) {
+                CHECK(locks.GetLock(a) == first[i]);
+                CHECK(locks.GetLock(b) == second[i]);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    for (size_t i = 0; i < first.size(); ++i) {
+        CHECK(first[i] == first[0] && second[i] == second[0] && first[i] != second[i]);
+    }
+    CHECK(locks.GetLock(1) == initial && first[0] != initial);
+    CHECK(first[0]->LockExclusive());
+    first[0]->LockRemoteOK(0);
+    CHECK(!Release(*first[0], true));
+    CHECK(!locks.GetLock(b)->TryLockExclusiveLocal());
+    CHECK(locks.GetLock(a)->TryLockExclusiveLocal());
+    CHECK(!Release(*first[0], true));
 }
 
 void LocalAndRemote(Worker& worker, bool fifo) {
@@ -249,6 +281,7 @@ void ManagerReaderBatch() {
 int main() {
     EnableFatalChecks();
     CHECK(hybrid::Local().Start(1));
+    SparseLockLookup();
     LocalAppendPermission();
     Worker worker;
     for (int i = 0; i < 20; ++i) {
