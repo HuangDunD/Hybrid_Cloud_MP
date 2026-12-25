@@ -541,13 +541,17 @@ bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
   std::vector<node_id_t> participants;
   for (const auto& write : writes) {
     const auto node = read_write_set[write.index].second.node_id;
-    if (requests.count(node) == 0) participants.push_back(node);
+    auto [it, inserted] = requests.try_emplace(node);
+    auto& request = it->second;
+    if (inserted) {
+      participants.push_back(node);
+      request.set_keys_only(compute_server->UsesKeyLedger(context.id.home, node));
+    }
     const auto& item = *read_write_set[write.index].second.item_ptr;
     CHECK(!item.user_insert && item.value != nullptr);
-    auto& request = requests[node];
     auto* prepared = request.add_writes();
     prepared->mutable_item_id()->set_table_id(write.table);
-    if (!compute_server->UsesKeyRouting()) {
+    if (!request.keys_only()) {
       prepared->mutable_item_id()->set_page_no(write.rid.page_no_);
       prepared->mutable_item_id()->set_slot_id(write.rid.slot_no_);
     }
@@ -578,7 +582,6 @@ bool DTX::TxPrepare(prepared_2pc::Requests& requests, bool storage_notification,
     CHECK((SYSTEM_MODE == 4 && entry.first == context.id.home) || write_participants.count(entry.first));
     auto& request = entry.second;
     request.set_transaction_id(tx_id);
-    request.set_keys_only(compute_server->UsesKeyRouting());
     request.set_protocol_version(storage_notification ? prepared_2pc::kStampedNotifyVersion
                                                      : prepared_2pc::kStampedReplyVersion);
     *request.mutable_identity() = identity;

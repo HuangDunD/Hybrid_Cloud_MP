@@ -422,7 +422,8 @@ void ComputeServer::ReleaseMvcc_2pc(
     const bool aborted = outcome == mvcc::State::Aborted;
     CHECK((outcome == mvcc::State::Committed) == !writers.empty());
     const bool deferred_unlock = SYSTEM_MODE == 4 && !aborted;
-    for (const auto writer : writers) CHECK(nodes.count(writer) && (UsesKeyRouting() || locked.count(writer)));
+    for (const auto writer : writers)
+        CHECK(nodes.count(writer) && (UsesKeyLedger(context.id.home, writer) || locked.count(writer)));
     if (deferred_unlock) {
         // The decision is durable. A later writer can now resolve the old lock at its home.
         txn_status()->FinishTx(

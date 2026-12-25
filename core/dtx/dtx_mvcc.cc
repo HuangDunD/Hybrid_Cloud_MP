@@ -66,26 +66,46 @@ bool DTX::ExecuteLazy(bool fail_abort) {
     compute_server->OnTxnExecuted();
     tx_status = TXStatus::TX_EXE;
     const bool mix_routing = UsesMixRouting();
+    const auto home = compute_server->getNodeID();
+    // The pinned Hybrid rule needs only (table, key). Legacy MIX still needs
+    // the physical page to select its executor. Only local writes keep a RID
+    // at the Hybrid coordinator; delegated locks live at the participant.
+    auto fetch_remote = [&](DataSetItem& item, itemkey_t key, size_t index, bool write, Rid& rid) {
+        const auto table = item.item_ptr->table_id;
+        if (mix_routing && hybrid_rules_) {
+            item.node_id = MixExecutor(table, key, INDEX_NOT_FOUND, write);
+            if (item.node_id != home) {
+                Fetch2pcMvccBatch({{index, INDEX_NOT_FOUND}}, write, false);
+                return true;
+            }
+        }
+        rid = RidForUnlock(table, key);
+        if (!mix_routing || rid.page_no_ == INVALID_PAGE_ID) return false;
+        if (!hybrid_rules_) {
+            item.node_id = MixExecutor(table, key, rid, write);
+            if (item.node_id != home) {
+                Fetch2pcMvccBatch({{index, rid}}, write, false);
+                return true;
+            }
+        } else if (write) {
+            mix_access_.try_emplace({table, key}, MixAccess{home});
+        }
+        return false;
+    };
     for (size_t index = 0; index < read_only_set.size(); ++index) {
         auto& entry = read_only_set[index];
         auto& item = entry.second;
         if (item.is_fetched) continue;
         const auto table = item.item_ptr->table_id;
         const auto key = entry.first;
-        const auto rid = RidForUnlock(table, key);
+        Rid rid;
+        if (fetch_remote(item, key, index, false, rid)) continue;
         if (rid.page_no_ == INVALID_PAGE_ID) {
             if (hybrid_observation_.Active())
                 hybrid_observation_.Visit(table, key, -1, compute_server->getNodeID(), false);
             item.item_ptr->valid = 0;
             item.is_fetched = true;
             tx_status = TXStatus::TX_VAL_NOTFOUND;
-            continue;
-        }
-        if (mix_routing) {
-            item.node_id = MixExecutor(table, key, rid, false);
-        }
-        if (mix_routing && item.node_id != compute_server->getNodeID()) {
-            Fetch2pcMvccBatch({{index, rid}}, false, false);
             continue;
         }
         if (hybrid_observation_.Active())
@@ -122,8 +142,12 @@ bool DTX::ExecuteLazy(bool fail_abort) {
     for (size_t index = 0; index < read_write_set.size(); ++index) {
         auto& entry = read_write_set[index];
         auto& item = entry.second;
-        if (item.is_fetched) continue;
-        const auto rid = RidForUnlock(item.item_ptr->table_id, entry.first);
+        if (item.is_fetched || item.missing_rid) continue;
+        Rid rid;
+        if (fetch_remote(item, entry.first, index, true, rid)) {
+            if (tx_status == TXStatus::TX_ABORTING) break;
+            continue;
+        }
         if (rid.page_no_ == INVALID_PAGE_ID) {
             if (hybrid_observation_.Active())
                 hybrid_observation_.Visit(item.item_ptr->table_id, entry.first, -1, compute_server->getNodeID(), true);
@@ -131,16 +155,6 @@ bool DTX::ExecuteLazy(bool fail_abort) {
             item.is_fetched = true;
             tx_status = TXStatus::TX_VAL_NOTFOUND;
             continue;
-        }
-        if (mix_routing) {
-            item.node_id = MixExecutor(item.item_ptr->table_id, entry.first, rid, true);
-            if (hybrid_rules_)
-                mix_access_.try_emplace({item.item_ptr->table_id, entry.first}, MixAccess{item.node_id});
-            if (item.node_id != compute_server->getNodeID()) {
-                Fetch2pcMvccBatch({{index, rid}}, true, false);
-                if (tx_status == TXStatus::TX_ABORTING) break;
-                continue;
-            }
         }
         if (!FetchMvccWrite(index, entry.first, rid)) {
             tx_status = TXStatus::TX_ABORTING;

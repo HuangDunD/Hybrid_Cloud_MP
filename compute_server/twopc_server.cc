@@ -266,7 +266,8 @@ void TwoPCServiceImpl::Prepare(::google::protobuf::RpcController* controller,
         return;
     }
     if (!server->IsLogEnabled() ||
-        !prepared_2pc::ValidRequest(*request, server->UsesKeyRouting()) || !PreparedLogRecord::FitsAfterInstall(*request) ||
+        !prepared_2pc::ValidRequest(*request, server->UsesKeyLedger(request->mvcc().home(), server->getNodeID())) ||
+        !PreparedLogRecord::FitsAfterInstall(*request) ||
         request->participant_node() != server->get_node()->getNodeID() ||
         request->identity().coordinator_node() >= ComputeNodeCount) return;
     for (int node : request->participants()) {
@@ -1059,7 +1060,7 @@ void ComputeServer::HandleMvccRelease(const twopc_service::ReleaseRequest* reque
         twopc_service::RecordPageLsn(*this, table_id, rid.page_no_, lsn);
         twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
     };
-    if (UsesKeyRouting()) {
+    if (UsesKeyLedger(context.id.home, participant)) {
         CHECK(request->item_id().empty());
         for (const auto& entry : Mvcc().Undo().TakeLockedRows(context.id)) {
             if (!entry.second) continue; // admission succeeded but the row lock was denied

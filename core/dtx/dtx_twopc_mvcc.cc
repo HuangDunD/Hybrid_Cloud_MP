@@ -63,9 +63,10 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
         benchmark_stats::ExecutionTiming::Scope check(&stats_attempt.execution, benchmark_stats::ExecutionTiming::Check);
         auto& [key, item] = items[index];
         const auto table = item.item_ptr->table_id;
+        const bool by_key = compute_server->UsesKeyLedger(home, item.node_id);
         if (hybrid_observation_.Active())
             hybrid_observation_.Visit(table, key, result.observed_page > 0 ? result.observed_page : rid.page_no_, item.node_id, write);
-        if (compute_server->UsesKeyRouting() && write && (result.bytes || result.si_conflict))
+        if (by_key && write && (result.bytes || result.si_conflict))
             participants.insert(item.node_id); // SI may reject after the row lock was granted
         if (result.own) {
             ExecutionTiming::Scope copy(&stats_attempt.execution, ExecutionTiming::RowCopy);
@@ -100,12 +101,12 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
             return;
         }
         // Also record successful locks arriving after another worker's conflict.
-        const bool by_key = compute_server->UsesKeyRouting();
         if (!by_key) {
             ExecutionTiming::Scope lock(&stats_attempt.execution, ExecutionTiming::WriteLock);
             RecordLockedRid(table, key, rid);
         }
-        if (!CheckMvccWriteCandidate(item, rid, key, !by_key || result.needs_status)) {
+        const auto id = by_key ? undo::RowId{uint32_t(table), 0, 0, key} : MvccIdentity(table, rid, key);
+        if (!CheckMvccWriteCandidate(item, id, !by_key || result.needs_status)) {
             aborted = true;
             return;
         }
@@ -139,11 +140,12 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
         auto& [key, item] = items[index];
         const auto table = item.item_ptr->table_id;
         auto own = write ? std::nullopt : PrivateMvcc(table, key);
-        const bool by_key = compute_server->UsesKeyRouting();
-        const auto node = hybrid_rules_ ? item.node_id
-                        : SYSTEM_MODE == 4 ? mix_access_.at({table, key}).executor
-                        : by_key ? compute_server->KeyOwner(table, key)
-                                 : compute_server->get_node_id_by_page_id(table, rid.page_no_);
+        // ExecuteLazy already selected the MIX or Hybrid executor. Applying
+        // KeyOwner again here would override a non-partition Hybrid target.
+        const auto node = SYSTEM_MODE == 4 ? item.node_id
+                        : compute_server->UsesKeyRouting() ? compute_server->KeyOwner(table, key)
+                        : compute_server->get_node_id_by_page_id(table, rid.page_no_);
+        const bool by_key = compute_server->UsesKeyLedger(home, node);
         item.node_id = node;
         if ((by_key || SYSTEM_MODE == 4) && node != home && !own) stats_attempt.remote_row_fetch = true;
         auto context = mvcc_snapshot_->context();
@@ -212,12 +214,8 @@ void DTX::Fetch2pcMvccBatch(const FetchTasks& tasks, bool write, bool parallel) 
 // The participant has already granted the row lock. This check runs before the
 // business callback changes the private copy, so a version committed after the
 // fixed snapshot aborts instead of being overwritten.
-bool DTX::CheckMvccWriteCandidate(DataSetItem& item, const Rid& rid, itemkey_t key, bool check_status) {
+bool DTX::CheckMvccWriteCandidate(DataSetItem& item, const undo::RowId& id, bool check_status) {
     CHECK(mvcc_snapshot_ && item.is_fetched && item.item_ptr != nullptr);
-    const auto table = item.item_ptr->table_id;
-    // The home uses only logical identity, value and version for keyed private copies.
-    const auto id = compute_server->UsesKeyRouting() ? undo::RowId{uint32_t(table), 0, 0, key}
-                                                        : MvccIdentity(table, rid, key);
     item.mvcc_original = stats_attempt.execution.Measure(ExecutionTiming::RowCopy, [&] {
         return mvcc::RowImageFromItem(*item.item_ptr, id);
     });
@@ -253,23 +251,25 @@ std::vector<DTX::MvccWrite> DTX::MvccWriteSet(bool changed_only) {
     CHECK(mvcc_snapshot_);
     if (UsesMixRouting()) {
         std::vector<MvccWrite> writes;
-        for (const auto& [id, rid] : locked_locks_) {
-            const auto& route = mix_access_.at(id);
-            // SI checks can fail after a lock grant, before the alias is registered.
-            if (!changed_only) {
+        if (!changed_only) {
+            // Local and legacy MIX locks have physical entries even when SI
+            // rejected the write. Keyed peers release their own lock ledger.
+            for (const auto& [id, rid] : locked_locks_)
                 writes.push_back({0, rid, id.key, id.table_id});
-                continue;
+        } else {
+            const auto home = compute_server->getNodeID();
+            for (const auto& [id, aliases] : mvcc_write_aliases_) {
+                const size_t index = aliases.back();
+                const auto node = read_write_set[index].second.node_id;
+                if (node != home) {
+                    // A caller may edit any fetched alias after TxExe.
+                    auto final = PrivateMvcc(id.table_id, id.key);
+                    if (!final) continue;
+                    mvcc::CopyToItem(*read_write_set[index].second.item_ptr, *final);
+                } else if (mix_access_.at(id).installed.empty()) continue;
+                const auto rid = compute_server->UsesKeyLedger(home, node) ? INDEX_NOT_FOUND : locked_locks_.at(id);
+                writes.push_back({index, rid, id.key, id.table_id});
             }
-            auto found = mvcc_write_aliases_.find(id);
-            if (found == mvcc_write_aliases_.end()) continue;
-            size_t index = found->second.back();
-            if (route.executor != compute_server->getNodeID()) {
-                // A caller may edit any fetched alias after TxExe.
-                auto final = PrivateMvcc(id.table_id, id.key);
-                if (!final) continue;
-                mvcc::CopyToItem(*read_write_set[index].second.item_ptr, *final);
-            } else if (route.installed.empty()) continue;
-            writes.push_back({index, rid, id.key, id.table_id});
         }
         std::sort(writes.begin(), writes.end(), [](const auto& a, const auto& b) {
             return std::tie(a.table, a.key) < std::tie(b.table, b.key);
@@ -359,7 +359,9 @@ twopc_service::CommitRequest DTX::SingleWriteRequest(const std::vector<MvccWrite
                                                      const mvcc::Context& context) const {
     twopc_service::CommitRequest request;
     request.set_kind(twopc_service::CommitRequest::LEGACY);
-    request.set_keys_only(compute_server->UsesKeyRouting());
+    CHECK(!writes.empty());
+    const auto writer = read_write_set[writes.front().index].second.node_id;
+    request.set_keys_only(compute_server->UsesKeyLedger(context.id.home, writer));
     request.set_transaction_id(context.id.local);
     request.set_start_ts(start_ts);
     mvcc_2pc::EncodeContext(context, request.mutable_mvcc());

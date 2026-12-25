@@ -806,6 +806,32 @@ void CheckSharedAppend() {
     std::cout << "PASS shared slots, local-only append, reverse replay and fresh page after restart\n";
 }
 
+void CheckDelegatedKeyLedger() {
+    TestPages pages;
+    uint64_t lsn = 0;
+    undo::Manager manager(epoch, 2, {[&](std::unique_ptr<LogRecord>) { return ++lsn; }}, pages);
+    const mvcc::Context ctx{txn, 0};
+    const undo::Manager::LogicalKey granted{0, 0}, denied{0, 236};
+    CHECK(manager.TakeLockedRows(txn).empty());  // Missing key, no lock taken.
+    CHECK(manager.AdmitNewWrite(ctx, granted));
+    auto before = Old();
+    before.id = {0, 827, 1, 0};
+    manager.RememberLockedRow(txn, granted, before);
+    CHECK(manager.AdmitNewWrite(ctx, granted));
+    auto second = before;
+    second.value[0] = 'z';
+    manager.RememberLockedRow(txn, granted, second);
+    const auto row = manager.LockedRow(txn, granted);
+    CHECK(row && row->id == before.id && row->value == before.value);
+    CHECK(manager.AdmitNewWrite(ctx, denied));
+    // The home sends no slots. Release must find the granted row even if
+    // the transaction aborted before registering an update callback.
+    const auto locks = manager.TakeLockedRows(txn);
+    CHECK(locks.size() == 2 && locks.at(granted) == row && !locks.at(denied));
+    manager.Finish(txn);
+    CHECK(manager.AdmittedReservations() == 0 && lsn == 0);
+}
+
 void CheckLastUndoPage() {
     TestPages pages;
     uint64_t lsn = 0;
@@ -1043,6 +1069,7 @@ int main() {
     CheckUndoFlush();
     CheckPinnedFrameWait(true);
     CheckPinnedFrameWait(false);
+    CheckDelegatedKeyLedger();
     CheckLastUndoPage();
     CheckAppendImages();
     CheckSharedAppend();

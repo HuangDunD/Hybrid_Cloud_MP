@@ -269,6 +269,11 @@ public:
     // SQL 模式有很多特殊之处，比如表结构可变，比如启动的时候不知道有哪些表
     // 所以这里区分下，SQL 模式单独来处理
     bool UsesKeyRouting() const { return SYSTEM_MODE == 2 && (WORKLOAD_MODE == 0 || WORKLOAD_MODE == 1 || WORKLOAD_MODE == 2 || oltp::Enabled(WORKLOAD_MODE)); }
+    // Hybrid pins an executor independently of the physical partition. Its
+    // home installs by RID, while remote writers use the same ledger as 2PC.
+    bool UsesKeyLedger(node_id_t home, node_id_t executor) const {
+        return UsesKeyRouting() || (HybridEnabled() && home != executor);
+    }
     // 如果是普通负载，那么按照 key % ComputeNodeCount 来选择所属
     // TPCC 特殊处理
     node_id_t KeyOwner(table_id_t table, itemkey_t key) const {
@@ -276,9 +281,13 @@ public:
         return key_partition::KeyOwner(key, ComputeNodeCount);
     }
     Rid ResolveKey(table_id_t table, itemkey_t key) {
-        CHECK(UsesKeyRouting() && table < node_->getMetaManager()->GetTableNum() && KeyOwner(table, key) == getNodeID());
+        const bool partitioned = UsesKeyRouting();
+        CHECK((partitioned || HybridEnabled()) && table >= 0 && table < node_->getMetaManager()->GetTableNum());
+        // Do not re-route against a newer rule snapshot while an RPC is in flight.
+        if (partitioned) CHECK(KeyOwner(table, key) == getNodeID());
         const Rid rid = get_rid_from_blink(table, key);
-        CHECK(rid.page_no_ == INVALID_PAGE_ID || is_partitioned_page(table, rid.page_no_, getNodeID()));
+        if (partitioned)
+            CHECK(rid.page_no_ == INVALID_PAGE_ID || is_partitioned_page(table, rid.page_no_, getNodeID()));
         return rid;
     }
     hybrid::RuleStore hybrid_rules_;

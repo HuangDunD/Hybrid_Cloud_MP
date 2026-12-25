@@ -231,7 +231,7 @@ class DTX {
   bool FlushLazyWrites();
   void RollbackLazyWrites();
   void EnqueueMvccAbort(const mvcc::Context& context);
-  bool CheckMvccWriteCandidate(DataSetItem&, const Rid&, itemkey_t key, bool check_status);
+  bool CheckMvccWriteCandidate(DataSetItem&, const undo::RowId&, bool check_status);
   std::vector<MvccWrite> MvccWriteSet(bool changed_only);
   bool MvccWriteChanged(size_t index) const;
   undo::RowId MvccIdentity(table_id_t table, const Rid& rid, itemkey_t key) const;
