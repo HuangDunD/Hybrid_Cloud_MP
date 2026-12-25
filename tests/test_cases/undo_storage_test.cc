@@ -883,8 +883,14 @@ void CheckSharedValueChange() {
         RowUpdateLogRecord independent(0, txn.local, "t", false, before, after);
         shared.lsn_ = independent.lsn_ = 9;
         CHECK(shared.span == (!deleted && count + 4 < length));
+        CHECK(shared.target.value == (shared.span ? after.value.substr(first, count) : after.value));
         const auto bytes = Encode(shared);
         CHECK(bytes == Encode(independent));
+        // The queued record must own its payload after the caller reuses the row.
+        auto original_value = after.value;
+        std::fill(after.value.begin(), after.value.end(), 'z');
+        CHECK(Encode(shared) == bytes);
+        after.value = std::move(original_value);
         RowUpdateLogRecord decoded;
         decoded.Decode(bytes.data(), bytes.size());
         uint32_t verified_crc = 0;

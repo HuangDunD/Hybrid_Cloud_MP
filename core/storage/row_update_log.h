@@ -12,7 +12,7 @@ public:
     RowUpdateLogRecord(node_id_t writer, tx_id_t tid, std::string name, bool rollback,
                        const undo::RowImage& before, const undo::RowImage& after,
                        const std::optional<undo::ValueChange>& change = std::nullopt)
-        : target(after), table(std::move(name)), rollback(rollback) {
+        : target{after.id, after.version, after.previous, {}}, table(std::move(name)), rollback(rollback) {
         CHECK(before.id == after.id && !after.value.empty() && after.value.size() <= undo::kMaxValueBytes);
         log_type_ = LogType::ROW_UPDATE;
         log_node_id_ = writer;
@@ -22,14 +22,17 @@ public:
             CHECK(!rollback && change->length == value_size && before.value.size() == value_size);
             CHECK(change->span.first <= value_size && change->span.second <= value_size - change->span.first);
         }
+        // The WAL queue outlives the caller. Own just the bytes we will serialize,
+        // without first allocating a full row for a short replacement span.
         if (before.value.size() == after.value.size() && before.version.deleted == after.version.deleted) {
             const auto [first, count] = change ? change->span : undo::ChangedSpan(before.value, after.value);
             if (count + kSpanBytes < value_size) {
                 span = true;
                 offset = count ? first : 0;
-                target.value = after.value.substr(first, count);
+                target.value.assign(after.value, first, count);
             }
         }
+        if (!span) target.value = after.value;
         crc = change && change->successor_crc ? *change->successor_crc
                                               : butil::crc32c::Value(after.value.data(), after.value.size());
         log_tot_len_ = kFixed + (span ? kSpanBytes : 0) + table.size() + undo::kRowFixedBytes + target.value.size();
