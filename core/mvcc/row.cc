@@ -50,8 +50,10 @@ undo::RowImage RowImageFromItem(const DataItem& item, const undo::RowId& id) {
     return RowFromValue(item, reinterpret_cast<const char*>(item.value), id);
 }
 undo::RowImage CopyRow(const char* data, const RmFileHdr& file, const undo::RowId& id) {
-    const auto* disk = RowAt(const_cast<char*>(data), file, id);
-    auto row = RowImageFromDisk(*disk, id);
+    return CopyRow(*RowAt(const_cast<char*>(data), file, id), id);
+}
+undo::RowImage CopyRow(const DataItem& disk, const undo::RowId& id) {
+    auto row = RowImageFromDisk(disk, id);
     undo::ValidateRow(row);
     return row;
 }

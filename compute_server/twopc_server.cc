@@ -785,7 +785,7 @@ LLSN ComputeServer::Install2pcMvccWrite(const twopc_service::PreparedWrite& writ
     Page* page = twopc_service::FetchPage(*this, table_id, rid.page_no_, true, benchmark_stats::Commit);
     auto* disk = mvcc::RowAt(page->get_data(), *hdr, before.id);
     twopc_service::CheckParticipantLock(disk, start_ts, coordinator, participant);
-    const auto current = mvcc::CopyRow(page->get_data(), *hdr, before.id);
+    const auto current = mvcc::CopyRow(*disk, before.id);
     CHECK(current.version.creator == before.version.creator &&
           current.version.initial == before.version.initial && current.version.deleted == before.version.deleted &&
           current.previous == before.previous && current.value == before.value)

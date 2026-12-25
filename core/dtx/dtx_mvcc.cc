@@ -209,7 +209,7 @@ bool DTX::FetchMvccWrite(size_t index, itemkey_t key, const Rid& rid) {
             }
             finish_lock(false);
             auto before = stats_attempt.execution.Measure(ExecutionTiming::RowCopy, [&] {
-                return mvcc::CopyRow(page->get_data(), *hdr, id);
+                return mvcc::CopyRow(*disk, id);
             });
             const bool allowed = stats_attempt.execution.Measure(ExecutionTiming::WriteConflictCheck, [&] {
                 return compute_server->Mvcc().WriteAllowed(*mvcc_snapshot_, before);
@@ -258,7 +258,7 @@ bool DTX::InstallMvcc(DataSetItem& item, itemkey_t key, const Rid& rid) {
     auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
     CHECK(disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp == start_ts &&
           disk->txn_home_node == compute_server->getNodeID());
-    auto before = mvcc::CopyRow(page->get_data(), *hdr, id);
+    auto before = mvcc::CopyRow(*disk, id);
     CHECK(compute_server->Mvcc().WriteAllowed(*mvcc_snapshot_, before));
     return InstallLockedMvcc(item, rid, before, *page, *disk);
 }
@@ -413,7 +413,7 @@ void DTX::RollbackLazyWrites() {
         auto* disk = mvcc::RowAt(page->get_data(), *hdr, id);
         CHECK(disk->lock == EXCLUSIVE_LOCKED && disk->timeStamp == start_ts &&
               disk->txn_home_node == compute_server->getNodeID());
-        auto current = mvcc::CopyRow(page->get_data(), *hdr, id);
+        auto current = mvcc::CopyRow(*disk, id);
         CHECK(current.version.creator == mvcc_snapshot_->context().id && current.previous == ref);
         // 恢复旧值、旧创建者、删除标记和旧链头，当前锁持有者及等待信息保持不变。
         const auto old = record.RestorePrevious(current, ref);

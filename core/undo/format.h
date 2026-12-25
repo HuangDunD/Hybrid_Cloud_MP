@@ -70,7 +70,8 @@ struct Record {
     // Replaying an old append must reproduce its exact record bytes.
     bool fixed_refs_on_disk = false;
     std::optional<ValueChange> CompactFor(std::string_view successor);
-    void CheckSuccessor(std::string_view successor) const;
+    void CheckSuccessor(std::string_view successor,
+                        std::optional<uint32_t> verified_crc = std::nullopt) const;
     RowImage RestorePrevious(const RowImage& successor, const Ref& ref) const;
 };
 constexpr uint32_t kSharedPageFormat = 5;
@@ -132,7 +133,7 @@ public:
     explicit AppendPage(PageKey key);
     const Header& header() const { return header_; }
     const PageBytes& image() const { return image_; }
-    bool Fits(const Record&) const;
+    bool Fits(size_t record_bytes) const;
     void Apply(const mvcc::TxnId&, const Record&, uint32_t slot, uint64_t previous, uint64_t lsn);
 
 private:

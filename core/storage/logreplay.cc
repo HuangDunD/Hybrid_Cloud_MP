@@ -430,10 +430,11 @@ void LogReplay::apply_single_log(LogRecord* log) {
             CHECK(header->LLSN_ == log->prev_lsn_ && header->LLSN_ < log->lsn_);
             auto* item = mvcc::RowAt(page.data(), file, id);
             const auto* value = reinterpret_cast<const char*>(item) + sizeof(DataItem);
-            const auto row = update.Reconstruct({value, size_t(item->value_size)});
+            uint32_t verified_crc;
+            const auto row = update.Reconstruct({value, size_t(item->value_size)}, &verified_crc);
             if (!update.rollback) {
                 benchmark_stats::ScopedTimer timer(benchmark_stats::storage_undo_validate);
-                CHECK(undo_store_.Ready(row.previous, id, row.version.creator, row.value))
+                CHECK(undo_store_.Ready(row.previous, id, row.version.creator, row.value, verified_crc))
                     << "main-row redo preceded its undo";
             }
             mvcc::InstallRow(*item, row);

@@ -20,8 +20,9 @@ public:
     ~Store();
     uint64_t Submit(std::shared_ptr<Redo> redo);  // applied count, including queued predecessors/duplicates
     PageBytes ReadPage(const PageKey& key, uint64_t required_lsn);
+    // Only ROW_UPDATE replay has already verified the CRC of this exact successor.
     bool Ready(const Ref& ref, const RowId& row, const mvcc::TxnId& creator,
-               std::string_view successor); // nonblocking replay dependency, validates complete record
+               std::string_view successor, std::optional<uint32_t> verified_crc = std::nullopt);
     void Sync();  // existing replay drain, never per append
     uint64_t ReadWaits() const { return waits_.load(); }
     bool WaitForReadWaits(uint64_t count, std::chrono::milliseconds timeout);

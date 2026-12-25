@@ -147,8 +147,7 @@ uint64_t Manager::Apply(Redo redo, AppendPage& page, Page* frame, AppendTimer* t
         // A new frame also needs the zero-filled unused tail.
         memcpy(dest, src, PAGE_SIZE);
     } else {
-        // Append verified the entire previous image under local X permission.
-        // WriteEntry only changes the header and the new entry.
+        // Prior entries are immutable. Local X protects the verified append cursor.
         memcpy(dest, src, kPageHeaderBytes);
         memcpy(dest + old_used, src + old_used, page.header().used - old_used);
     }
@@ -176,6 +175,8 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
     Record record{segment->sequence + 1, segment->tail, old};
     const auto compared = successor ? record.CompactFor(*successor) : std::nullopt;
     if (change) *change = compared;
+    // The compacted record is immutable across page selection, rollover and WAL construction.
+    const auto record_bytes = EncodedRecordSize(record);
     for (;;) {
         std::unique_ptr<AppendPage> page;
         {
@@ -216,11 +217,10 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
         const auto previous = page->header().lsn;
         const auto slot = page->header().count;
         if (!create) {
-            // Only the cursor holder can append, and local X pins this frame.
-            // Check even the unused bytes before reusing metadata.
-            CHECK(memcmp(frame->get_data(), page->image().data(), PAGE_SIZE) == 0)
-                << "resident undo page changed since the last writer append";
-            if (!page->Fits(record)) {
+            // Verify identity, LSN and append position without scanning old entries or padding.
+            CHECK(memcmp(frame->get_data(), page->image().data(), kPageHeaderBytes) == 0)
+                << "resident undo header changed since the last writer append";
+            if (!page->Fits(record_bytes)) {
                 timer.path = Rollover;
                 timer.End(Fit);
                 access_.ReleaseUndoPage(key, true);
@@ -232,7 +232,7 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
         else if (timer.path != Rollover) timer.path = First;
         timer.End(create ? Other : Fit);
         const auto op = create ? Operation::FirstAppend : Operation::Append;
-        const auto lsn = Apply(Redo(op, key, txn, previous, slot, record, true), *page, frame, &timer);
+        const auto lsn = Apply(Redo(op, key, txn, previous, slot, record, true, record_bytes), *page, frame, &timer);
         timer.End(Other);
         access_.ReleaseUndoPage(key, true);
         timer.End(Release);

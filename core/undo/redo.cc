@@ -23,7 +23,8 @@ Redo::Redo() {
     log_type_ = LogType::UNDO_PAGE;
     log_tot_len_ = LOG_HEADER_SIZE + kCompactFixed + 8;
 }
-Redo::Redo(Operation op, PageKey key, mvcc::TxnId txn, uint64_t previous, uint32_t index, Record r, bool shared_page) : Redo() {
+Redo::Redo(Operation op, PageKey key, mvcc::TxnId txn, uint64_t previous, uint32_t index, Record r,
+           bool shared_page, std::optional<size_t> record_bytes) : Redo() {
     shared = shared_page;
     CHECK(!shared || HasRecord(op));
     operation = op;
@@ -38,7 +39,11 @@ Redo::Redo(Operation op, PageKey key, mvcc::TxnId txn, uint64_t previous, uint32
     log_node_id_ = page.writer;
     CHECK(HasRecord(op) || op == Operation::Initialize || op == Operation::Seal);
     // New envelopes use the compact header. serialize() still checks the actual length.
-    if (HasRecord(op)) log_tot_len_ += EncodedRecordSize(record);
+    if (HasRecord(op)) {
+        const size_t bytes = record_bytes ? *record_bytes : EncodedRecordSize(record);
+        CHECK(bytes <= LOG_REPLAY_BUFFER_SIZE - log_tot_len_);
+        log_tot_len_ += bytes;
+    }
     CHECK(log_tot_len_ <= LOG_REPLAY_BUFFER_SIZE);
 }
 std::string Redo::Payload() const {

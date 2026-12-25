@@ -87,7 +87,7 @@ public:
 
     // Overwriting the span twice gives the same result even if the first
     // recovery stopped after writing row bytes but before advancing page LSN.
-    undo::RowImage Reconstruct(std::string_view base) const {
+    undo::RowImage Reconstruct(std::string_view base, uint32_t* verified_crc = nullptr) const {
         CHECK(base.size() == value_size);
         auto row = target;
         if (span) {
@@ -96,6 +96,7 @@ public:
         }
         CHECK(butil::crc32c::Value(row.value.data(), row.value.size()) == crc)
             << "row redo base is damaged; recovery requires a verified base page";
+        if (verified_crc) *verified_crc = crc;
         return row;
     }
 

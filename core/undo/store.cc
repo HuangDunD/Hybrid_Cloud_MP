@@ -128,7 +128,7 @@ PageBytes Store::ReadPage(const PageKey& key, uint64_t required) {
     return bytes;
 }
 bool Store::Ready(const Ref& ref, const RowId& row, const mvcc::TxnId& creator,
-                  std::string_view successor) {
+                  std::string_view successor, std::optional<uint32_t> verified_crc) {
     Validate(ref);
     CHECK(!ref.empty());
     auto state = Get(ref.page);
@@ -145,7 +145,7 @@ bool Store::Ready(const Ref& ref, const RowId& row, const mvcc::TxnId& creator,
     }
     CHECK(exists) << "undo missing";
     const auto record = undo::Read(bytes, ref, row, &creator);
-    record.CheckSuccessor(successor);
+    record.CheckSuccessor(successor, verified_crc);
     return true;
 }
 void Store::Sync() {

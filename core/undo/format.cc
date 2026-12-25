@@ -350,11 +350,11 @@ std::optional<ValueChange> Record::CompactFor(std::string_view successor) {
     }
     return change;
 }
-void Record::CheckSuccessor(std::string_view successor) const {
+void Record::CheckSuccessor(std::string_view successor, std::optional<uint32_t> verified_crc) const {
     if (delta) {
-        CHECK(successor.size() == delta->length &&
-              butil::crc32c::Value(successor.data(), successor.size()) == delta->successor_crc)
-            << "undo delta successor value mismatch";
+        CHECK(successor.size() == delta->length);
+        const auto crc = verified_crc ? *verified_crc : butil::crc32c::Value(successor.data(), successor.size());
+        CHECK(crc == delta->successor_crc) << "undo delta successor value mismatch";
     }
 }
 RowImage Record::RestorePrevious(const RowImage& successor, const Ref& ref) const {
@@ -509,13 +509,12 @@ PageBytes Initialize(const PageKey& k, const mvcc::TxnId& segment, uint64_t lsn,
     SetHeader(bytes, h);
     return bytes;
 }
-static bool FitsHeader(const Header& h, const Record& record) {
-    const auto size = EncodedRecordSize(record);
+static bool FitsHeader(const Header& h, size_t record_bytes) {
     const size_t owner_bytes = h.shared && h.count ? kTxnBytes : 0;
-    return !h.seal_lsn && size + kEntryBytes + owner_bytes <= PAGE_SIZE - kReservedTailBytes - h.used;
+    return !h.seal_lsn && record_bytes + kEntryBytes + owner_bytes <= PAGE_SIZE - kReservedTailBytes - h.used;
 }
 bool Fits(const PageBytes& bytes, const Record& record) {
-    return FitsHeader(Inspect(bytes), record);
+    return FitsHeader(Inspect(bytes), EncodedRecordSize(record));
 }
 
 static void WriteEntry(PageBytes& bytes, Header& h, uint32_t slot, const Record& record,
@@ -552,7 +551,7 @@ AppendPage::AppendPage(PageKey key) {
     header_.key = std::move(key);
     header_.shared = true;
 }
-bool AppendPage::Fits(const Record& record) const { return FitsHeader(header_, record); }
+bool AppendPage::Fits(size_t record_bytes) const { return FitsHeader(header_, record_bytes); }
 
 void AppendPage::Apply(const mvcc::TxnId& txn, const Record& record, uint32_t slot,
                        uint64_t previous, uint64_t lsn) {

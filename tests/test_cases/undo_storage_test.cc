@@ -367,6 +367,7 @@ void CheckMainLayout() {
         CHECK(row.version.initial && row.previous.empty());
         CHECK(row.value == std::string(size, 'L'));
         auto* raw = mvcc::RowAt(page.data(), header, id);
+        CHECK(undo::EncodeRow(mvcc::CopyRow(*raw, id)) == undo::EncodeRow(row));
         raw->lock = EXCLUSIVE_LOCKED;
         raw->timeStamp = 99;
         CHECK(undo::EncodeRow(mvcc::CopyRow(page.data(), header, id)) == undo::EncodeRow(row));
@@ -763,15 +764,25 @@ void CheckSharedAppend() {
     CHECK(manager.AdmitNewWrite({txn,0}) && manager.AdmitNewWrite({other,0}));
     const auto first = manager.Append(txn, Old(32));
     const auto second = manager.Append(other, Old(32));
+    // Bytes outside the header and new entry must neither block an append nor be overwritten.
+    constexpr size_t padding = PAGE_SIZE - undo::kReservedTailBytes - 1;
+    auto* frame = pages.FetchUndoPage(first.page, true, false);
+    frame->get_data()[padding] = 'x';
+    pages.ReleaseUndoPage(first.page, true);
     const auto third = manager.Append(txn, Old(32));
     CHECK(first.page == second.page && second.page == third.page && third.slot == 2);
+    frame = pages.FetchUndoPage(first.page, true, false);
+    CHECK(frame->get_data()[padding] == 'x');
+    frame->get_data()[padding] = 0;
+    pages.ReleaseUndoPage(first.page, true);
     manager.Finish(other);
     CHECK(redo.size() == 3 && manager.ReadRollback(third, txn, 2).previous_txn == first);
     Death([&] { manager.ReadRollback(second, txn, 1); });
-    // A locally retained permission must not hide a changed resident image.
+    // A locally retained permission must not hide a stale page LSN.
     Death([&] {
         auto* frame = pages.FetchUndoPage(first.page, true, false);
-        frame->get_data()[PAGE_SIZE - undo::kReservedTailBytes - 1] ^= 1;
+        constexpr size_t lsn_offset = 8 + undo::kKeyBytes + undo::kTxnBytes + sizeof(uint64_t);
+        frame->get_data()[lsn_offset] ^= 1;
         pages.ReleaseUndoPage(first.page, true);
         manager.Append(txn, Old(32));
     });
@@ -876,7 +887,14 @@ void CheckSharedValueChange() {
         CHECK(bytes == Encode(independent));
         RowUpdateLogRecord decoded;
         decoded.Decode(bytes.data(), bytes.size());
-        CHECK(undo::EncodeRow(decoded.Reconstruct(before.value)) == undo::EncodeRow(after));
+        uint32_t verified_crc = 0;
+        CHECK(undo::EncodeRow(decoded.Reconstruct(before.value, &verified_crc)) == undo::EncodeRow(after));
+        CHECK(verified_crc == butil::crc32c::Value(after.value.data(), after.value.size()));
+        record.CheckSuccessor(after.value, verified_crc);
+        if (record.delta && length == 1004) {
+            Death([&] { record.CheckSuccessor(after.value, verified_crc ^ 1); });
+            Death([&] { record.CheckSuccessor("short", verified_crc); });
+        }
         manager.Finish(txn);
     };
     check(64, 0, 0);
