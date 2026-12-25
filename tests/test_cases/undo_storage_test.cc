@@ -714,10 +714,11 @@ public:
             CHECK(!exclusive || local_x);
             return pool.fetch_page(id);
         }
-        undo::PageBytes zero{};
+        undo::PageBytes unused;
+        unused.fill('x');  // FirstAppend must initialize even the unused tail.
         frame_id_t frame = INVALID_FRAME_ID;
         CHECK(pool.checkIfDirectlyPutInBuffer(id, frame));
-        return pool.insert_or_replace(id, frame, false, {}, zero.data());
+        return pool.insert_or_replace(id, frame, false, {}, unused.data());
     }
     void ReleaseUndoPage(const undo::PageKey& key, bool) override {
         pool.unpin_page({UNDO_TABLE_ID, undo::PageNumber(key)});
@@ -726,6 +727,37 @@ public:
 private:
     BufferPool pool{4};
 };
+
+void CheckAppendImages() {
+    TestPages pages;
+    undo::PageBytes replay{};
+    uint64_t lsn = 0;
+    undo::Manager manager(epoch, 0, {[&](std::unique_ptr<LogRecord> log) {
+        auto& redo = static_cast<undo::Redo&>(*log);
+        redo.lsn_ = ++lsn;
+        redo.Apply(replay, redo.operation != undo::Operation::FirstAppend);
+        return lsn;
+    }}, pages);
+    const mvcc::TxnId other{1, 2};
+    CHECK(manager.AdmitNewWrite({txn, 0}) && manager.AdmitNewWrite({other, 0}));
+    auto append = [&](const mvcc::TxnId& owner, size_t size, uint32_t slot) {
+        const auto ref = manager.Append(owner, Old(size, char('a' + lsn)));
+        CHECK(!ref.empty() && ref.slot == slot);
+        auto* frame = pages.FetchUndoPage(ref.page, false, false);
+        CHECK(memcmp(frame->get_data(), replay.data(), PAGE_SIZE) == 0);
+        pages.ReleaseUndoPage(ref.page, false);
+    };
+    append(txn, 32, 0);
+    append(other, 501, 1);
+    append(txn, 3, 2);
+    append(other, undo::kMaxValueBytes, 0);
+    append(txn, 64, 0);
+    append(other, 127, 1);
+    CHECK(manager.AllocatedPages() == 3);
+    manager.Finish(txn);
+    manager.Finish(other);
+    std::cout << "PASS every shared append and rollover matches full-page replay\n";
+}
 
 void CheckSharedAppend() {
     Scratch scratch;
@@ -938,6 +970,7 @@ int main() {
     CheckPinnedFrameWait(true);
     CheckPinnedFrameWait(false);
     CheckLastUndoPage();
+    CheckAppendImages();
     CheckSharedAppend();
     CheckOutOfOrderReplay();
     CheckReferenceReplay();

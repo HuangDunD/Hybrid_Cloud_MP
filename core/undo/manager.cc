@@ -139,8 +139,21 @@ uint64_t Manager::Apply(Redo redo, AppendPage& page, Page* frame, AppendTimer* t
     const uint64_t lsn = wal_.enqueue(std::make_unique<Redo>(redo));
     const auto enqueued = benchmark_stats::NowNs();
     CHECK(lsn > redo.prev_lsn_);
+    const auto old_used = page.header().used;
     page.Apply(redo.segment, redo.record, redo.slot, redo.prev_lsn_, lsn);
-    memcpy(frame->get_data(), page.image().data(), PAGE_SIZE);
+    auto* dest = frame->get_data();
+    const auto* src = page.image().data();
+    if (redo.operation == Operation::FirstAppend) {
+        // A new frame also needs the zero-filled unused tail.
+        memcpy(dest, src, PAGE_SIZE);
+    } else {
+        // Append verified the entire previous image under local X permission.
+        // WriteEntry only changes the header, the new entry and the checksum.
+        memcpy(dest, src, kPageHeaderBytes);
+        memcpy(dest + old_used, src + old_used, page.header().used - old_used);
+        constexpr auto tail = PAGE_SIZE - kChecksumBytes;
+        memcpy(dest + tail, src + tail, kChecksumBytes);
+    }
     frame->set_dirty(true);  // normal Lazy eviction/push waits for this page's WAL
     const auto applied = benchmark_stats::NowNs();
     if (timer) {
