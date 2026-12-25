@@ -66,8 +66,7 @@ void SetFields(DataItem& item, const undo::RowImage& row) {
         item.mvcc.creator_home = row.version.creator.home;
         item.mvcc.creator_local = row.version.creator.local;
     }
-    const auto ref = undo::EncodeRef(row.previous);
-    memcpy(item.mvcc.history.data(), ref.data(), ref.size());
+    undo::EncodeRefTo(row.previous, item.mvcc.history);
 }
 void InstallRow(DataItem& disk, const undo::RowImage& row) {
     CHECK(disk.table_id == int(row.id.table) && disk.value_size == int(row.value.size()));

@@ -110,8 +110,8 @@ private:
     // Spread writes across cache lines instead of serializing all workers on each part.
     std::array<std::array<AppendStats, Paths>, 32> append_stats_{};
     struct AppendTimer;
-    uint64_t Apply(Redo redo, AppendPage& page, Page* frame,
-                   AppendTimer* timer = nullptr);
+    uint64_t Apply(const mvcc::TxnId& txn, const Record& record, size_t record_bytes,
+                   AppendPage& page, Page* frame, AppendTimer& timer);
     const std::string epoch_;
     const uint32_t node_;
     const uint64_t addressable_pages_;

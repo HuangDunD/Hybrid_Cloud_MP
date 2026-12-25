@@ -56,7 +56,7 @@ public:
     }
     void Raw(std::string_view value) { bytes.append(value.data(), value.size()); }
 };
-// Writes only to the private scratch image, never directly to a shared frame.
+// Bounded encoder for page scratch images and fixed-size row fields.
 struct PageEncoder {
     char* data;
     size_t capacity;
@@ -234,6 +234,11 @@ bool ValidRefBytes(std::string_view bytes) {
            slot < (PAGE_SIZE - kPageHeaderBytes) / (kEntryBytes + kMinRecordBytes);
 }
 std::string EncodeRef(const Ref& ref) { Encoder e; PutRef(e,ref); return e.bytes; }
+void EncodeRefTo(const Ref& ref, std::array<char, kRefBytes>& dest) {
+    PageEncoder e{dest.data(), dest.size()};
+    PutRef(e, ref);
+    CHECK(e.size == dest.size());
+}
 Ref DecodeRef(std::string_view bytes) { CHECK(bytes.size()==kRefBytes); Decoder d(bytes); auto ref=GetRef(d); d.End(); return ref; }
 std::string EncodeKey(const PageKey& k) {
     Encoder e;
@@ -331,23 +336,38 @@ static RowImage ReadRow(std::string_view bytes, bool include_ref) {
 RowImage DecodeRow(std::string_view bytes) { return ReadRow(bytes, true); }
 std::pair<size_t, size_t> ChangedSpan(std::string_view before, std::string_view after) {
     CHECK(before.size() == after.size());
+    // Skip equal blocks on both sides. Keep byte precision at each boundary,
+    // including identical values and unaligned partial blocks.
+    constexpr size_t block = 32;
     size_t first = 0, end = before.size();
+    while (end - first >= block &&
+           std::memcmp(before.data() + first, after.data() + first, block) == 0) first += block;
     while (first < end && before[first] == after[first]) ++first;
+    while (end - first >= block &&
+           std::memcmp(before.data() + end - block, after.data() + end - block, block) == 0) end -= block;
     while (end > first && before[end - 1] == after[end - 1]) --end;
     return {first, end - first};
 }
 std::optional<ValueChange> Record::CompactFor(std::string_view successor) {
+    return SetOldValue(old.value, successor);
+}
+std::optional<ValueChange> Record::SetOldValue(std::string_view value,
+                                                std::optional<std::string_view> successor) {
     CHECK(!delta);
-    const auto length = old.value.size();
-    if (length != successor.size() || length <= kDeltaHeaderBytes) return std::nullopt;
+    const auto length = value.size();
     CHECK(length <= kMaxValueBytes);
-    ValueChange change{ChangedSpan(old.value, successor), uint32_t(length), std::nullopt};
+    if (!successor || length != successor->size() || length <= kDeltaHeaderBytes) {
+        old.value.assign(value);
+        return std::nullopt;
+    }
+    ValueChange change{ChangedSpan(value, *successor), uint32_t(length), std::nullopt};
     const auto [first, count] = change.span;
     if (count + kDeltaHeaderBytes < length) {
-        delta = ValueDelta{change.length, uint32_t(first), butil::crc32c::Value(successor.data(), length)};
+        delta = ValueDelta{change.length, uint32_t(first), butil::crc32c::Value(successor->data(), length)};
         change.successor_crc = delta->successor_crc;
-        old.value = old.value.substr(first, count);
+        value = value.substr(first, count);
     }
+    old.value.assign(value);
     return change;
 }
 void Record::CheckSuccessor(std::string_view successor, std::optional<uint32_t> verified_crc) const {

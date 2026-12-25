@@ -243,6 +243,12 @@ void CheckFormats() {
     CHECK(std::all_of(page.end() - undo::kReservedTailBytes, page.end(), [](char c) { return c == 0; }));
     const undo::Ref ref{key, 0, 1, 2};
     CHECK(undo::Read(page, ref, rid).old.value.size() == undo::kMaxValueBytes);
+    std::array<char, undo::kRefBytes> history;
+    for (const auto& target : {ref, undo::Ref{}}) {
+        history.fill('x');
+        undo::EncodeRefTo(target, history);
+        CHECK(std::string(history.data(), history.size()) == undo::EncodeRef(target));
+    }
     // A changed value no longer trips a page hash. Entry structure and WAL are still checked.
     auto changed = page;
     changed[undo::Inspect(page).used - 1] ^= 1;
@@ -688,7 +694,9 @@ class TestPages final : public undo::PageAccess {
 public:
     bool local_x = true;
     unsigned rejected = 0;
+    unsigned probes = 0;
     Page* TryFetchLocalUndoPage(const undo::PageKey& key) override {
+        ++probes;
         if (local_x) return FetchUndoPage(key, true, false);
         ++rejected;
         return nullptr;
@@ -735,9 +743,12 @@ void CheckAppendImages() {
     append(txn, 32, 0);
     append(other, 501, 1);
     append(txn, 3, 2);
+    CHECK(pages.probes == 2);
     append(other, undo::kMaxValueBytes, 0);
     append(txn, 64, 0);
+    CHECK(pages.probes == 2);  // Neither rollover should fetch the old page.
     append(other, 127, 1);
+    CHECK(pages.probes == 3);
     CHECK(manager.AllocatedPages() == 3);
     manager.Finish(txn);
     manager.Finish(other);
@@ -867,6 +878,29 @@ void CheckLastUndoPage() {
     CHECK(manager.ReadRollback(ref, other, 1).old.value == old.value);
 }
 
+void CheckChangedSpan() {
+    for (size_t size : {0, 1, 31, 32, 33, 63, 64, 65, 1004}) {
+        const std::string source(size + 1, '\0');
+        auto copy = source;
+        const std::string_view before(source.data() + 1, size), after(copy.data() + 1, size);
+        CHECK(undo::ChangedSpan(before, after) == std::make_pair(size, size_t{0}));
+        for (size_t i = 0; i < size; ++i) {
+            copy[i + 1] = 'a';
+            CHECK(undo::ChangedSpan(before, after) == std::make_pair(i, size_t{1}));
+            const size_t j = size - 1 - i;
+            copy[j + 1] = 'b';
+            CHECK(undo::ChangedSpan(before, after) ==
+                  std::make_pair(std::min(i, j), std::max(i, j) - std::min(i, j) + 1));
+            copy[i + 1] = copy[j + 1] = 0;
+        }
+    }
+    Death([] {
+        undo::Record record;
+        const std::string too_long(undo::kMaxValueBytes + 1, 'a');
+        record.SetOldValue(too_long, too_long);
+    });
+}
+
 void CheckSharedValueChange() {
     std::optional<undo::ValueChange> change;
     auto check = [&](size_t length, size_t first, size_t count, bool deleted = false) {
@@ -938,6 +972,8 @@ void CheckSharedValueChange() {
     check(64, 2, 60);  // Both full at the redo threshold.
     check(64, 0, 64);
     check(64, 6, 1, true);
+    check(1004, 8, 1);  // PointMix stock decrement without a borrow.
+    check(1004, 8, 4);
     check(1004, 502, 1);
     check(undo::kMaxValueBytes, 1024, 1);
     check(16, 3, 1);   // No undo comparison. Redo can still use a span.
@@ -1060,6 +1096,7 @@ int main() {
     CheckFormats();
     CheckCompactWal();
     CheckRowUpdateFormat();
+    CheckChangedSpan();
     CheckSharedValueChange();
     CheckDeltaChain();
     Death([] { CheckReferenceReplay(false, false, true); });

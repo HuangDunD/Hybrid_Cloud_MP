@@ -69,6 +69,9 @@ struct Record {
     std::optional<ValueDelta> delta;
     // Replaying an old append must reproduce its exact record bytes.
     bool fixed_refs_on_disk = false;
+    // Copy only the bytes that the undo record must own.
+    std::optional<ValueChange> SetOldValue(std::string_view value,
+                                           std::optional<std::string_view> successor);
     std::optional<ValueChange> CompactFor(std::string_view successor);
     void CheckSuccessor(std::string_view successor,
                         std::optional<uint32_t> verified_crc = std::nullopt) const;
@@ -94,6 +97,7 @@ bool ValidRefBytes(std::string_view bytes);
 void Validate(const Ref& ref);
 void Validate(const mvcc::TxnId& id);
 std::string EncodeRef(const Ref& ref);
+void EncodeRefTo(const Ref& ref, std::array<char, kRefBytes>& dest);
 Ref DecodeRef(std::string_view bytes);
 std::string EncodeKey(const PageKey& key);
 PageKey DecodeKey(std::string_view bytes);

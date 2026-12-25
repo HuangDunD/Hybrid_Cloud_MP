@@ -131,19 +131,27 @@ void Manager::DumpAppendStats(std::ostream& out) const {
     }
 }
 
-uint64_t Manager::Apply(Redo redo, AppendPage& page, Page* frame, AppendTimer* timer) {
-    CHECK(redo.page.writer == node_ && redo.page.epoch == epoch_);
+uint64_t Manager::Apply(const mvcc::TxnId& txn, const Record& record, size_t record_bytes,
+                        AppendPage& page, Page* frame, AppendTimer& timer) {
+    const auto& key = page.header().key;
+    const auto previous = page.header().lsn;
+    const auto slot = page.header().count;
+    CHECK(key.writer == node_ && key.epoch == epoch_);
     CHECK(frame->get_page_id().table_id == UNDO_TABLE_ID &&
-          frame->get_page_id().page_no == PageNumber(redo.page));
+          frame->get_page_id().page_no == PageNumber(key));
+    // The WAL owns one copy. The caller's record remains valid even if the
+    // log thread serializes and destroys its copy immediately after enqueue.
+    const auto op = slot ? Operation::Append : Operation::FirstAppend;
+    auto redo = std::make_unique<Redo>(op, key, txn, previous, slot, record, true, record_bytes);
     const auto enqueue_start = benchmark_stats::NowNs();
-    const uint64_t lsn = wal_.enqueue(std::make_unique<Redo>(redo));
+    const uint64_t lsn = wal_.enqueue(std::move(redo));
     const auto enqueued = benchmark_stats::NowNs();
-    CHECK(lsn > redo.prev_lsn_);
+    CHECK(lsn > previous);
     const auto old_used = page.header().used;
-    page.Apply(redo.segment, redo.record, redo.slot, redo.prev_lsn_, lsn);
+    page.Apply(txn, record, slot, previous, lsn);
     auto* dest = frame->get_data();
     const auto* src = page.image().data();
-    if (redo.operation == Operation::FirstAppend) {
+    if (op == Operation::FirstAppend) {
         // A new frame also needs the zero-filled unused tail.
         memcpy(dest, src, PAGE_SIZE);
     } else {
@@ -153,11 +161,9 @@ uint64_t Manager::Apply(Redo redo, AppendPage& page, Page* frame, AppendTimer* t
     }
     frame->set_dirty(true);  // normal Lazy eviction/push waits for this page's WAL
     const auto applied = benchmark_stats::NowNs();
-    if (timer) {
-        timer->End(BuildRedo, enqueue_start);
-        timer->End(Enqueue, enqueued);
-        timer->End(PageApply, applied);
-    }
+    timer.End(BuildRedo, enqueue_start);
+    timer.End(Enqueue, enqueued);
+    timer.End(PageApply, applied);
     benchmark_stats::undo_page_apply.Add(applied - enqueued);
     benchmark_stats::undo_redo_enqueue.Add(enqueued - enqueue_start);
     return lsn;
@@ -168,12 +174,9 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
     auto segment = Get(txn);
     std::lock_guard<bthread::Mutex> lock(segment->mutex);
     CHECK(!segment->finished);
-    // PutRow validates identity, version and refs when encoding the record.
-    // Check the original size before CompactFor can shrink it.
-    CHECK(old.value.size() <= kMaxValueBytes);
     CHECK(old.previous.empty() || old.previous.page.epoch == epoch_);
-    Record record{segment->sequence + 1, segment->tail, old};
-    const auto compared = successor ? record.CompactFor(*successor) : std::nullopt;
+    Record record{segment->sequence + 1, segment->tail, {old.id, old.version, old.previous, {}}};
+    const auto compared = record.SetOldValue(old.value, successor);
     if (change) *change = compared;
     // The compacted record is immutable across page selection, rollover and WAL construction.
     const auto record_bytes = EncodedRecordSize(record);
@@ -206,6 +209,16 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
             page = std::make_unique<AppendPage>(PageKey{PageKind::Undo, epoch_, node_, uint32_t(number), 1});
         }
         timer.End(Prepare);
+        // This cursor is exclusively checked out. If the record cannot fit,
+        // retire it without fetching, pinning and releasing a full page.
+        if (!create) {
+            const bool fits = page->Fits(record_bytes);
+            timer.End(Fit);
+            if (!fits) {
+                timer.path = Rollover;
+                continue;
+            }
+        }
         const auto& key = page->header().key;
         Page* frame = create ? access_.FetchUndoPage(key, true, true)
                              : access_.TryFetchLocalUndoPage(key);
@@ -214,25 +227,15 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
             CHECK(!create);
             continue;
         }
-        const auto previous = page->header().lsn;
         const auto slot = page->header().count;
         if (!create) {
             // Verify identity, LSN and append position without scanning old entries or padding.
             CHECK(memcmp(frame->get_data(), page->image().data(), kPageHeaderBytes) == 0)
                 << "resident undo header changed since the last writer append";
-            if (!page->Fits(record_bytes)) {
-                timer.path = Rollover;
-                timer.End(Fit);
-                access_.ReleaseUndoPage(key, true);
-                timer.End(Release);
-                continue;
-            }
-        }
-        if (!create) timer.path = Existing;
-        else if (timer.path != Rollover) timer.path = First;
+            timer.path = Existing;
+        } else if (timer.path != Rollover) timer.path = First;
         timer.End(create ? Other : Fit);
-        const auto op = create ? Operation::FirstAppend : Operation::Append;
-        const auto lsn = Apply(Redo(op, key, txn, previous, slot, record, true, record_bytes), *page, frame, &timer);
+        const auto lsn = Apply(txn, record, record_bytes, *page, frame, timer);
         timer.End(Other);
         access_.ReleaseUndoPage(key, true);
         timer.End(Release);
