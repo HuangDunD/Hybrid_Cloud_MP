@@ -380,16 +380,19 @@ std::pair<size_t, size_t> ChangedSpan(std::string_view before, std::string_view 
     while (end > first && before[end - 1] == after[end - 1]) --end;
     return {first, end - first};
 }
-void Record::CompactFor(std::string_view successor) {
+std::optional<ValueChange> Record::CompactFor(std::string_view successor) {
     CHECK(!delta);
     const auto length = old.value.size();
-    if (length != successor.size() || length <= kDeltaHeaderBytes) return;
+    if (length != successor.size() || length <= kDeltaHeaderBytes) return std::nullopt;
     CHECK(length <= kMaxValueBytes);
-    const auto [first, count] = ChangedSpan(old.value, successor);
-    if (count + kDeltaHeaderBytes >= length) return;
-    delta = ValueDelta{uint32_t(length), uint32_t(first),
-                       butil::crc32c::Value(successor.data(), length)};
-    old.value = old.value.substr(first, count);
+    ValueChange change{ChangedSpan(old.value, successor), uint32_t(length), std::nullopt};
+    const auto [first, count] = change.span;
+    if (count + kDeltaHeaderBytes < length) {
+        delta = ValueDelta{change.length, uint32_t(first), butil::crc32c::Value(successor.data(), length)};
+        change.successor_crc = delta->successor_crc;
+        old.value = old.value.substr(first, count);
+    }
+    return change;
 }
 void Record::CheckSuccessor(std::string_view successor) const {
     if (delta) {

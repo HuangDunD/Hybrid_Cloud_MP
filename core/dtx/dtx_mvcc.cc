@@ -300,8 +300,9 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& b
     }
     // Append 会先把 undo 页的 redo 放入本节点 WAL，主行引用它的 redo 必须排在后面。
     if (!AdmitLazyUndo()) return false;
+    std::optional<undo::ValueChange> change;
     const auto ref = stats_attempt.execution.Measure(benchmark_stats::ExecutionTiming::Undo, [&] {
-        return compute_server->Mvcc().Undo().Append(mvcc_snapshot_->context().id, before, value);
+        return compute_server->Mvcc().Undo().Append(mvcc_snapshot_->context().id, before, value, &change);
     });
     if (ref.empty()) {
         mvcc_undo_full = true;
@@ -311,7 +312,7 @@ bool DTX::InstallLockedMvcc(DataSetItem& item, const Rid& rid, undo::RowImage& b
     mvcc::InstallRow(disk, after);
     page.set_dirty(true);
     const auto lsn = compute_server->AddMvccUpdateLog(tx_id, before, after,
-        reinterpret_cast<RmPageHdr*>(page.get_data()), false);
+        reinterpret_cast<RmPageHdr*>(page.get_data()), false, nullptr, change);
     CHECK(ref.page.writer == uint32_t(compute_server->getNodeID()) && lsn > ref.lsn)
         << "same-writer WAL order: undo redo must precede the main-row redo";
     // Lazy 和 MIX 本地写保留每行第一次覆盖前的镜像。

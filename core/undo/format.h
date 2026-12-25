@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 #include "mvcc/protocol.h"
 #include "common.h"
@@ -54,6 +55,13 @@ struct ValueDelta {
     uint32_t offset;
     uint32_t successor_crc;
 };
+// Transient result for one before/after pair. Undo and main-row redo have
+// different span thresholds, so a full undo image can still yield a redo span.
+struct ValueChange {
+    std::pair<size_t, size_t> span;
+    uint32_t length;
+    std::optional<uint32_t> successor_crc;  // Only delta undo needs this before main-row redo.
+};
 struct Record {
     uint64_t sequence = 0;  // increasing in this transaction's writer subsegment
     Ref previous_txn;
@@ -61,7 +69,7 @@ struct Record {
     std::optional<ValueDelta> delta;
     // Replaying an old append must reproduce its exact page bytes and checksum.
     bool fixed_refs_on_disk = false;
-    void CompactFor(std::string_view successor);
+    std::optional<ValueChange> CompactFor(std::string_view successor);
     void CheckSuccessor(std::string_view successor) const;
     RowImage RestorePrevious(const RowImage& successor, const Ref& ref) const;
 };

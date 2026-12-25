@@ -1124,9 +1124,10 @@ LLSN ComputeServer::AddUpdateLog(uint64_t tx_id ,
 }
 
 LLSN ComputeServer::AddMvccUpdateLog(tx_id_t tid, const undo::RowImage& before, const undo::RowImage& after,
-                                    RmPageHdr* page, bool rollback, const std::shared_ptr<LogFlushTiming>& timing) {
+                                    RmPageHdr* page, bool rollback, const std::shared_ptr<LogFlushTiming>& timing,
+                                    const std::optional<undo::ValueChange>& change) {
     auto* log = new RowUpdateLogRecord(getNodeID(), tid,
-        WORKLOAD_MODE == 4 ? getTableNameByTableID(after.id.table) : std::string{}, rollback, before, after);
+        WORKLOAD_MODE == 4 ? getTableNameByTableID(after.id.table) : std::string{}, rollback, before, after, change);
     global_update_log_count++;
     log->prev_lsn_ = page->LLSN_;
     const auto lsn = UpdatePageLLSN(page);

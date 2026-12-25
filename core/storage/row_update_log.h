@@ -10,22 +10,28 @@ class RowUpdateLogRecord final : public LogRecord {
 public:
     RowUpdateLogRecord() { log_type_ = LogType::ROW_UPDATE; }
     RowUpdateLogRecord(node_id_t writer, tx_id_t tid, std::string name, bool rollback,
-                       const undo::RowImage& before, const undo::RowImage& after)
+                       const undo::RowImage& before, const undo::RowImage& after,
+                       const std::optional<undo::ValueChange>& change = std::nullopt)
         : target(after), table(std::move(name)), rollback(rollback) {
         CHECK(before.id == after.id && !after.value.empty() && after.value.size() <= undo::kMaxValueBytes);
         log_type_ = LogType::ROW_UPDATE;
         log_node_id_ = writer;
         log_tid_ = tid;
         value_size = after.value.size();
+        if (change) {
+            CHECK(!rollback && change->length == value_size && before.value.size() == value_size);
+            CHECK(change->span.first <= value_size && change->span.second <= value_size - change->span.first);
+        }
         if (before.value.size() == after.value.size() && before.version.deleted == after.version.deleted) {
-            const auto [first, count] = undo::ChangedSpan(before.value, after.value);
+            const auto [first, count] = change ? change->span : undo::ChangedSpan(before.value, after.value);
             if (count + kSpanBytes < value_size) {
                 span = true;
                 offset = count ? first : 0;
                 target.value = after.value.substr(first, count);
             }
         }
-        crc = butil::crc32c::Value(after.value.data(), after.value.size());
+        crc = change && change->successor_crc ? *change->successor_crc
+                                              : butil::crc32c::Value(after.value.data(), after.value.size());
         log_tot_len_ = kFixed + (span ? kSpanBytes : 0) + table.size() + undo::kRowFixedBytes + target.value.size();
         CHECK(table.size() <= UINT16_MAX && log_tot_len_ <= LOG_REPLAY_BUFFER_SIZE);
     }

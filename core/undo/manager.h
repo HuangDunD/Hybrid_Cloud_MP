@@ -37,7 +37,8 @@ public:
     Manager(std::string epoch, uint32_t node, Wal wal, PageAccess& access,
             uint64_t max_pages = 0, uint32_t recovered_pages = 0);
     Ref Append(const mvcc::TxnId& txn, const RowImage& old,
-               std::optional<std::string_view> successor = std::nullopt);
+               std::optional<std::string_view> successor = std::nullopt,
+               std::optional<ValueChange>* change = nullptr);
     void Finish(const mvcc::TxnId& txn);  // releases transaction-local chain and reservations
     Record Read(const Ref& ref, const RowId& expected);
     Record ReadRollback(const Ref& ref, const mvcc::TxnId& txn, uint64_t sequence);

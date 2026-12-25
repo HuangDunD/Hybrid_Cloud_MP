@@ -218,7 +218,7 @@ void CheckDeltaChain() {
         if (i == 1) CHECK(next.value == std::string(256, 'x'));
     }
     CHECK(undo::EncodeRow(next) == undo::EncodeRow(original));
-    full.CompactFor("short");
+    CHECK(!full.CompactFor("short"));
     CHECK(undo::EncodeRecord(full) == compact);
 }
 void CheckFormats() {
@@ -846,6 +846,71 @@ void CheckLastUndoPage() {
     CHECK(manager.ReadRollback(ref, other, 1).old.value == old.value);
 }
 
+void CheckSharedValueChange() {
+    std::optional<undo::ValueChange> change;
+    auto check = [&](size_t length, size_t first, size_t count, bool deleted = false) {
+        TestPages pages;
+        uint64_t lsn = 5;
+        undo::Manager manager(epoch, 0, {[&](std::unique_ptr<LogRecord>) { return ++lsn; }}, pages);
+        const mvcc::TxnId other{1, 2};
+        CHECK(manager.AdmitNewWrite({other, 0}));
+        const auto seed = manager.Append(other, Old(8));
+        manager.Finish(other);
+        CHECK(manager.AdmitNewWrite({txn, 0}));
+        const auto before = Old(length, '\0');
+        auto after = before;
+        after.version = {txn, false, deleted};
+        if (count) {
+            after.value[first] = 'x';
+            after.value[first + count - 1] = 'y';
+        }
+        after.previous = manager.Append(txn, before, after.value, &change);
+        CHECK(after.previous.page == seed.page && after.previous.slot == 1);
+        CHECK(bool(change) == (length > 16));
+        if (change) {
+            CHECK(change->span.first == (count ? first : length) && change->span.second == count);
+            CHECK(bool(change->successor_crc) == (count + 16 < length));
+        }
+        const auto record = manager.ReadRollback(after.previous, txn, 1);
+        undo::Record expected{1, {}, before};
+        if (count + 16 < length) {
+            expected.delta = undo::ValueDelta{uint32_t(length), uint32_t(count ? first : length),
+                butil::crc32c::Value(after.value.data(), length)};
+            expected.old.value = before.value.substr(first, count);
+        }
+        CHECK(undo::EncodeRecord(record) == undo::EncodeRecord(expected));
+        if (length == 1004 && count == 1) {
+            const auto entry = undo::kEntryBytes + undo::kTxnBytes + undo::EncodedRecordSize(record);
+            CHECK(undo::kPageHeaderBytes + entry + undo::kChecksumBytes == 248);
+        }
+        CHECK(undo::EncodeRow(record.RestorePrevious(after, after.previous)) == undo::EncodeRow(before));
+        RowUpdateLogRecord shared(0, txn.local, "t", false, before, after, change);
+        RowUpdateLogRecord independent(0, txn.local, "t", false, before, after);
+        shared.lsn_ = independent.lsn_ = 9;
+        CHECK(shared.span == (!deleted && count + 4 < length));
+        const auto bytes = Encode(shared);
+        CHECK(bytes == Encode(independent));
+        RowUpdateLogRecord decoded;
+        decoded.Decode(bytes.data(), bytes.size());
+        CHECK(undo::EncodeRow(decoded.Reconstruct(before.value)) == undo::EncodeRow(after));
+        manager.Finish(txn);
+    };
+    check(64, 0, 0);
+    check(64, 0, 1);
+    check(64, 63, 1);
+    check(64, 2, 47);
+    check(64, 2, 48);  // Undo full, redo span.
+    check(64, 2, 59);
+    check(64, 2, 60);  // Both full at the redo threshold.
+    check(64, 0, 64);
+    check(64, 6, 1, true);
+    check(1004, 502, 1);
+    check(undo::kMaxValueBytes, 1024, 1);
+    check(16, 3, 1);   // No undo comparison. Redo can still use a span.
+    check(4, 0, 0);
+    std::cout << "PASS shared undo/row redo comparison, encoding thresholds and reconstruction\n";
+}
+
 void CheckRowUpdateFormat() {
     const auto before = Old(1004);
     auto after = before;
@@ -961,6 +1026,7 @@ int main() {
     CheckFormats();
     CheckCompactWal();
     CheckRowUpdateFormat();
+    CheckSharedValueChange();
     CheckDeltaChain();
     Death([] { CheckReferenceReplay(false, false, true); });
     CheckMainLayout();

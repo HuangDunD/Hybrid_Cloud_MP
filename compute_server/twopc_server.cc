@@ -368,15 +368,16 @@ void TwoPCServiceImpl::Prepare(::google::protobuf::RpcController* controller,
             const auto& old = *before_images[i];
             // Legacy installs at Commit and needs a standalone pre-image.
             const bool stamped = request->decision_rule() != PrepareRequest::LEGACY;
+            std::optional<undo::ValueChange> change;
             const auto ref = stamped
-                ? server->Mvcc().Undo().Append(mvcc_context.id, old, write->value())
+                ? server->Mvcc().Undo().Append(mvcc_context.id, old, write->value(), &change)
                 : server->Mvcc().Undo().Append(mvcc_context.id, old);
             CHECK(!ref.empty()) << "2PC Prepare lost a reserved undo page";
             write->set_undo(undo::EncodeRef(ref));
             if (stamped) {
                 last_install = server->Install2pcMvccWrite(*write, mvcc_context, request->start_ts(),
                     request->identity().coordinator_node(), request->participant_node(),
-                    write->value(), write->deleted(), ref, old);
+                    write->value(), write->deleted(), ref, old, nullptr, change);
                 // ROW_UPDATE carries the undo head in the prefix forced by
                 // YES. Retries still compare the original context->payload.
                 delete write->release_value();
@@ -766,7 +767,8 @@ LLSN ComputeServer::Install2pcMvccWrite(const twopc_service::PreparedWrite& writ
                                         node_id_t coordinator, node_id_t participant,
                                         const std::string& value, bool deleted,
                                         const undo::Ref& undo, const undo::RowImage& before,
-                                        const std::shared_ptr<LogFlushTiming>& timing) {
+                                        const std::shared_ptr<LogFlushTiming>& timing,
+                                        const std::optional<undo::ValueChange>& change) {
     const auto& item_id = write.item_id();
     const table_id_t table_id = item_id.table_id();
     const Rid rid{item_id.page_no(), item_id.slot_id()};
@@ -791,7 +793,7 @@ LLSN ComputeServer::Install2pcMvccWrite(const twopc_service::PreparedWrite& writ
     mvcc::InstallRow(*disk, after);
     page->set_dirty(true);
     const auto lsn = AddMvccUpdateLog(context.id.local, before, after,
-        reinterpret_cast<RmPageHdr*>(page->get_data()), false, timing);
+        reinterpret_cast<RmPageHdr*>(page->get_data()), false, timing, change);
     CHECK(lsn > undo.lsn);
     twopc_service::RecordPageLsn(*this, table_id, rid.page_no_, lsn);
     twopc_service::ReleasePage(*this, table_id, rid.page_no_, true);
@@ -967,10 +969,12 @@ LLSN ComputeServer::InstallSingleMvccWrites(const twopc_service::CommitRequest& 
         physical->set_slot_id(before->id.slot);
         write.set_key(before->id.key);
         // Local and remote single writers both install this exact successor.
-        const auto ref = Mvcc().Undo().Append(context.id, *before, request.data(i));
+        std::optional<undo::ValueChange> change;
+        const auto ref = Mvcc().Undo().Append(context.id, *before, request.data(i), &change);
         CHECK(!ref.empty()) << "single-writer install lost a reserved undo page";
         last_install = Install2pcMvccWrite(write, context, request.start_ts(), context.id.home, participant,
-                            request.data(i), deleted, ref, *before, i + 1 == request.item_id_size() ? timing : nullptr);
+                            request.data(i), deleted, ref, *before,
+                            i + 1 == request.item_id_size() ? timing : nullptr, change);
     }
     RunMvccGate(context.id, participant, "install");
     CHECK(last_install > 0);

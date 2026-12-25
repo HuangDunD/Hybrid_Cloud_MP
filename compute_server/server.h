@@ -673,7 +673,8 @@ public:
                                     tx_id_t commit_ts = 0, UpdateHistory history = UpdateHistory::Retain,
                                     const std::shared_ptr<LogFlushTiming>& timing = nullptr);
     LLSN AddMvccUpdateLog(tx_id_t tid, const undo::RowImage& before, const undo::RowImage& after,
-                          RmPageHdr* page, bool rollback, const std::shared_ptr<LogFlushTiming>& timing = nullptr);
+                          RmPageHdr* page, bool rollback, const std::shared_ptr<LogFlushTiming>& timing = nullptr,
+                          const std::optional<undo::ValueChange>& change = std::nullopt);
     LLSN AddLockLog(uint64_t tx_id, table_id_t table_id,
                     const Rid& rid, lock_t lock_type, RmPageHdr* pagehdr,
                     tx_id_t time_stamp, node_id_t txn_home_node, node_id_t lock_wait_record_node);
@@ -1586,7 +1587,8 @@ public:
     LLSN Install2pcMvccWrite(const twopc_service::PreparedWrite& write, const mvcc::Context& context,
                              tx_id_t start_ts, node_id_t coordinator, node_id_t participant,
                              const std::string& value, bool deleted, const undo::Ref& undo, const undo::RowImage& before,
-                             const std::shared_ptr<LogFlushTiming>& timing = nullptr);
+                             const std::shared_ptr<LogFlushTiming>& timing = nullptr,
+                             const std::optional<undo::ValueChange>& change = std::nullopt);
 
     // Home-side evidence collection and post-publication drain for P5.
     void CommitRemoteSingleMvcc_2pc(node_id_t writer, const twopc_service::CommitRequest& request);

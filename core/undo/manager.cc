@@ -166,7 +166,7 @@ uint64_t Manager::Apply(Redo redo, AppendPage& page, Page* frame, AppendTimer* t
     return lsn;
 }
 Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
-                    std::optional<std::string_view> successor) {
+                    std::optional<std::string_view> successor, std::optional<ValueChange>* change) {
     AppendTimer timer{*this, txn.local};
     auto segment = Get(txn);
     std::lock_guard<bthread::Mutex> lock(segment->mutex);
@@ -176,7 +176,8 @@ Ref Manager::Append(const mvcc::TxnId& txn, const RowImage& old,
     CHECK(old.value.size() <= kMaxValueBytes);
     CHECK(old.previous.empty() || old.previous.page.epoch == epoch_);
     Record record{segment->sequence + 1, segment->tail, old};
-    if (successor) record.CompactFor(*successor);
+    const auto compared = successor ? record.CompactFor(*successor) : std::nullopt;
+    if (change) *change = compared;
     for (;;) {
         std::unique_ptr<AppendPage> page;
         {
